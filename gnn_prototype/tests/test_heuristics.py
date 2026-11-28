@@ -105,7 +105,7 @@ def test_diagnostics_localize_printer_router_connection():
     )
 
     assert "Устройство 0 (printer)" in issue["description"]
-    assert "Устройство 1 (router)" in issue["description"]
+    assert "устройству 1 (router)" in issue["description"]
     assert issue["recommendation"]
     assert result["rule_results"]["security_class"] == 1
 

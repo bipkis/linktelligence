@@ -325,7 +325,7 @@ def test_analyze_returns_rule_based_diagnostics(client):
     ]
     assert len(printer_router) == 1
     assert "Устройство 0" in printer_router[0]["description"]
-    assert "Устройство 3" in printer_router[0]["description"]
+    assert "устройству 3 (router)" in printer_router[0]["description"]
     assert printer_router[0]["affected_edges"][0]["source"] == 0
 
     assert any(
