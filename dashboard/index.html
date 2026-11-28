@@ -84,6 +84,10 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
  <div id="scanStatus" class="status"></div>
 </section>
 <section class="panel" style="margin-bottom:14px">
+ <h2>История сканирований</h2>
+ <div class="tablewrap"><table><thead><tr><th>Тип</th><th>Объект</th><th>Report ID</th><th>Дата</th></tr></thead><tbody id="scanRows"><tr><td colspan="4" class="empty">Нет отчётов.</td></tr></tbody></table></div>
+</section>
+<section class="panel" style="margin-bottom:14px">
  <h2>Активы и инвентаризация</h2>
  <div class="tablewrap"><table><thead><tr><th>Hostname / Asset key</th><th>IP</th><th>Тип</th><th>ОС</th><th>Находки</th><th>Последнее наблюдение</th><th>Агент</th></tr></thead><tbody id="assetsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
 </section>
@@ -114,12 +118,13 @@ async function connect(){
 }
 async function refreshAll(){
  if(!adminKey) throw new Error("Сначала подключитесь по API-ключу");
- const [overview,assets,findings]=await Promise.all([
+ const [overview,assets,findings,reports]=await Promise.all([
   api("/api/v1/platform/overview"),
   api("/api/v1/platform/assets?limit=250"),
-  api("/api/v1/platform/findings?limit=500&status=open")
+  api("/api/v1/platform/findings?limit=500&status=open"),
+  api("/api/v1/cve/reports?limit=30")
  ]);
- renderOverview(overview);renderAssets(assets.items||[]);renderFindings(findings.items||[]);
+ renderOverview(overview);renderAssets(assets.items||[]);renderFindings(findings.items||[]);renderReports(reports.items||[]);
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
 function renderOverview(d){
@@ -167,6 +172,12 @@ function renderTopologyGraph(topology,assetLinks=[]){
 }
 function renderAssets(items){
  $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":a.open_findings?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
+}
+function renderReports(items){
+ $("scanRows").innerHTML=items.length?items.map(report=>{
+  const label=report.scan_type==="external"?"External network":"Host agent";
+  return '<tr><td>'+esc(label)+'</td><td>'+esc(report.asset||"—")+'</td><td><code>'+esc(report.id)+'</code></td><td>'+fmtDate(report.created_at)+'</td></tr>';
+ }).join(""):'<tr><td colspan="4" class="empty">Отчёты сканирования ещё не поступали.</td></tr>';
 }
 function renderFindings(items){
  $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Открытые уязвимости не зарегистрированы.</td></tr>';
