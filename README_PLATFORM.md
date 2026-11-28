@@ -132,9 +132,22 @@ The scanner defaults to TCP connect/service detection and a capped top-port set;
 
 ## Tests
 
-       python -m pytest -q gnn_prototype/tests lan_collector/test_collector.py lan_collector/test_http_fingerprint.py cve_researcher/tests linktelligence_platform/tests
+Run the GNN tests from their package directory so the existing `server` imports resolve:
 
-The tests are unit and mock-based; real scanning, network routes, Nuclei templates and agent operation still require a controlled integration test in a staging environment.
+       cd gnn_prototype
+       python -m pytest -q tests
+       cd ..
+
+The collector's legacy checks are executable test scripts (they call `sys.exit`), so run them directly rather than through pytest:
+
+       python lan_collector/test_collector.py
+       python lan_collector/test_http_fingerprint.py
+
+Run the CVE and platform pytest suites from the repository root:
+
+       python -m pytest -q cve_researcher/tests linktelligence_platform/tests
+
+These are unit and mock-based checks. Real Docker builds, Nmap/Nuclei scans, host-agent operation and LAN routing still require a controlled integration test in a staging environment.
 
 ## Current limitations / next hardening stage
 

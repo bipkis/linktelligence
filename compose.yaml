@@ -47,7 +47,7 @@ services:
       CVE_NUCLEI_CONCURRENCY: ${CVE_NUCLEI_CONCURRENCY:-10}
       CVE_SCANNER_API_KEY: ${CVE_SCANNER_API_KEY:?Set CVE_SCANNER_API_KEY in .env}
     volumes:
-      - nuclei-templates:/root/.local/nuclei-templates
+      - nuclei-templates:/root/nuclei-templates
       - nuclei-config:/root/.config
     expose:
       - "8090"
