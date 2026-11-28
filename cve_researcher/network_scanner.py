@@ -55,6 +55,7 @@ def parse_nmap_xml(xml_text: str) -> list[dict[str, Any]]:
                 "version": service_data.get("version", ""),
                 "extra_info": service_data.get("extrainfo", ""),
                 "tunnel": service_data.get("tunnel", ""),
+                "cpes": [item.text for item in (service.findall("cpe") if service is not None else []) if item.text],
             })
         hosts.append({
             "address": address,

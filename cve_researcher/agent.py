@@ -31,8 +31,8 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _os_release() -> tuple[str, str]:
-    release_file = Path("/etc/os-release")
+def _os_release(root: str = "/") -> tuple[str, str]:
+    release_file = Path(root) / "etc/os-release"
     if release_file.exists():
         values: dict[str, str] = {}
         for line in release_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -41,6 +41,45 @@ def _os_release() -> tuple[str, str]:
                 values[key] = value.strip().strip('"').strip("'")
         return values.get("NAME", platform.system()), values.get("VERSION_ID", "unknown")
     return platform.system(), platform.version()[:255]
+
+
+def _machine_id(root: str = "/") -> str:
+    for candidate in (Path(root) / "etc/machine-id", Path(root) / "var/lib/dbus/machine-id"):
+        try:
+            value = candidate.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if value and len(value) <= 128:
+            return value
+    return ""
+
+
+def _network_identity() -> tuple[list[str], list[str]]:
+    """Read host network addresses; best results when run with host networking."""
+    ip_bin = shutil.which("ip")
+    if not ip_bin:
+        return [], []
+    try:
+        result = subprocess.run(
+            [ip_bin, "-j", "address", "show"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        interfaces = json.loads(result.stdout) if result.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return [], []
+    ips: set[str] = set()
+    macs: set[str] = set()
+    for interface in interfaces:
+        if interface.get("ifname") == "lo":
+            continue
+        address = interface.get("address")
+        if address and address.lower() != "00:00:00:00:00:00":
+            macs.add(address.lower())
+        for item in interface.get("addr_info", []):
+            local = item.get("local")
+            if local and not str(local).startswith(("127.", "169.254.")):
+                ips.add(str(local).split("%", 1)[0])
+    return sorted(ips), sorted(macs)
 
 
 def _listening_ports() -> list[int]:
@@ -90,7 +129,7 @@ def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def build_report(grype_json: dict[str, Any], grype_version: str, started_at: str) -> dict[str, Any]:
+def build_report(grype_json: dict[str, Any], grype_version: str, started_at: str, host_root: str = "/", hostname: str | None = None) -> dict[str, Any]:
     matches = grype_json.get("matches") or []
     findings = [
         normalized
@@ -102,9 +141,19 @@ def build_report(grype_json: dict[str, Any], grype_version: str, started_at: str
     vulnerable_packages = {
         (item["package"], item["installed_version"]) for item in findings
     }
-    os_name, os_version = _os_release()
+    os_name, os_version = _os_release() if host_root == "/" else _os_release(host_root)
+    ip_addresses, mac_addresses = _network_identity()
+    host_name = hostname or socket.gethostname()
+    if host_root != "/" and not hostname:
+        try:
+            host_name = (Path(host_root) / "etc/hostname").read_text(encoding="utf-8").strip() or host_name
+        except OSError:
+            pass
     return {
-        "hostname": socket.gethostname()[:255],
+        "hostname": host_name[:255],
+        "machine_id": _machine_id(host_root),
+        "ip_addresses": ip_addresses,
+        "mac_addresses": mac_addresses,
         "os_name": os_name[:255],
         "os_version": os_version[:255],
         "architecture": platform.machine()[:64],
@@ -118,7 +167,7 @@ def build_report(grype_json: dict[str, Any], grype_version: str, started_at: str
     }
 
 
-def scan_local_host(root: str = "/", grype_bin: str = "grype", timeout: int = DEFAULT_TIMEOUT) -> dict[str, Any]:
+def scan_local_host(root: str = "/", grype_bin: str = "grype", timeout: int = DEFAULT_TIMEOUT, host_root: str = "/", hostname: str | None = None) -> dict[str, Any]:
     executable = shutil.which(grype_bin)
     if not executable:
         raise FileNotFoundError(f"Grype executable not found: {grype_bin}")
@@ -147,7 +196,7 @@ def scan_local_host(root: str = "/", grype_bin: str = "grype", timeout: int = DE
         check=False,
     )
     grype_version = (version_result.stdout or version_result.stderr or "unknown").strip()
-    return build_report(grype_json, grype_version, started_at)
+    return build_report(grype_json, grype_version, started_at, host_root=host_root, hostname=hostname)
 
 
 def submit_report(server_url: str, api_key: str, report: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
@@ -185,7 +234,9 @@ def submit_report(server_url: str, api_key: str, report: dict[str, Any], timeout
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Scan this host with Grype and report to Linktelligence")
-    parser.add_argument("--root", default="/", help="Filesystem root to scan (default: /)")
+    parser.add_argument("--root", default="/", help="Filesystem target for Grype (default: /)")
+    parser.add_argument("--host-root", default="/", help="Host root mount for identity data, e.g. /host")
+    parser.add_argument("--hostname", default=None, help="Override reported hostname")
     parser.add_argument("--grype", default=os.getenv("GRYPE_BIN", "grype"), help="Grype executable")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="Scan timeout in seconds")
     parser.add_argument("--server-url", default=os.getenv("LINKTELLIGENCE_SERVER_URL"))
@@ -199,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Set LINKTELLIGENCE_SERVER_URL and LINKTELLIGENCE_CVE_API_KEY or use --no-upload")
 
     try:
-        report = scan_local_host(args.root, args.grype, args.timeout)
+        report = scan_local_host(args.root, args.grype, args.timeout, host_root=args.host_root, hostname=args.hostname)
         if args.no_upload:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:

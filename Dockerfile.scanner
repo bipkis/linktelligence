@@ -1,0 +1,30 @@
+FROM python:3.12-slim
+
+ARG TARGETARCH
+ARG NUCLEI_VERSION=3.11.1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    CVE_NMAP_BIN=nmap \
+    CVE_NUCLEI_BIN=nuclei
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl unzip nmap \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN case "$TARGETARCH" in \
+      amd64) NUCLEI_ARCH=amd64 ;; \
+      arm64) NUCLEI_ARCH=arm64 ;; \
+      *) echo "Unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/projectdiscovery/nuclei/releases/download/v${NUCLEI_VERSION}/nuclei_${NUCLEI_VERSION}_linux_${NUCLEI_ARCH}.zip" -o /tmp/nuclei.zip \
+    && unzip -q /tmp/nuclei.zip -d /tmp/nuclei \
+    && install -m 0755 /tmp/nuclei/nuclei /usr/local/bin/nuclei \
+    && rm -rf /tmp/nuclei /tmp/nuclei.zip
+
+WORKDIR /app
+RUN pip install --no-cache-dir fastapi==0.128.0 uvicorn==0.44.0 pydantic==2.12.5
+COPY cve_researcher /app/cve_researcher
+ENV PYTHONPATH=/app
+EXPOSE 8090
+CMD ["uvicorn", "cve_researcher.scanner_service:app", "--host", "0.0.0.0", "--port", "8090"]

@@ -1,0 +1,133 @@
+name: linktelligence
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: linktelligence/api:local
+    environment:
+      LINKTELLIGENCE_DB_PATH: /data/linktelligence.sqlite3
+      CVE_DB_PATH: /data/linktelligence.sqlite3
+      CVE_ADMIN_API_KEY: ${CVE_ADMIN_API_KEY:?Set CVE_ADMIN_API_KEY in .env}
+      CVE_AGENT_API_KEY: ${CVE_AGENT_API_KEY:?Set CVE_AGENT_API_KEY in .env}
+      PLATFORM_COLLECTOR_API_KEY: ${PLATFORM_COLLECTOR_API_KEY:?Set PLATFORM_COLLECTOR_API_KEY in .env}
+      CVE_SCANNER_URL: http://network-scanner:8090
+      CVE_SCANNER_API_KEY: ${CVE_SCANNER_API_KEY:?Set CVE_SCANNER_API_KEY in .env}
+      CVE_SCANNER_HTTP_TIMEOUT: ${CVE_SCANNER_HTTP_TIMEOUT:-1200}
+      LINKTELLIGENCE_CORS_ORIGINS: ${LINKTELLIGENCE_CORS_ORIGINS:-http://127.0.0.1:8080,http://localhost:8080}
+    volumes:
+      - linktelligence-data:/data
+    ports:
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-8000}:8000"
+    depends_on:
+      network-scanner:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 20s
+      timeout: 7s
+      retries: 5
+      start_period: 90s
+    restart: unless-stopped
+    networks: [linktelligence]
+
+  network-scanner:
+    build:
+      context: .
+      dockerfile: Dockerfile.scanner
+    image: linktelligence/network-scanner:local
+    environment:
+      CVE_ALLOWED_CIDRS: ${CVE_ALLOWED_CIDRS:-}
+      CVE_MAX_TARGETS: ${CVE_MAX_TARGETS:-256}
+      CVE_NMAP_TOP_PORTS: ${CVE_NMAP_TOP_PORTS:-100}
+      CVE_NMAP_TIMEOUT: ${CVE_NMAP_TIMEOUT:-900}
+      CVE_NUCLEI_TIMEOUT: ${CVE_NUCLEI_TIMEOUT:-900}
+      CVE_NUCLEI_RATE_LIMIT: ${CVE_NUCLEI_RATE_LIMIT:-5}
+      CVE_NUCLEI_CONCURRENCY: ${CVE_NUCLEI_CONCURRENCY:-10}
+      CVE_SCANNER_API_KEY: ${CVE_SCANNER_API_KEY:?Set CVE_SCANNER_API_KEY in .env}
+    volumes:
+      - nuclei-templates:/root/.local/nuclei-templates
+      - nuclei-config:/root/.config
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=5)"]
+      interval: 20s
+      timeout: 7s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    networks: [linktelligence]
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    image: linktelligence/dashboard:local
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [linktelligence]
+
+  lan-collector:
+    build:
+      context: .
+      dockerfile: Dockerfile.collector
+    image: linktelligence/lan-collector:local
+    profiles: ["collector"]
+    network_mode: host
+    cap_add: [NET_RAW, NET_ADMIN]
+    environment:
+      PLATFORM_API_URL: ${COLLECTOR_API_URL:-http://127.0.0.1:8000}
+      PLATFORM_COLLECTOR_API_KEY: ${PLATFORM_COLLECTOR_API_KEY:?Set PLATFORM_COLLECTOR_API_KEY in .env}
+      COLLECTOR_SUBNET: ${COLLECTOR_SUBNET:-}
+      COLLECTOR_SITE: ${COLLECTOR_SITE:-default}
+      COLLECTOR_ID: ${COLLECTOR_ID:-docker-lan-collector}
+      COLLECTOR_INTERVAL_SECONDS: ${COLLECTOR_INTERVAL_SECONDS:-900}
+      COLLECTOR_SCAN_TIMEOUT: ${COLLECTOR_SCAN_TIMEOUT:-900}
+      COLLECTOR_NMAP_SERVICE: ${COLLECTOR_NMAP_SERVICE:-true}
+      COLLECTOR_TOP_PORTS: ${COLLECTOR_TOP_PORTS:-50}
+      COLLECTOR_HTTP_FINGERPRINT: ${COLLECTOR_HTTP_FINGERPRINT:-true}
+      COLLECTOR_PROMISCUOUS_DETECT: ${COLLECTOR_PROMISCUOUS_DETECT:-false}
+      COLLECTOR_SNMP_COMMUNITY: ${COLLECTOR_SNMP_COMMUNITY:-}
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  host-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    image: linktelligence/host-agent:local
+    profiles: ["agent"]
+    network_mode: host
+    pid: host
+    uts: host
+    environment:
+      LINKTELLIGENCE_SERVER_URL: ${AGENT_SERVER_URL:-http://127.0.0.1:8000}
+      LINKTELLIGENCE_CVE_API_KEY: ${CVE_AGENT_API_KEY:?Set CVE_AGENT_API_KEY in .env}
+      GRYPE_DB_CACHE_DIR: /var/cache/grype
+      AGENT_INTERVAL_SECONDS: ${AGENT_INTERVAL_SECONDS:-3600}
+    volumes:
+      - /:/host:ro
+      - grype-cache:/var/cache/grype
+    read_only: true
+    tmpfs:
+      - /tmp
+    command: ["sh", "-c", "while true; do python -m cve_researcher.agent --root /host --host-root /host; rc=$?; echo '[host-agent] scan exit:' $rc; sleep ${AGENT_INTERVAL_SECONDS:-3600}; done"]
+    restart: unless-stopped
+
+volumes:
+  linktelligence-data:
+  nuclei-templates:
+  nuclei-config:
+  grype-cache:
+
+networks:
+  linktelligence:
+    driver: bridge

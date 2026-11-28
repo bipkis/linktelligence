@@ -2,3 +2,14 @@ factory.yaml
 *LAO*
 plans
 *cache*
+
+# Local secrets, state and Python caches
+.env
+.env.*
+!.env.example
+data/
+*.sqlite3
+*.db
+.pytest_cache/
+__pycache__/
+*.py[cod]

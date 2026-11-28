@@ -10,7 +10,7 @@ from typing import Any
 
 
 def _database_path() -> Path:
-    configured = os.getenv("CVE_DB_PATH")
+    configured = os.getenv("LINKTELLIGENCE_DB_PATH") or os.getenv("CVE_DB_PATH")
     return Path(configured).expanduser() if configured else Path.cwd() / "data" / "linktelligence_cve.sqlite3"
 
 

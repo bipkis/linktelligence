@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .network_scanner import run_network_scan
 from .schemas import AgentReport
 from .storage import get_report, list_reports, save_report
+from linktelligence_platform.storage import record_agent_report, record_external_report
 
 router = APIRouter(prefix="/api/v1/cve", tags=["CVE Researcher"])
 
@@ -41,14 +42,63 @@ def require_agent(x_api_key: str | None = Header(default=None, alias="X-API-Key"
     _require_key("CVE_AGENT_API_KEY", x_api_key)
 
 
+def require_collector(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
+    collector_key = os.getenv("PLATFORM_COLLECTOR_API_KEY", "")
+    admin_key = os.getenv("CVE_ADMIN_API_KEY", "")
+    if not collector_key and not admin_key:
+        raise HTTPException(status_code=503, detail="No topology ingestion key is configured")
+    if not x_api_key or not any(
+        expected and hmac.compare_digest(x_api_key, expected)
+        for expected in (collector_key, admin_key)
+    ):
+        raise HTTPException(status_code=401, detail="Invalid or missing collector/admin API key")
+
+
+def _call_scanner_service(target: str) -> dict[str, Any]:
+    scanner_url = os.getenv("CVE_SCANNER_URL", "").rstrip("/")
+    if not scanner_url:
+        return run_network_scan(target)
+    import json
+    import urllib.error
+    import urllib.request
+    key = os.getenv("CVE_SCANNER_API_KEY", "")
+    if not key:
+        raise RuntimeError("CVE_SCANNER_API_KEY is not configured")
+    request = urllib.request.Request(
+        scanner_url + "/scan",
+        data=json.dumps({"target": target}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-API-Key": key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=int(os.getenv("CVE_SCANNER_HTTP_TIMEOUT", "1200"))) as response:
+            return json.loads(response.read(20_000_000).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read(2000).decode("utf-8", errors="replace")
+        raise RuntimeError(f"Scanner service returned HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Scanner service unavailable: {exc.reason}") from exc
+
+
 @router.get("/health")
 def cve_health() -> dict[str, Any]:
+    scanner_status: dict[str, Any] = {
+        "nmap_available": shutil.which(os.getenv("CVE_NMAP_BIN", "nmap")) is not None,
+        "nuclei_available": shutil.which(os.getenv("CVE_NUCLEI_BIN", "nuclei")) is not None,
+    }
+    scanner_url = os.getenv("CVE_SCANNER_URL", "").rstrip("/")
+    if scanner_url:
+        import json
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen(scanner_url + "/health", timeout=4) as response:
+                scanner_status = json.loads(response.read(100_000).decode("utf-8"))
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            scanner_status = {"status": "unavailable", "detail": str(exc)[:500]}
     return {
         "status": "ok",
-        "external_scanner": {
-            "nmap_available": shutil.which(os.getenv("CVE_NMAP_BIN", "nmap")) is not None,
-            "nuclei_available": shutil.which(os.getenv("CVE_NUCLEI_BIN", "nuclei")) is not None,
-        },
+        "external_scanner": scanner_status,
         "host_scanner": {
             "grype_available_on_server": shutil.which("grype") is not None,
             "note": "Grype normally runs on each host through the Linktelligence agent",
@@ -60,7 +110,7 @@ def cve_health() -> dict[str, Any]:
 @router.post("/network-scan", dependencies=[Depends(require_admin)])
 def network_scan(payload: NetworkScanRequest) -> dict[str, Any]:
     try:
-        report = run_network_scan(payload.target)
+        report = _call_scanner_service(payload.target)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -73,6 +123,7 @@ def network_scan(payload: NetworkScanRequest) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     report_id = save_report("external", report["target"], report)
+    record_external_report(report_id, report)
     return {"report_id": report_id, **report}
 
 
@@ -80,9 +131,11 @@ def network_scan(payload: NetworkScanRequest) -> dict[str, Any]:
 def ingest_agent_report(payload: AgentReport) -> dict[str, Any]:
     report = payload.model_dump(mode="json")
     report_id = save_report("agent", payload.hostname, report)
+    asset_key = record_agent_report(report_id, report)
     return {
         "status": "accepted",
         "report_id": report_id,
+        "asset_key": asset_key,
         "asset": payload.hostname,
         "findings_received": len(payload.findings),
     }

@@ -21,6 +21,9 @@ class AgentFinding(StrictModel):
 
 class AgentReport(StrictModel):
     hostname: str = Field(min_length=1, max_length=255)
+    machine_id: str = Field(default="", max_length=128)
+    ip_addresses: list[str] = Field(default_factory=list, max_length=32)
+    mac_addresses: list[str] = Field(default_factory=list, max_length=32)
     os_name: str = Field(default="unknown", max_length=255)
     os_version: str = Field(default="unknown", max_length=255)
     architecture: str = Field(default="unknown", max_length=64)

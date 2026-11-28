@@ -1,0 +1,27 @@
+FROM python:3.12-slim
+
+ARG TARGETARCH
+ARG GRYPE_VERSION=0.122.1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    GRYPE_DB_CACHE_DIR=/var/cache/grype
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN case "$TARGETARCH" in \
+      amd64) GRYPE_ARCH=amd64 ;; \
+      arm64) GRYPE_ARCH=arm64 ;; \
+      *) echo "Unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_${GRYPE_ARCH}.tar.gz" -o /tmp/grype.tar.gz \
+    && tar -xzf /tmp/grype.tar.gz -C /tmp grype \
+    && install -m 0755 /tmp/grype /usr/local/bin/grype \
+    && rm -f /tmp/grype /tmp/grype.tar.gz
+
+WORKDIR /app
+COPY cve_researcher /app/cve_researcher
+ENV PYTHONPATH=/app
+RUN mkdir -p /var/cache/grype
+CMD ["python", "-m", "cve_researcher.agent", "--root", "/host", "--host-root", "/host"]

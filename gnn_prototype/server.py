@@ -43,6 +43,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from cve_researcher.api import router as cve_router
+from linktelligence_platform.api import router as platform_router
 
 MODEL_PATH = os.path.join(HERE, "best_model.pt")
 DEMO_SAMPLE_PATH = os.path.join(
@@ -146,16 +147,26 @@ class TopologyRequest(BaseModel):
 app = FastAPI(
     title="Linktelligence GNN Expertise API",
     description="Submit a LAN topology and get GNN model predictions and CVE assessments.",
-    version="1.1.0",
+    version="1.2.0",
 )
 
 app.include_router(cve_router)
+app.include_router(platform_router)
+
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "LINKTELLIGENCE_CORS_ORIGINS",
+        "http://127.0.0.1:8080,http://localhost:8080",
+    ).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # prototype: the frontend is a static file, may be opened from file://
+    allow_origins=CORS_ORIGINS,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
 
 

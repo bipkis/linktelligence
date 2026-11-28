@@ -1206,7 +1206,21 @@ def cmd_collect(args: argparse.Namespace) -> Dict:
 
     # --- 8. Чистим служебные поля ---
     out_nodes = [{"id": n["id"], "type": n["type"]} for n in nodes]
-    topo = {"nodes": out_nodes, "edges": edges}
+    asset_metadata = []
+    for node in nodes:
+        metadata = {
+            "node_id": node["id"],
+            "node_type": node["type"],
+            "ip": node.get("_ip", ""),
+            "mac_address": node.get("_mac", ""),
+        }
+        try:
+            import socket
+            metadata["hostname"] = socket.gethostbyaddr(node["_ip"])[0] if node.get("_ip") else ""
+        except (OSError, KeyError):
+            metadata["hostname"] = ""
+        asset_metadata.append(metadata)
+    topo = {"nodes": out_nodes, "edges": edges, "assets": asset_metadata}
 
     validate_topology(topo, strict=True)
     _print_summary(topo, nodes)
@@ -1417,9 +1431,18 @@ def cmd_send(args: argparse.Namespace) -> Dict:
         sys.exit(2)
 
     base = args.url.rstrip("/")
-    url = f"{base}/api/analyze"
+    if args.legacy:
+        url = f"{base}/api/analyze"
+        headers = {}
+    else:
+        url = f"{base}/api/v1/platform/topology"
+        api_key = args.api_key or os.getenv("PLATFORM_COLLECTOR_API_KEY", "")
+        if not api_key:
+            print("[send] задайте --api-key или PLATFORM_COLLECTOR_API_KEY", file=sys.stderr)
+            sys.exit(2)
+        headers = {"X-API-Key": api_key}
     print(f"[send] POST {url}", file=sys.stderr)
-    rc, out, err = _http_post_json(url, topo, timeout=args.timeout)
+    rc, out, err = _http_post_json(url, topo, timeout=args.timeout, headers=headers)
     if rc != 200:
         print(f"HTTP {rc}: {err}", file=sys.stderr)
         sys.exit(1)
@@ -1428,14 +1451,14 @@ def cmd_send(args: argparse.Namespace) -> Dict:
     return data
 
 
-def _http_post_json(url: str, payload: Dict, timeout: int = 30) -> Tuple[int, str, str]:
+def _http_post_json(url: str, payload: Dict, timeout: int = 30, headers: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     """Минимальный POST JSON на stdlib (urllib.request)."""
     import urllib.request
     import urllib.error
 
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+        url, data=body, headers={"Content-Type": "application/json", **(headers or {})}, method="POST"
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -1572,6 +1595,8 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("file", help="JSON-файл топологии")
     pe.add_argument("--url", default="http://localhost:8000")
     pe.add_argument("--timeout", type=int, default=30)
+    pe.add_argument("--api-key", default=None, help="ключ PLATFORM_COLLECTOR_API_KEY")
+    pe.add_argument("--legacy", action="store_true", help="отправить только в старый /api/analyze без сохранения активов")
 
     # validate
     pv = sub.add_parser("validate", help="проверить файл против схемы API")
