@@ -1,0 +1,142 @@
+# CVE Researcher
+
+CVE Researcher adds two complementary vulnerability-assessment paths to Linktelligence:
+
+1. **External/network scan:** Nmap inventories TCP services and performs lightweight version detection. Nuclei runs a constrained set of community templates against discovered HTTP(S) services.
+2. **Internal/host scan:** a small Python agent runs Grype on the local filesystem, normalizes package vulnerability matches and sends the report to the Linktelligence API.
+
+The module is an assessment/inventory tool. It does not exploit findings, attempt logins, brute-force credentials, run denial-of-service checks, or deploy fixes.
+
+## Components and data flow
+
+```text
+Operator
+  | POST /api/v1/cve/network-scan (admin X-API-Key)
+  v
+FastAPI -> target allowlist -> Nmap -> HTTP(S) endpoints -> Nuclei templates
+  |                                                |
+  +---------------------- SQLite <----------------+
+                         ^
+                         |
+Host -> cve_researcher.agent -> Grype local filesystem scan
+                         |
+                         + POST /api/v1/cve/agent-reports (agent X-API-Key)
+```
+
+Reports are stored in SQLite. The existing GNN endpoint `POST /api/analyze` remains unchanged.
+
+## 1. Install external scanner dependencies
+
+Install Nmap and Nuclei on the Linktelligence server and ensure both executables are in `PATH`.
+
+- Nmap: https://nmap.org/download.html
+- Nuclei: https://github.com/projectdiscovery/nuclei/releases
+
+Install/update Nuclei community templates as an administrator before enabling scans:
+
+```bash
+nuclei -update-templates
+```
+
+The scanner uses TCP connect scanning with lightweight service detection (`-sT -sV --version-light`), a bounded top-port list, and a moderate timing profile. Nuclei is restricted to `cve,misconfig` tags and medium/high/critical severity; templates tagged `dos,intrusive,bruteforce,fuzz,headless` are excluded. Raw request/response bodies are not stored. Template updates are deliberately not performed inside an API request.
+
+Nuclei community templates change over time. Review and pin/update the template set according to your change-control process. A template-based match is an indication requiring validation, not proof that the vulnerable condition is exploitable.
+
+## 2. Configure server
+
+Example (Linux shell):
+
+```bash
+export CVE_ADMIN_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export CVE_AGENT_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+
+# Only networks you own or are explicitly authorized to assess:
+export CVE_ALLOWED_CIDRS="10.20.0.0/24,10.30.5.10/32"
+export CVE_MAX_TARGETS=256
+export CVE_DB_PATH="/var/lib/linktelligence/cve.sqlite3"
+
+cd gnn_prototype
+python server.py
+```
+
+The default target allowlist is empty. External scans fail closed until `CVE_ALLOWED_CIDRS` is configured. Targets must be IP addresses or CIDRs; DNS names are intentionally rejected. Every address in the submitted range must be covered by the allowlist. Do not expose the API directly to the Internet; put it behind TLS and restrict network access.
+
+For a service deployment, provide the same environment variables through the service manager/secret store rather than putting secrets in source control or command history. Use separate admin and agent keys. Rotate keys periodically.
+
+## 3. External scan API
+
+Check tool availability:
+
+```bash
+curl http://127.0.0.1:8000/api/v1/cve/health
+```
+
+Start an authorized scan:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/cve/network-scan \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $CVE_ADMIN_API_KEY" \
+  -d '{"target":"10.20.0.15"}'
+```
+
+A small authorized subnet can be scanned the same way, for example `10.20.0.0/24`. The current default cap is 256 addresses per request. The response includes discovered hosts, open services, template findings, warnings and a persisted `report_id`.
+
+Retrieve reports:
+
+```bash
+curl -H "X-API-Key: $CVE_ADMIN_API_KEY" \
+  "http://127.0.0.1:8000/api/v1/cve/reports?limit=50"
+
+curl -H "X-API-Key: $CVE_ADMIN_API_KEY" \
+  "http://127.0.0.1:8000/api/v1/cve/reports/REPORT_UUID"
+```
+
+## 4. Install and run the internal host agent
+
+Install Grype on each Linux endpoint. Grype scans directory/filesystem targets and matches discovered packages against its vulnerability database. The agent uses Grype's JSON output and sends only normalized package/CVE metadata plus OS identity and listening TCP port numbers.
+
+- Grype installation: https://github.com/anchore/grype
+- Scan target documentation: https://oss.anchore.com/docs/guides/vulnerability/scan-targets/
+
+On the host:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+# Copy/clone the cve_researcher package or install the Linktelligence agent package.
+export LINKTELLIGENCE_SERVER_URL="https://linktelligence.example"
+export LINKTELLIGENCE_CVE_API_KEY="the-agent-key"
+python -m cve_researcher.agent --root /
+```
+
+Use a dedicated service account with the minimum filesystem access required by your policy. Scanning the full `/` filesystem gives broader package visibility; non-root execution may produce incomplete results. The agent uses the host operating system's CA trust store for HTTPS and does not provide an insecure TLS bypass.
+
+Local dry run without uploading:
+
+```bash
+python -m cve_researcher.agent --root / --no-upload
+```
+
+The agent's default scan timeout is 30 minutes. Grype may need Internet access to update its vulnerability database; for isolated hosts, pre-populate/manage the Grype DB using your organization's approved offline process.
+
+## API routes
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/v1/cve/health` | none | Component and executable status |
+| POST | `/api/v1/cve/network-scan` | admin key | External scan of an allowlisted IP/CIDR |
+| POST | `/api/v1/cve/agent-reports` | agent key | Receive local Grype report |
+| GET | `/api/v1/cve/reports` | admin key | List reports |
+| GET | `/api/v1/cve/reports/{report_id}` | admin key | Retrieve a full report |
+
+Auth header: `X-API-Key`. Set `CVE_ADMIN_API_KEY` and `CVE_AGENT_API_KEY` to different high-entropy values.
+
+## Limitations and production hardening
+
+- Nmap service banners can be incomplete or misleading; Nuclei findings and version observations should be verified before remediation.
+- Nuclei checks only discovered HTTP(S) services in this integration. It is not a replacement for a full authenticated network vulnerability-management platform.
+- Grype coverage depends on package metadata and its current vulnerability database. It does not establish whether a runtime process is reachable or exploitable.
+- The API currently executes one external scan synchronously in a FastAPI worker. For larger environments, move scans to a background job queue and isolate scanner workers.
+- Before multi-tenant production use, add per-agent credentials/identity binding, report retention controls, database backups, audit logging, TLS termination, and rate limiting at the reverse proxy.
+- Never scan third-party systems without explicit authorization.

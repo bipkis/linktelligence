@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -37,6 +38,12 @@ MAX_NODES = 100
 MAX_EDGES = 500
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from cve_researcher.api import router as cve_router
+
 MODEL_PATH = os.path.join(HERE, "best_model.pt")
 DEMO_SAMPLE_PATH = os.path.join(
     HERE,
@@ -138,9 +145,11 @@ class TopologyRequest(BaseModel):
 
 app = FastAPI(
     title="Linktelligence GNN Expertise API",
-    description="Submit a LAN topology and get GNN model predictions.",
-    version="1.0.0",
+    description="Submit a LAN topology and get GNN model predictions and CVE assessments.",
+    version="1.1.0",
 )
+
+app.include_router(cve_router)
 
 app.add_middleware(
     CORSMiddleware,
