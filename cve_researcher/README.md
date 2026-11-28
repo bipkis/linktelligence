@@ -5,7 +5,7 @@ CVE Researcher adds two complementary vulnerability-assessment paths to Linktell
 1. **External/network scan:** Nmap inventories TCP services and performs lightweight version detection. Nuclei runs a constrained set of community templates against discovered HTTP(S) services.
 2. **Internal/host scan:** a small Python agent runs Grype on the local filesystem, normalizes package vulnerability matches and sends the report to the Linktelligence API.
 
-The module is an assessment/inventory tool. It does not exploit findings, attempt logins, brute-force credentials, run denial-of-service checks, or deploy fixes.
+The module is an assessment/inventory tool; it does not contain a standalone exploit engine, credential guessing, or remediation/deployment logic. However, Nuclei community templates are active checks and send HTTP requests; a template can still cause application-side effects even when intrusive/DoS tags are excluded. Review and pin the template set, test it against staging first, and run production scans only in an approved maintenance window.
 
 ## Components and data flow
 
@@ -38,7 +38,7 @@ Install/update Nuclei community templates as an administrator before enabling sc
 nuclei -update-templates
 ```
 
-The scanner uses TCP connect scanning with lightweight service detection (`-sT -sV --version-light`), a bounded top-port list, and a moderate timing profile. Nuclei is restricted to `cve,misconfig` tags and medium/high/critical severity; templates tagged `dos,intrusive,bruteforce,fuzz,headless` are excluded. Raw request/response bodies are not stored. Template updates are deliberately not performed inside an API request.
+The scanner uses TCP connect scanning with lightweight service detection (`-sT -sV --version-light`), a bounded top-port list, and a moderate timing profile. Nuclei is restricted to `cve,misconfig` tags and medium/high/critical severity; templates tagged `dos,intrusive,bruteforce,fuzz,headless` are excluded. This filtering is a risk reduction, not a guarantee that every remaining template is side-effect-free: inspect the selected templates and test them against staging before production use. Raw request/response bodies are not stored. Template updates are deliberately not performed inside an API request.
 
 Nuclei community templates change over time. Review and pin/update the template set according to your change-control process. A template-based match is an indication requiring validation, not proof that the vulnerable condition is exploitable.
 
@@ -140,3 +140,14 @@ Auth header: `X-API-Key`. Set `CVE_ADMIN_API_KEY` and `CVE_AGENT_API_KEY` to dif
 - The API currently executes one external scan synchronously in a FastAPI worker. For larger environments, move scans to a background job queue and isolate scanner workers.
 - Before multi-tenant production use, add per-agent credentials/identity binding, report retention controls, database backups, audit logging, TLS termination, and rate limiting at the reverse proxy.
 - Never scan third-party systems without explicit authorization.
+
+
+## Run the unit tests
+
+From the repository root, with the project's test dependencies installed:
+
+```bash
+python -m pytest -q cve_researcher/tests
+```
+
+These tests cover allowlist enforcement, scan-output parsing, Grype report normalization, and SQLite persistence. External Nmap/Nuclei/Grype scans are not executed by the unit tests.
