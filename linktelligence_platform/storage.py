@@ -108,6 +108,10 @@ def _connect() -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_findings_asset ON platform_findings(asset_key);
         CREATE INDEX IF NOT EXISTS idx_findings_severity ON platform_findings(severity);
         CREATE INDEX IF NOT EXISTS idx_findings_status ON platform_findings(status);
+        CREATE INDEX IF NOT EXISTS idx_findings_source_status ON platform_findings(source, status);
+        CREATE INDEX IF NOT EXISTS idx_findings_severity_lower ON platform_findings(lower(severity));
+        CREATE INDEX IF NOT EXISTS idx_findings_last_seen ON platform_findings(last_seen);
+
         CREATE INDEX IF NOT EXISTS idx_topology_created ON topology_snapshots(created_at);
     """)
     return conn
@@ -569,38 +573,109 @@ def _finding_dict(row: sqlite3.Row) -> dict[str, Any]:
     return item
 
 
-def list_findings(
-    limit: int = 200,
+
+def list_findings_page(
+    limit: int = 50,
+    offset: int = 0,
     severity: str = "",
     source: str = "",
     status: str = "open",
-) -> list[dict[str, Any]]:
+    asset_key: str = "",
+    search: str = "",
+    sort_by: str = "severity",
+    sort_order: str = "asc",
+) -> tuple[list[dict[str, Any]], int]:
+    """Return one filtered findings page and the total number of matching rows."""
     limit = max(1, min(int(limit), 1000))
+    offset = max(0, min(int(offset), 1_000_000))
+
+    # SQL identifiers are selected only from this whitelist. User-provided
+    # values are always bound as query parameters below.
+    sort_expressions = {
+        "severity": (
+            "CASE lower(f.severity) "
+            "WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+            "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 "
+            "WHEN 'negligible' THEN 4 ELSE 5 END"
+        ),
+        "last_seen": "f.last_seen",
+        "first_seen": "f.first_seen",
+        "hostname": "lower(COALESCE(a.hostname, ''))",
+        "primary_ip": "lower(COALESCE(a.primary_ip, ''))",
+        "vulnerability_id": "lower(f.vulnerability_id)",
+        "source": "lower(f.source)",
+        "package": "lower(f.package)",
+    }
+    sort_by = str(sort_by or "severity").strip().lower()
+    if sort_by not in sort_expressions:
+        raise ValueError(f"Unsupported findings sort field: {sort_by}")
+    sort_order = str(sort_order or "asc").strip().lower()
+    if sort_order not in {"asc", "desc"}:
+        raise ValueError(f"Unsupported findings sort order: {sort_order}")
+
     clauses: list[str] = []
     params: list[Any] = []
     if severity:
         clauses.append("lower(f.severity)=?")
-        params.append(severity.lower())
+        params.append(str(severity).strip().lower())
     if source:
         clauses.append("lower(f.source)=?")
-        params.append(source.lower())
-    if status:
+        params.append(str(source).strip().lower())
+    if status and str(status).strip().lower() not in {"all", "*"}:
         clauses.append("lower(f.status)=?")
-        params.append(status.lower())
+        params.append(str(status).strip().lower())
+    if asset_key:
+        clauses.append("f.asset_key=?")
+        params.append(str(asset_key).strip())
+
+    search_value = str(search or "").strip()
+    if search_value:
+        # Escape LIKE metacharacters so search input is treated literally.
+        escaped = "".join(
+            "\\" + char if char in "\\%_" else char
+            for char in search_value
+        )
+        clauses.append("""(
+            f.vulnerability_id LIKE ? ESCAPE '\\'
+            OR f.title LIKE ? ESCAPE '\\'
+            OR f.package LIKE ? ESCAPE '\\'
+            OR f.matched_at LIKE ? ESCAPE '\\'
+            OR f.description LIKE ? ESCAPE '\\'
+            OR a.hostname LIKE ? ESCAPE '\\'
+            OR a.primary_ip LIKE ? ESCAPE '\\'
+        )""")
+        pattern = f"%{escaped}%"
+        params.extend([pattern] * 7)
+
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    severity_rank = sort_expressions["severity"]
+    order_expression = sort_expressions[sort_by]
+    order_sql = (
+        f"{order_expression} {sort_order.upper()}, "
+        f"{severity_rank} ASC, f.last_seen DESC, f.finding_key ASC"
+    )
+
     conn = _connect()
     try:
+        # Count and page are read under one SQLite snapshot.
+        conn.execute("BEGIN")
+        total = conn.execute(f"""
+            SELECT COUNT(*)
+            FROM platform_findings f
+            JOIN assets a ON a.asset_key=f.asset_key
+            {where}
+        """, params).fetchone()[0]
+
         rows = conn.execute(f"""
             SELECT f.*, a.hostname, a.primary_ip, a.asset_type
-            FROM platform_findings f JOIN assets a ON a.asset_key=f.asset_key
+            FROM platform_findings f
+            JOIN assets a ON a.asset_key=f.asset_key
             {where}
-            ORDER BY CASE lower(f.severity)
-                WHEN 'critical' THEN 0 WHEN 'high' THEN 1
-                WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-                f.last_seen DESC
-            LIMIT ?
-        """, (*params, limit)).fetchall()
-        return [{
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+        """, (*params, limit, offset)).fetchall()
+
+        items = [{
             **_finding_dict(row),
             "asset": {
                 "asset_key": row["asset_key"],
@@ -609,9 +684,28 @@ def list_findings(
                 "asset_type": row["asset_type"],
             },
         } for row in rows]
+        conn.commit()
+        return items, int(total)
     finally:
         conn.close()
 
+
+def list_findings(
+    limit: int = 200,
+    severity: str = "",
+    source: str = "",
+    status: str = "open",
+) -> list[dict[str, Any]]:
+    """Backward-compatible list API used by overview and existing callers."""
+    items, _ = list_findings_page(
+        limit=limit,
+        severity=severity,
+        source=source,
+        status=status,
+        sort_by="severity",
+        sort_order="asc",
+    )
+    return items
 
 def overview() -> dict[str, Any]:
     topology = latest_topology()
