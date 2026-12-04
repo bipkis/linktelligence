@@ -370,6 +370,36 @@ def test_grype_full_root_report_reconciles_missing_findings(tmp_path, monkeypatc
     assert current[0]["reopen_count"] == 1
 
 
+def test_grype_scoped_scan_does_not_mark_full_host_findings_not_observed(tmp_path, monkeypatch):
+    db = tmp_path / "grype-scoped.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+    base = {
+        "hostname": "agent-host",
+        "machine_id": "agent-host-id",
+        "ip_addresses": ["192.0.2.21"],
+        "os_name": "Debian",
+        "os_version": "13",
+    }
+    finding = {
+        "vulnerability_id": "CVE-2025-7777",
+        "severity": "medium",
+        "package": "curl",
+        "installed_version": "8.0.0",
+    }
+    record_agent_report("grype-full", {
+        **base, "scan_root": "/", "findings": [finding],
+    })
+    record_agent_report("grype-scoped", {
+        **base, "scan_root": "/opt/application", "findings": [],
+    })
+
+    items, total = list_findings_page(source="grype", status="open")
+    assert total == 1
+    assert items[0]["vulnerability_id"] == "CVE-2025-7777"
+    assert items[0]["seen_count"] == 1
+
+
 def test_findings_filters_search_sort_and_pagination(tmp_path, monkeypatch):
     db = tmp_path / "findings.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
