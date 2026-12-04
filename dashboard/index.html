@@ -141,7 +141,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
    </select>
   </label>
   <label>Статус
-   <select id="findingStatus"><option value="open">Открытые</option><option value="all">Все</option></select>
+   <select id="findingStatus"><option value="open">Наблюдаются</option><option value="not_observed">Не наблюдаются</option><option value="all">Все</option></select>
   </label>
   <label>Сортировать по
    <select id="findingSort">
@@ -162,7 +162,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   <button class="primary" onclick="applyFindingFilters()">Применить фильтры</button>
   <button onclick="resetFindingFilters()">Сбросить</button>
  </div>
- <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Severity</th><th>Тип</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="8" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Severity</th><th>Тип</th><th>Состояние / повторы</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="9" class="empty">Нет данных.</td></tr></tbody></table></div>
  <div class="pager">
   <span id="findingsPageInfo" class="muted">Нет данных</span>
   <div><button id="findingsPrev" onclick="changeFindingsPage(-1)" disabled>Назад</button>
@@ -199,6 +199,11 @@ function findingTypeLabel(value){
  };
  const key=String(value||"unclassified").toLowerCase();
  return labels[key]||"Не классифицировано";
+}
+function findingStatusLabel(value){
+ const labels={open:"Наблюдается",not_observed:"Не наблюдается"};
+ const key=String(value||"open").toLowerCase();
+ return labels[key]||key;
 }
 async function connect(){
  adminKey=$("apiKey").value.trim();
@@ -247,7 +252,8 @@ function renderOverview(d){
   +" · Сервисы: "+(types.service_detection||0)
   +" · Экспозиции: "+(types.exposure||0)
   +" · Конфигурации: "+(types.misconfiguration||0)
-  +" · Индикаторы угроз: "+(types.threat_detection||0);
+  +" · Индикаторы угроз: "+(types.threat_detection||0)
+  +" · Не наблюдаются: "+(d.not_observed_findings||0);
 }
 function renderTopologyGraph(topology,assetLinks=[]){
  const svg=$("topologyGraph"),nodes=topology.nodes||[],edges=topology.edges||[];
@@ -419,7 +425,7 @@ function changeFindingsPage(direction){
  loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
 }
 function renderFindings(items){
- $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="8" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
+ $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><span class="pill">'+esc(findingStatusLabel(f.status))+'</span><br><small>Наблюдений: '+Number(f.seen_count||1)+' · Возобновлений: '+Number(f.reopen_count||0)+'</small></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="9" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
 }
 async function loadTopologySample(){
  try{const response=await fetch("/api/sample");if(!response.ok)throw new Error("Не удалось загрузить пример");const data=await response.json();$("topologyJson").value=JSON.stringify(data,null,2);$("topologyUploadStatus").textContent="Демо-топология загружена.";}
@@ -448,7 +454,7 @@ async function startScan(){
  const button=$("scanBtn");button.disabled=true;$("scanStatus").textContent="Сканирование выполняется. Длительность зависит от сети и количества сервисов.";
  try{
   const result=await api("/api/v1/cve/network-scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target})});
-  const summary=result.summary||{};const httpFindings=summary.nuclei_http_findings??summary.nuclei_findings??0;const networkFindings=summary.nuclei_network_findings??summary.nuclei_tcp_findings??0;$("scanStatus").textContent="Готово: "+(summary.hosts_discovered||0)+" хостов, "+(summary.nuclei_findings||0)+" находок (HTTP(S): "+httpFindings+", TCP/SSL: "+networkFindings+"). Report ID: "+result.report_id;
+  const summary=result.summary||{};const lifecycle=result.lifecycle||{};const httpFindings=summary.nuclei_http_findings??summary.nuclei_findings??0;const networkFindings=summary.nuclei_network_findings??summary.nuclei_tcp_findings??0;$("scanStatus").textContent="Готово: "+(summary.hosts_discovered||0)+" хостов, "+(summary.nuclei_findings||0)+" находок (HTTP(S): "+httpFindings+", TCP/SSL: "+networkFindings+"). Возобновлено: "+(lifecycle.reopened||0)+", больше не наблюдаются: "+(lifecycle.marked_not_observed||0)+". Report ID: "+result.report_id;
   await refreshAll();
  }catch(e){$("scanStatus").textContent="Ошибка: "+e.message;}
  finally{button.disabled=false;}
