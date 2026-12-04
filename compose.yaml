@@ -134,7 +134,24 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    command: ["sh", "-c", "while true; do python -m cve_researcher.agent --root /host --host-root /host; rc=$?; echo '[host-agent] scan exit:' $rc; sleep $GRYPE_SCAN_INTERVAL_SECONDS; done"]
+    command:
+      - sh
+      - -c
+      - |
+        interval="$${GRYPE_SCAN_INTERVAL_SECONDS}"
+        case "$$interval" in
+          ''|*[!0-9]*) echo "GRYPE_SCAN_INTERVAL_SECONDS must be an integer >= 60" >&2; exit 2 ;;
+        esac
+        if [ "$$interval" -lt 60 ]; then
+          echo "GRYPE_SCAN_INTERVAL_SECONDS must be >= 60" >&2
+          exit 2
+        fi
+        while true; do
+          python -m cve_researcher.agent --root /host --host-root /host
+          rc=$$?
+          echo "[host-agent] scan exit: $$rc"
+          sleep "$$interval"
+        done
     restart: unless-stopped
 
 volumes:
