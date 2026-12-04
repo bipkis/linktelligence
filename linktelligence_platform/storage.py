@@ -869,10 +869,11 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 raw=finding,
             )
 
-        # Only an explicitly declared full-root Grype scan can prove that a
-        # previously reported package finding was absent. Scoped/legacy reports
-        # update observations but never resolve findings outside their scope.
-        if report.get("scan_root") == "/":
+        # Only an explicitly declared full-host Grype scan can prove that a
+        # previously reported package finding was absent. This also supports a
+        # whole-host bind mount (for example /host == host_root in Docker).
+        # Scoped/legacy reports never reconcile findings outside their scope.
+        if report.get("scan_is_full_host") is True:
             observed = {
                 row["finding_key"]
                 for row in conn.execute(
