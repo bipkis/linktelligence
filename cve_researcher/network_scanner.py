@@ -292,6 +292,19 @@ def _build_service_scan_plan(
     return groups, target_profiles, list(skipped.values()), truncated_count
 
 
+
+def _combine_nuclei_phase_statuses(statuses: list[str]) -> str:
+    """Combine the outcomes of multiple service-profile Nuclei runs."""
+    if not statuses:
+        return "skipped_no_templates"
+    if all(status == "completed" for status in statuses):
+        return "completed"
+    if any(status == "completed" for status in statuses):
+        return "partial"
+    if any(status == "timeout" for status in statuses):
+        return "timeout"
+    return "failed"
+
 def _extract_nuclei_ip(value: Any) -> str:
     """Extract an IP from an IP, IP:PORT, bracketed IPv6 target, or URL."""
     candidate = str(value or "").strip()
