@@ -5,7 +5,7 @@ CVE Researcher adds two complementary vulnerability-assessment paths to Linktell
 1. **External/network scan:** Nmap inventories open TCP services and performs lightweight version detection. Nuclei runs the existing constrained HTTP(S) checks and a separate TCP/SSL template phase against discovered IP:PORT endpoints.
 2. **Internal/host scan:** a small Python agent runs Grype on the local filesystem, normalizes package vulnerability matches and sends the report to the Linktelligence API.
 
-The module is an assessment/inventory tool; it does not contain a standalone exploit engine, credential guessing, or remediation/deployment logic. However, Nuclei community templates are active checks and send HTTP requests; a template can still cause application-side effects even when intrusive/DoS tags are excluded. Review and pin the template set, test it against staging first, and run production scans only in an approved maintenance window.
+The module is an assessment/inventory tool; it does not contain a standalone exploit engine, credential guessing, or remediation/deployment logic. Nuclei HTTP templates send HTTP requests, while TCP/SSL templates establish connections and may send protocol-specific payloads. A template can still cause application-side effects even when intrusive/DoS tags are excluded. Review and pin the template set, test it against staging first, and run production scans only in an approved maintenance window.
 
 ## Components and data flow
 
