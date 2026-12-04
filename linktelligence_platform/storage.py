@@ -636,6 +636,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
                 coverage_by_asset.setdefault(asset_key, {}).setdefault(phase, {})[(ip, port)] = scope_signature
 
         observed_keys: set[str] = set()
+        reopened_keys: set[str] = set()
         for finding in report.get("findings", []):
             host = _clean(finding.get("ip") or finding.get("host"), 255)
             normalized_ip = _ip(host)
@@ -661,6 +662,19 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
 
             cve_ids = finding.get("cve_ids") or [finding.get("template_id") or "unknown"]
             for vulnerability_id in cve_ids:
+                expected_key = _finding_key_for(
+                    asset_key=asset_key,
+                    source="nuclei",
+                    vulnerability_id=str(vulnerability_id),
+                    matched_at=str(finding.get("matched_at") or ""),
+                    raw=raw_finding,
+                )
+                previous = conn.execute(
+                    "SELECT status FROM platform_findings WHERE finding_key=?",
+                    (expected_key,),
+                ).fetchone()
+                if previous and previous["status"] != "open":
+                    reopened_keys.add(expected_key)
                 finding_key = _upsert_finding(
                     conn, asset_key=asset_key, source="nuclei",
                     vulnerability_id=str(vulnerability_id),
@@ -683,7 +697,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
         )
         conn.commit()
         return {
-            "reopened": 0,
+            "reopened": len(reopened_keys),
             "marked_not_observed": not_observed,
         }
     except Exception:
