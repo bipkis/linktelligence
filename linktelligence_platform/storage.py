@@ -1165,6 +1165,9 @@ def overview() -> dict[str, Any]:
             "SELECT COUNT(*) FROM platform_findings WHERE status='open' "
             "AND lower(finding_type) NOT IN ('service_detection','informational')"
         ).fetchone()[0]
+        not_observed_count = conn.execute(
+            "SELECT COUNT(*) FROM platform_findings WHERE status='not_observed'"
+        ).fetchone()[0]
         scan_count = conn.execute("SELECT COUNT(*) FROM scan_reports").fetchone()[0]             if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_reports'"
             ).fetchone() else 0
@@ -1180,6 +1183,7 @@ def overview() -> dict[str, Any]:
         "agents_reporting": agent_count,
         "open_findings": finding_count,
         "open_security_findings": security_finding_count,
+        "not_observed_findings": not_observed_count,
         "findings_by_severity": by_severity,
         "findings_by_source": {row["source"]: row["count"] for row in source_rows},
         "findings_by_type": {
