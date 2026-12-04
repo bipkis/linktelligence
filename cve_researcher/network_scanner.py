@@ -260,7 +260,7 @@ def _run_nuclei_phase(
 
 
 def run_network_scan(target: str) -> dict[str, Any]:
-    """Run bounded Nmap discovery and HTTP + TCP/SSL Nuclei template checks."""
+    """Run bounded Nmap discovery and HTTP + allowlisted TCP/SSL Nuclei checks."""
     network = validate_scan_target(target)
     target_text = network.with_prefixlen
     nmap_bin = shutil.which(os.getenv("CVE_NMAP_BIN", "nmap"))
