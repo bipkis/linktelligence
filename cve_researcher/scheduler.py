@@ -95,7 +95,10 @@ def main() -> int:
             print(
                 f"[scan-scheduler] completed report={result.get('report_id', 'unknown')} "
                 f"hosts={summary.get('hosts_discovered', 0)} "
-                f"nuclei_findings={summary.get('nuclei_findings', 0)}",
+                f"nuclei_findings={summary.get('nuclei_findings', 0)} "
+                f"http_findings={summary.get('nuclei_http_findings', 0)} "
+                f"tcp_targets={summary.get('nuclei_network_targets', summary.get('nuclei_tcp_targets', 0))} "
+                f"tcp_findings={summary.get('nuclei_network_findings', summary.get('nuclei_tcp_findings', 0))}",
                 flush=True,
             )
         except Exception as exc:
