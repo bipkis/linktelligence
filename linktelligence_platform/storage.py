@@ -462,7 +462,141 @@ def save_topology(
     return snapshot_id
 
 
-def record_external_report(report_id: str, report: dict[str, Any]) -> None:
+def _scan_target_endpoint(target: str, phase: str) -> tuple[str, int] | None:
+    """Return normalized (IP, port) for an endpoint explicitly scanned by Nuclei."""
+    from urllib.parse import urlparse
+
+    value = str(target or "").strip()
+    if not value:
+        return None
+    if phase == "http":
+        try:
+            parsed = urlparse(value)
+            host = parsed.hostname or ""
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        except ValueError:
+            return None
+    else:
+        if value.startswith("[") and "]" in value:
+            close = value.index("]")
+            host = value[1:close]
+            suffix = value[close + 1:]
+            if not suffix.startswith(":"):
+                return None
+            port_text = suffix[1:]
+        else:
+            host, separator, port_text = value.rpartition(":")
+            if not separator:
+                return None
+        if not port_text.isdigit():
+            return None
+        port = int(port_text)
+    normalized_ip = _ip(host)
+    if not normalized_ip or not 1 <= int(port) <= 65535:
+        return None
+    return normalized_ip, int(port)
+
+
+def _finding_endpoint(raw: dict[str, Any], matched_at: str) -> tuple[str, str, int] | None:
+    """Return (phase, IP, port) for a stored Nuclei finding with reliable endpoint data."""
+    from urllib.parse import urlparse
+
+    protocol = str(raw.get("protocol") or raw.get("type") or "").strip().lower()
+    phase = "http" if protocol in {"http", "https"} else (
+        "network" if protocol in {"tcp", "ssl"} else ""
+    )
+    if not phase:
+        candidate = str(matched_at or "")
+        if candidate.startswith(("http://", "https://")):
+            phase = "http"
+        else:
+            return None
+
+    matched_endpoint = _scan_target_endpoint(matched_at, phase)
+    ip = _ip(str(raw.get("ip") or ""))
+    if not ip:
+        ip = _ip(str(raw.get("host") or ""))
+    if not ip and matched_endpoint:
+        ip = matched_endpoint[0]
+
+    port_value = raw.get("port")
+    try:
+        port = int(port_value) if str(port_value or "").isdigit() else 0
+    except (TypeError, ValueError):
+        port = 0
+    if not port and matched_endpoint:
+        port = matched_endpoint[1]
+    if not port and phase == "http":
+        try:
+            parsed = urlparse(matched_at)
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        except ValueError:
+            port = 0
+    if not ip or not 1 <= port <= 65535:
+        return None
+    return phase, ip, port
+
+
+def _scan_scope_signature(phase: str, coverage: dict[str, Any]) -> str:
+    """Fingerprint the template selector so changed scan profiles do not resolve findings."""
+    fields = {
+        "phase": phase,
+        "tags": sorted(str(x).strip().lower() for x in coverage.get("tags", []) if str(x).strip()),
+        "template_paths": sorted(str(x).strip() for x in coverage.get("template_paths", []) if str(x).strip()),
+        "types": sorted(str(x).strip().lower() for x in coverage.get("types", []) if str(x).strip()),
+        "severity": str(coverage.get("severity") or "").strip().lower(),
+    }
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
+
+def _mark_unobserved_nuclei(
+    conn: sqlite3.Connection,
+    *,
+    coverage_by_asset: dict[str, dict[str, dict[int, str]]],
+    observed_keys: set[str],
+    report_id: str,
+) -> int:
+    """Mark findings absent from a successful scan of the same endpoint and profile."""
+    if not coverage_by_asset:
+        return 0
+    asset_keys = sorted(coverage_by_asset)
+    placeholders = ",".join("?" for _ in asset_keys)
+    rows = conn.execute(
+        f"SELECT finding_key, asset_key, matched_at, raw_json FROM platform_findings "
+        f"WHERE lower(source)='nuclei' AND status='open' AND asset_key IN ({placeholders})",
+        asset_keys,
+    ).fetchall()
+    now = utc_now()
+    changed = 0
+    for row in rows:
+        try:
+            raw = json.loads(row["raw_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        endpoint = _finding_endpoint(raw, row["matched_at"])
+        if endpoint is None:
+            continue
+        phase, ip, port = endpoint
+        expected_scope = coverage_by_asset.get(row["asset_key"], {}).get(phase, {}).get(port)
+        # Historical findings without an explicit scope fingerprint are retained:
+        # their exact template-selection profile cannot be proven retrospectively.
+        if not expected_scope or raw.get("scan_scope") != expected_scope:
+            continue
+        if row["finding_key"] in observed_keys:
+            continue
+        conn.execute(
+            "UPDATE platform_findings SET status='not_observed', not_observed_at=?, "
+            "last_checked_at=?, last_checked_report_id=? "
+            "WHERE finding_key=? AND status='open'",
+            (now, now, report_id, row["finding_key"]),
+        )
+        changed += 1
+    return changed
+
+
+def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, int]:
     conn = _connect()
     try:
         conn.execute("BEGIN")
@@ -481,17 +615,34 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> None:
             if ip:
                 ip_to_asset[ip] = key
 
+        # A phase only contributes coverage when it completed successfully.
+        # Coverage is endpoint- and template-profile-specific; absent matches from
+        # failed, skipped, changed-profile, or unscanned endpoints are not resolved.
+        coverage_by_asset: dict[str, dict[str, dict[int, str]]] = {}
+        scan_coverage = report.get("scan_coverage") or {}
+        for phase in ("http", "network"):
+            phase_coverage = scan_coverage.get(phase) or {}
+            if phase_coverage.get("status") != "completed":
+                continue
+            scope_signature = _scan_scope_signature(phase, phase_coverage)
+            for target in phase_coverage.get("targets", []):
+                endpoint = _scan_target_endpoint(str(target), phase)
+                if endpoint is None:
+                    continue
+                ip, port = endpoint
+                asset_key = ip_to_asset.get(ip)
+                if not asset_key:
+                    continue
+                coverage_by_asset.setdefault(asset_key, {}).setdefault(phase, {})[port] = scope_signature
+
+        observed_keys: set[str] = set()
         for finding in report.get("findings", []):
             host = _clean(finding.get("ip") or finding.get("host"), 255)
             normalized_ip = _ip(host)
             if not normalized_ip:
                 matched = _clean(finding.get("matched_at"), 2048)
-                try:
-                    from urllib.parse import urlparse
-                    parsed_host = urlparse(matched).hostname or ""
-                except ValueError:
-                    parsed_host = ""
-                normalized_ip = _ip(parsed_host)
+                endpoint = _finding_endpoint(finding, matched)
+                normalized_ip = endpoint[1] if endpoint else ""
             asset_key = ip_to_asset.get(normalized_ip)
             if not asset_key and normalized_ip:
                 asset_key = _upsert_asset(
@@ -499,9 +650,18 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> None:
                 )
             if not asset_key:
                 continue
+
+            raw_finding = dict(finding)
+            endpoint = _finding_endpoint(raw_finding, str(raw_finding.get("matched_at") or ""))
+            if endpoint:
+                phase, ip, port = endpoint
+                scope_signature = coverage_by_asset.get(asset_key, {}).get(phase, {}).get(port)
+                if scope_signature:
+                    raw_finding["scan_scope"] = scope_signature
+
             cve_ids = finding.get("cve_ids") or [finding.get("template_id") or "unknown"]
             for vulnerability_id in cve_ids:
-                _upsert_finding(
+                finding_key = _upsert_finding(
                     conn, asset_key=asset_key, source="nuclei",
                     vulnerability_id=str(vulnerability_id),
                     title=finding.get("title") or finding.get("template_id") or str(vulnerability_id),
@@ -511,9 +671,21 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> None:
                     reference_url=(finding.get("references") or [""])[0],
                     matched_at=finding.get("matched_at", ""),
                     scan_report_id=report_id,
-                    raw=finding,
+                    raw=raw_finding,
                 )
+                observed_keys.add(finding_key)
+
+        not_observed = _mark_unobserved_nuclei(
+            conn,
+            coverage_by_asset=coverage_by_asset,
+            observed_keys=observed_keys,
+            report_id=report_id,
+        )
         conn.commit()
+        return {
+            "reopened": 0,
+            "marked_not_observed": not_observed,
+        }
     except Exception:
         conn.rollback()
         raise
