@@ -58,7 +58,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   </div>
   <div id="sources" class="muted" style="margin-top:16px">Источники: Nuclei, Grype</div>
   <div class="topobar"><i id="severityBar" style="width:0%"></i></div>
-  <small>Доля Critical/High среди открытых находок</small>
+  <small>Доля Critical/High среди security findings; обнаружения сервисов не учитываются</small>
  </div>
  <div class="panel">
   <h2>Последняя экспертиза топологии</h2>
@@ -238,7 +238,7 @@ function renderOverview(d){
  }
  const counts=d.findings_by_severity||{};
  for(const name of ["critical","high","medium","low"]) $(name+"Count").textContent=counts[name]||0;
- const total=d.open_findings||0;const top=(counts.critical||0)+(counts.high||0);
+ const total=d.open_security_findings??d.open_findings??0;const top=(counts.critical||0)+(counts.high||0);
  $("severityBar").style.width=(total?Math.round(top/total*100):0)+"%";
  const sources=d.findings_by_source||{};
  const types=d.findings_by_type||{};
@@ -268,7 +268,7 @@ function renderTopologyGraph(topology,assetLinks=[]){
  svg.innerHTML=markup;
 }
 function renderAssets(items){
- $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":a.open_findings?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
+ $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":(a.open_security_findings??a.open_findings)?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
 }
 function renderReports(items){
  $("scanRows").innerHTML=items.length?items.map(report=>{
