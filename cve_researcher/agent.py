@@ -129,7 +129,14 @@ def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def build_report(grype_json: dict[str, Any], grype_version: str, started_at: str, host_root: str = "/", hostname: str | None = None) -> dict[str, Any]:
+def build_report(
+    grype_json: dict[str, Any],
+    grype_version: str,
+    started_at: str,
+    host_root: str = "/",
+    hostname: str | None = None,
+    scan_root: str = "/",
+) -> dict[str, Any]:
     matches = grype_json.get("matches") or []
     # Grype emits one match per package occurrence (one per docker layer under
     # /var/lib/docker/overlay2), so the same (vuln, package, version) triple
@@ -169,6 +176,7 @@ def build_report(grype_json: dict[str, Any], grype_version: str, started_at: str
         "architecture": platform.machine()[:64],
         "agent_version": __version__,
         "grype_version": grype_version[:128],
+        "scan_root": str(Path(scan_root).resolve())[:1024],
         "scan_started_at": started_at,
         "scan_finished_at": _now(),
         "vulnerable_package_count": len(vulnerable_packages),
@@ -206,7 +214,14 @@ def scan_local_host(root: str = "/", grype_bin: str = "grype", timeout: int = DE
         check=False,
     )
     grype_version = (version_result.stdout or version_result.stderr or "unknown").strip()
-    return build_report(grype_json, grype_version, started_at, host_root=host_root, hostname=hostname)
+    return build_report(
+        grype_json,
+        grype_version,
+        started_at,
+        host_root=host_root,
+        hostname=hostname,
+        scan_root=root,
+    )
 
 
 def submit_report(server_url: str, api_key: str, report: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
