@@ -241,7 +241,13 @@ function renderOverview(d){
  const total=d.open_findings||0;const top=(counts.critical||0)+(counts.high||0);
  $("severityBar").style.width=(total?Math.round(top/total*100):0)+"%";
  const sources=d.findings_by_source||{};
- $("sources").textContent="Nuclei: "+(sources.nuclei||0)+" · Grype: "+(sources.grype||0);
+ const types=d.findings_by_type||{};
+ $("sources").textContent="Nuclei: "+(sources.nuclei||0)+" · Grype: "+(sources.grype||0)
+  +" · Уязвимости: "+(types.vulnerability||0)
+  +" · Сервисы: "+(types.service_detection||0)
+  +" · Экспозиции: "+(types.exposure||0)
+  +" · Конфигурации: "+(types.misconfiguration||0)
+  +" · Индикаторы угроз: "+(types.threat_detection||0);
 }
 function renderTopologyGraph(topology,assetLinks=[]){
  const svg=$("topologyGraph"),nodes=topology.nodes||[],edges=topology.edges||[];
