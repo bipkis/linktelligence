@@ -200,6 +200,162 @@ def test_nuclei_service_detection_is_not_classified_as_vulnerability(tmp_path, m
     assert assets[0]["open_security_findings"] == 0
 
 
+def test_nuclei_finding_lifecycle_marks_not_observed_and_reopens(tmp_path, monkeypatch):
+    db = tmp_path / "nuclei-lifecycle.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    coverage = {
+        "http": {"status": "skipped_no_http_targets", "targets": []},
+        "network": {
+            "status": "completed",
+            "targets": ["192.0.2.10:22"],
+            "tags": ["detect", "discovery"],
+            "template_paths": [],
+            "types": ["tcp", "ssl"],
+            "severity": "info,low,medium,high,critical,unknown",
+        },
+    }
+    host = {
+        "address": "192.0.2.10",
+        "hostnames": ["ssh-host"],
+        "services": [{"port": 22, "protocol": "tcp", "name": "ssh"}],
+    }
+    finding = {
+        "source": "nuclei",
+        "template_id": "openssh-detect",
+        "title": "OpenSSH Service - Detect",
+        "severity": "info",
+        "finding_type": "service_detection",
+        "template_tags": ["network", "ssh", "detect", "detection"],
+        "cve_ids": [],
+        "host": "192.0.2.10",
+        "ip": "192.0.2.10",
+        "port": "22",
+        "protocol": "tcp",
+        "type": "tcp",
+        "matched_at": "192.0.2.10:22",
+    }
+
+    first = record_external_report("nuclei-run-1", {
+        "hosts": [host],
+        "findings": [finding],
+        "scan_coverage": coverage,
+    })
+    assert first["marked_not_observed"] == 0
+
+    absent = record_external_report("nuclei-run-2", {
+        "hosts": [host],
+        "findings": [],
+        "scan_coverage": coverage,
+    })
+    assert absent["marked_not_observed"] == 1
+    not_observed, not_observed_total = list_findings_page(
+        status="not_observed", finding_type="service_detection"
+    )
+    assert not_observed_total == 1
+    assert not_observed[0]["seen_count"] == 1
+    assert not_observed[0]["reopen_count"] == 0
+    assert not_observed[0]["not_observed_at"]
+    assert not_observed[0]["last_checked_report_id"] == "nuclei-run-2"
+
+    returned = record_external_report("nuclei-run-3", {
+        "hosts": [host],
+        "findings": [finding],
+        "scan_coverage": coverage,
+    })
+    assert returned["reopened"] == 1
+    open_items, open_total = list_findings_page(status="open", finding_type="service_detection")
+    assert open_total == 1
+    assert open_items[0]["seen_count"] == 2
+    assert open_items[0]["reopen_count"] == 1
+    assert open_items[0]["not_observed_at"] is None
+    assert open_items[0]["scan_report_id"] == "nuclei-run-3"
+
+
+def test_nuclei_failed_or_changed_scope_does_not_mark_findings_not_observed(tmp_path, monkeypatch):
+    db = tmp_path / "nuclei-coverage.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    host = {
+        "address": "192.0.2.11",
+        "hostnames": [],
+        "services": [{"port": 22, "protocol": "tcp", "name": "ssh"}],
+    }
+    finding = {
+        "template_id": "openssh-detect",
+        "title": "OpenSSH Service - Detect",
+        "severity": "info",
+        "finding_type": "service_detection",
+        "host": "192.0.2.11",
+        "ip": "192.0.2.11",
+        "port": "22",
+        "protocol": "tcp",
+        "type": "tcp",
+        "matched_at": "192.0.2.11:22",
+    }
+    baseline = {
+        "network": {
+            "status": "completed", "targets": ["192.0.2.11:22"],
+            "tags": ["detect", "discovery"], "template_paths": [],
+            "types": ["tcp", "ssl"], "severity": "info,low,medium,high,critical,unknown",
+        }
+    }
+    record_external_report("coverage-1", {
+        "hosts": [host], "findings": [finding], "scan_coverage": baseline,
+    })
+
+    failed = {"network": {**baseline["network"], "status": "failed"}}
+    record_external_report("coverage-2", {
+        "hosts": [host], "findings": [], "scan_coverage": failed,
+    })
+    changed_profile = {"network": {**baseline["network"], "tags": ["openssh"]}}
+    record_external_report("coverage-3", {
+        "hosts": [host], "findings": [], "scan_coverage": changed_profile,
+    })
+
+    still_open, total = list_findings_page(status="open", finding_type="service_detection")
+    assert total == 1
+    assert still_open[0]["seen_count"] == 1
+
+
+def test_grype_full_root_report_reconciles_missing_findings(tmp_path, monkeypatch):
+    db = tmp_path / "grype-lifecycle.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+    base = {
+        "hostname": "agent-host",
+        "machine_id": "agent-host-id",
+        "ip_addresses": ["192.0.2.20"],
+        "mac_addresses": [],
+        "os_name": "Debian",
+        "os_version": "13",
+        "architecture": "x86_64",
+        "agent_version": "0.1.0",
+        "grype_version": "test",
+        "scan_root": "/",
+    }
+    finding = {
+        "vulnerability_id": "CVE-2025-5555",
+        "severity": "high",
+        "package": "openssl",
+        "installed_version": "3.0.0",
+    }
+    record_agent_report("grype-run-1", {**base, "findings": [finding]})
+    record_agent_report("grype-run-2", {**base, "findings": []})
+
+    missing, total = list_findings_page(source="grype", status="not_observed")
+    assert total == 1
+    assert missing[0]["seen_count"] == 1
+
+    record_agent_report("grype-run-3", {**base, "findings": [finding]})
+    current, total = list_findings_page(source="grype", status="open")
+    assert total == 1
+    assert current[0]["seen_count"] == 2
+    assert current[0]["reopen_count"] == 1
+
+
 def test_findings_filters_search_sort_and_pagination(tmp_path, monkeypatch):
     db = tmp_path / "findings.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
