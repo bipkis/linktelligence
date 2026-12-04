@@ -1,9 +1,16 @@
 import json
+import sqlite3
+import subprocess
 
 import pytest
 
 from cve_researcher.config import validate_scan_target
-from cve_researcher.network_scanner import parse_nmap_xml, parse_nuclei_jsonl
+from cve_researcher.network_scanner import (
+    _tcp_targets,
+    parse_nmap_xml,
+    parse_nuclei_jsonl,
+    run_network_scan,
+)
 
 
 def test_target_requires_explicit_allowlist(monkeypatch):
@@ -65,3 +72,153 @@ def test_parse_nuclei_jsonl_extracts_cve():
     assert len(result) == 1
     assert result[0]["cve_ids"] == ["CVE-2024-12345"]
     assert result[0]["severity"] == "high"
+
+
+
+def test_tcp_targets_uses_only_open_tcp_services_and_formats_ipv6():
+    hosts = [
+        {
+            "address": "192.0.2.10",
+            "services": [
+                {"port": 22, "protocol": "tcp"},
+                {"port": 111, "protocol": "tcp"},
+                {"port": 111, "protocol": "udp"},
+                {"port": 70000, "protocol": "tcp"},
+            ],
+        },
+        {
+            "address": "2001:db8::10",
+            "services": [{"port": 443, "protocol": "tcp"}],
+        },
+    ]
+    assert _tcp_targets(hosts) == [
+        "192.0.2.10:111",
+        "192.0.2.10:22",
+        "[2001:db8::10]:443",
+    ]
+
+
+def test_parse_nuclei_jsonl_extracts_tcp_endpoint():
+    line = json.dumps({
+        "template-id": "rpcbind-portmapper-detect",
+        "info": {"name": "Rpcbind Portmapper - Detect", "severity": "info"},
+        "matched-at": "192.0.2.10:111",
+        "host": "192.0.2.10:111",
+        "port": "111",
+        "type": "tcp",
+    })
+    finding = parse_nuclei_jsonl(line)[0]
+    assert finding["ip"] == "192.0.2.10"
+    assert finding["host"] == "192.0.2.10"
+    assert finding["port"] == "111"
+    assert finding["protocol"] == "tcp"
+    assert finding["severity"] == "info"
+
+
+def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
+    monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "100")
+    monkeypatch.setattr(
+        "cve_researcher.network_scanner.shutil.which",
+        lambda name: f"/usr/bin/{name}",
+    )
+    nmap_xml = """<?xml version="1.0"?>
+    <nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="10.20.0.15" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="80"><state state="open"/>
+            <service name="http"/>
+          </port>
+          <port protocol="tcp" portid="111"><state state="open"/>
+            <service name="rpcbind"/>
+          </port>
+          <port protocol="udp" portid="53"><state state="open"/>
+            <service name="domain"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+    http_output = json.dumps({
+        "template-id": "http-test",
+        "info": {"name": "HTTP test", "severity": "medium"},
+        "matched-at": "http://10.20.0.15:80",
+        "host": "10.20.0.15",
+        "ip": "10.20.0.15",
+        "port": "80",
+        "type": "http",
+    })
+    tcp_output = json.dumps({
+        "template-id": "rpcbind-portmapper-detect",
+        "info": {"name": "RPCbind", "severity": "info"},
+        "matched-at": "10.20.0.15:111",
+        "host": "10.20.0.15:111",
+        "port": "111",
+        "type": "tcp",
+    })
+    commands = []
+
+    def fake_run(command, timeout):
+        commands.append(command)
+        if command[0].endswith("nmap"):
+            return subprocess.CompletedProcess(command, 0, nmap_xml, "")
+        if "-type" in command:
+            return subprocess.CompletedProcess(command, 0, tcp_output, "")
+        return subprocess.CompletedProcess(command, 0, http_output, "")
+
+    monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
+    report = run_network_scan("10.20.0.15")
+
+    assert report["scanner"]["nuclei_http_status"] == "completed"
+    assert report["scanner"]["nuclei_network_status"] == "completed"
+    assert report["summary"]["nuclei_http_targets"] == 1
+    assert report["summary"]["nuclei_network_targets"] == 2
+    assert report["summary"]["nuclei_findings"] == 2
+    network_command = next(command for command in commands if "-type" in command)
+    assert network_command[network_command.index("-type") + 1] == "tcp,ssl"
+    assert "-tags" not in network_command
+
+
+def test_external_tcp_findings_are_persisted_per_endpoint(tmp_path, monkeypatch):
+    from linktelligence_platform.storage import record_external_report
+
+    database = tmp_path / "platform.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(database))
+    report = {
+        "hosts": [{"address": "192.0.2.10", "hostnames": [], "services": []}],
+        "findings": [
+            {
+                "host": "192.0.2.10",
+                "ip": "192.0.2.10",
+                "port": "111",
+                "protocol": "tcp",
+                "template_id": "rpcbind-portmapper-detect",
+                "title": "RPCbind Portmapper",
+                "severity": "info",
+                "matched_at": "192.0.2.10:111",
+                "cve_ids": [],
+            },
+            {
+                "host": "192.0.2.10",
+                "ip": "192.0.2.10",
+                "port": "222",
+                "protocol": "tcp",
+                "template_id": "rpcbind-portmapper-detect",
+                "title": "RPCbind Portmapper",
+                "severity": "info",
+                "matched_at": "192.0.2.10:222",
+                "cve_ids": [],
+            },
+        ],
+    }
+    record_external_report("test-report", report)
+
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute(
+            "SELECT severity, vulnerability_id, matched_at, source "
+            "FROM platform_findings ORDER BY matched_at"
+        ).fetchall()
+    assert len(rows) == 2
+    assert [row[2] for row in rows] == ["192.0.2.10:111", "192.0.2.10:222"]
+    assert all(row[0] == "info" and row[3] == "nuclei" for row in rows)
