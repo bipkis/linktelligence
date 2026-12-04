@@ -259,6 +259,18 @@ def test_nuclei_finding_lifecycle_marks_not_observed_and_reopens(tmp_path, monke
     assert not_observed[0]["not_observed_at"]
     assert not_observed[0]["last_checked_report_id"] == "nuclei-run-2"
 
+    repeated_absence = record_external_report("nuclei-run-2b", {
+        "hosts": [host],
+        "findings": [],
+        "scan_coverage": coverage,
+    })
+    assert repeated_absence["marked_not_observed"] == 0
+    not_observed, _ = list_findings_page(
+        status="not_observed", finding_type="service_detection"
+    )
+    assert not_observed[0]["not_observed_at"]
+    assert not_observed[0]["last_checked_report_id"] == "nuclei-run-2b"
+
     returned = record_external_report("nuclei-run-3", {
         "hosts": [host],
         "findings": [finding],
@@ -344,10 +356,12 @@ def test_grype_full_root_report_reconciles_missing_findings(tmp_path, monkeypatc
     }
     record_agent_report("grype-run-1", {**base, "findings": [finding]})
     record_agent_report("grype-run-2", {**base, "findings": []})
+    record_agent_report("grype-run-2b", {**base, "findings": []})
 
     missing, total = list_findings_page(source="grype", status="not_observed")
     assert total == 1
     assert missing[0]["seen_count"] == 1
+    assert missing[0]["last_checked_report_id"] == "grype-run-2b"
 
     record_agent_report("grype-run-3", {**base, "findings": [finding]})
     current, total = list_findings_page(source="grype", status="open")
