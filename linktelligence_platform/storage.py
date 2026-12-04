@@ -15,6 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from cve_researcher.finding_classification import (
+    classify_nuclei_finding,
+    extract_explicit_cve_ids,
+)
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -90,6 +95,7 @@ def _connect() -> sqlite3.Connection:
             vulnerability_id TEXT NOT NULL,
             title TEXT NOT NULL,
             severity TEXT NOT NULL,
+            finding_type TEXT NOT NULL DEFAULT 'unclassified',
             package TEXT NOT NULL DEFAULT '',
             installed_version TEXT NOT NULL DEFAULT '',
             fixed_versions_json TEXT NOT NULL DEFAULT '[]',
@@ -114,6 +120,59 @@ def _connect() -> sqlite3.Connection:
 
         CREATE INDEX IF NOT EXISTS idx_topology_created ON topology_snapshots(created_at);
     """)
+
+    # Existing installations predate finding_type. Keep their rows and add a
+    # conservative default; backfill Grype as package vulnerability findings.
+    finding_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(platform_findings)")
+    }
+    if "finding_type" not in finding_columns:
+        conn.execute(
+            "ALTER TABLE platform_findings "
+            "ADD COLUMN finding_type TEXT NOT NULL DEFAULT 'unclassified'"
+        )
+    conn.execute(
+        "UPDATE platform_findings SET finding_type='vulnerability' "
+        "WHERE lower(source)='grype' AND finding_type='unclassified'"
+    )
+
+    # Reclassify legacy Nuclei service-detection rows when their template metadata
+    # allows it. Do not trust historical cve_ids: older parser versions extracted
+    # CVE strings from reference URLs, which are not evidence of a target CVE.
+    legacy_rows = conn.execute(
+        "SELECT finding_key, vulnerability_id, severity, raw_json "
+        "FROM platform_findings "
+        "WHERE lower(source)='nuclei' AND finding_type='unclassified'"
+    ).fetchall()
+    for row in legacy_rows:
+        try:
+            raw_finding = json.loads(row["raw_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            raw_finding = {}
+        if not isinstance(raw_finding, dict):
+            raw_finding = {}
+        template_id = str(raw_finding.get("template_id") or row["vulnerability_id"])
+        tags = raw_finding.get("template_tags") or []
+        if isinstance(tags, str):
+            tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
+        template_classification = raw_finding.get("template_classification") or {}
+        explicit_cves = extract_explicit_cve_ids(template_id, template_classification)
+        finding_type = classify_nuclei_finding(
+            template_id,
+            tags=tags if isinstance(tags, list) else [],
+            severity=row["severity"],
+            cve_ids=explicit_cves,
+        )
+        if finding_type != "unclassified":
+            conn.execute(
+                "UPDATE platform_findings SET finding_type=? WHERE finding_key=?",
+                (finding_type, row["finding_key"]),
+            )
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_findings_type ON platform_findings(finding_type)"
+    )
+    conn.commit()
     return conn
 
 
@@ -367,6 +426,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> None:
                     vulnerability_id=str(vulnerability_id),
                     title=finding.get("title") or finding.get("template_id") or str(vulnerability_id),
                     severity=finding.get("severity", "unknown"),
+                    finding_type=finding.get("finding_type", "unclassified"),
                     description=finding.get("description", ""),
                     reference_url=(finding.get("references") or [""])[0],
                     matched_at=finding.get("matched_at", ""),
@@ -389,6 +449,7 @@ def _upsert_finding(
     vulnerability_id: str,
     title: str,
     severity: str,
+    finding_type: str = "unclassified",
     package: str = "",
     installed_version: str = "",
     fixed_versions: Iterable[str] = (),
@@ -405,6 +466,13 @@ def _upsert_finding(
     # TCP/SSL Nuclei checks may match the same template on multiple ports of one
     # host; include the endpoint so those distinct exposures remain separate.
     raw_data = raw or {}
+    if source == "grype":
+        finding_type_value = "vulnerability"
+    else:
+        finding_type_value = (
+            _clean(finding_type or raw_data.get("finding_type"), 32).lower()
+            or "unclassified"
+        )
     endpoint_scope = ""
     if source == "nuclei" and str(
         raw_data.get("protocol") or raw_data.get("type") or ""
@@ -420,13 +488,14 @@ def _upsert_finding(
     conn.execute("""
         INSERT INTO platform_findings(
             finding_key, asset_key, source, vulnerability_id, title, severity,
-            package, installed_version, fixed_versions_json, description,
+            finding_type, package, installed_version, fixed_versions_json, description,
             reference_url, matched_at, scan_report_id, first_seen, last_seen,
             status, raw_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
         ON CONFLICT(finding_key) DO UPDATE SET
             title=excluded.title,
             severity=excluded.severity,
+            finding_type=excluded.finding_type,
             installed_version=excluded.installed_version,
             fixed_versions_json=excluded.fixed_versions_json,
             description=excluded.description,
@@ -438,7 +507,7 @@ def _upsert_finding(
     """, (
         finding_key, asset_key, _clean(source, 32), vuln,
         _clean(title, 512), _clean(severity, 32).lower(),
-        package_value, _clean(installed_version, 128),
+        finding_type_value, package_value, _clean(installed_version, 128),
         json.dumps(list(fixed_versions), ensure_ascii=False),
         _clean(description, 12000), _clean(reference_url, 2048),
         _clean(matched_at, 2048), _clean(scan_report_id, 128),
@@ -476,6 +545,7 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 vulnerability_id=finding.get("vulnerability_id", "unknown"),
                 title=finding.get("vulnerability_id", "unknown"),
                 severity=finding.get("severity", "unknown"),
+                finding_type="vulnerability",
                 package=finding.get("package", ""),
                 installed_version=finding.get("installed_version", ""),
                 fixed_versions=finding.get("fixed_versions", []),
