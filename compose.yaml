@@ -9,6 +9,7 @@ services:
     environment:
       LINKTELLIGENCE_DB_PATH: /data/linktelligence.sqlite3
       CVE_DB_PATH: /data/linktelligence.sqlite3
+      CVE_ALLOWED_CIDRS: ${CVE_ALLOWED_CIDRS:-}
       CVE_ADMIN_API_KEY: ${CVE_ADMIN_API_KEY:?Set CVE_ADMIN_API_KEY in .env}
       CVE_AGENT_API_KEY: ${CVE_AGENT_API_KEY:?Set CVE_AGENT_API_KEY in .env}
       PLATFORM_COLLECTOR_API_KEY: ${PLATFORM_COLLECTOR_API_KEY:?Set PLATFORM_COLLECTOR_API_KEY in .env}
