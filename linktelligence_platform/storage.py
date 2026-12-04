@@ -693,6 +693,35 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
         conn.close()
 
 
+def _finding_key_for(
+    *,
+    asset_key: str,
+    source: str,
+    vulnerability_id: str,
+    package: str = "",
+    matched_at: str = "",
+    raw: dict[str, Any] | None = None,
+) -> str:
+    """Return the stable identity used by _upsert_finding."""
+    raw_data = raw or {}
+    endpoint_scope = ""
+    if source == "nuclei" and str(
+        raw_data.get("protocol") or raw_data.get("type") or ""
+    ).lower() in {"tcp", "ssl"}:
+        endpoint_scope = _clean(matched_at, 2048) or _clean(
+            f"{raw_data.get('ip', '')}:{raw_data.get('port', '')}", 255
+        )
+    identity_parts = (
+        asset_key,
+        source,
+        _clean(vulnerability_id, 128) or "unknown",
+        _clean(package, 512),
+    )
+    if endpoint_scope:
+        identity_parts += (endpoint_scope,)
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "|".join(identity_parts)))
+
+
 def _upsert_finding(
     conn: sqlite3.Connection,
     *,
@@ -725,18 +754,14 @@ def _upsert_finding(
         finding_type_value = _clean(candidate_type, 32).lower()
         if finding_type_value not in FINDING_TYPES:
             finding_type_value = "unclassified"
-    endpoint_scope = ""
-    if source == "nuclei" and str(
-        raw_data.get("protocol") or raw_data.get("type") or ""
-    ).lower() in {"tcp", "ssl"}:
-        endpoint_scope = _clean(matched_at, 2048) or _clean(
-            f"{raw_data.get('ip', '')}:{raw_data.get('port', '')}", 255
-        )
-    identity_parts = (asset_key, source, vuln, package_value)
-    if endpoint_scope:
-        identity_parts += (endpoint_scope,)
-    identity = "|".join(identity_parts)
-    finding_key = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+    finding_key = _finding_key_for(
+        asset_key=asset_key,
+        source=source,
+        vulnerability_id=vuln,
+        package=package_value,
+        matched_at=matched_at,
+        raw=raw_data,
+    )
     conn.execute("""
         INSERT INTO platform_findings(
             finding_key, asset_key, source, vulnerability_id, title, severity,
