@@ -161,7 +161,9 @@ def run_network_scan(target: str) -> dict[str, Any]:
     warnings: list[str] = []
     nuclei_bin = shutil.which(os.getenv("CVE_NUCLEI_BIN", "nuclei"))
     targets = _http_targets(hosts)
+    nuclei_status = "unavailable" if not nuclei_bin else "skipped_no_http_targets"
     if targets and nuclei_bin:
+        nuclei_status = "pending"
         # A temporary target file avoids shell interpolation and command-line
         # length limits. Raw HTTP request/response data is explicitly omitted.
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
@@ -190,20 +192,25 @@ def run_network_scan(target: str) -> dict[str, Any]:
                 )
                 if nuclei_result.returncode == 0:
                     nuclei_findings = parse_nuclei_jsonl(nuclei_result.stdout)
+                    nuclei_status = "completed"
                 else:
+                    nuclei_status = "failed"
                     warnings.append(
                         f"Nuclei exited with code {nuclei_result.returncode}: "
                         f"{(nuclei_result.stderr or '')[-1000:]}"
                     )
             except subprocess.TimeoutExpired:
+                nuclei_status = "timeout"
                 warnings.append("Nuclei timed out; Nmap service inventory is still available")
         finally:
             try:
                 os.unlink(targets_file)
             except OSError:
                 pass
-    elif targets:
-        warnings.append("nuclei is not installed; template-based checks were skipped")
+    elif not nuclei_bin:
+        warnings.append("Nuclei executable is unavailable; template-based checks were skipped")
+    else:
+        warnings.append("No HTTP(S) endpoints were discovered; Nuclei was not run")
 
     return {
         "scan_type": "external",
@@ -213,12 +220,15 @@ def run_network_scan(target: str) -> dict[str, Any]:
         "scanner": {
             "nmap": "nmap",
             "nuclei": "nuclei" if nuclei_bin else None,
+            "nuclei_status": nuclei_status,
+            "nuclei_target_count": len(targets),
             "nuclei_template_scope": ["cve", "misconfig"],
             "intrusive_templates_excluded": True,
         },
         "summary": {
             "hosts_discovered": len(hosts),
             "open_services": sum(len(host["services"]) for host in hosts),
+            "nuclei_targets": len(targets),
             "nuclei_findings": len(nuclei_findings),
         },
         "hosts": hosts,
