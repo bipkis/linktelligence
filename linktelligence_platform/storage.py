@@ -668,6 +668,9 @@ def list_assets(limit: int = 200) -> list[dict[str, Any]]:
               (SELECT COUNT(*) FROM platform_findings f
                WHERE f.asset_key=a.asset_key AND f.status='open') AS open_findings,
               (SELECT COUNT(*) FROM platform_findings f
+               WHERE f.asset_key=a.asset_key AND f.status='open'
+                 AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS open_security_findings,
+              (SELECT COUNT(*) FROM platform_findings f
                WHERE f.asset_key=a.asset_key AND f.status='open' AND lower(f.severity)='critical') AS critical_findings
             FROM assets a ORDER BY a.last_seen DESC LIMIT ?
         """, (limit,)).fetchall()
@@ -873,6 +876,10 @@ def overview() -> dict[str, Any]:
         finding_count = conn.execute(
             "SELECT COUNT(*) FROM platform_findings WHERE status='open'"
         ).fetchone()[0]
+        security_finding_count = conn.execute(
+            "SELECT COUNT(*) FROM platform_findings WHERE status='open' "
+            "AND lower(finding_type) NOT IN ('service_detection','informational')"
+        ).fetchone()[0]
         scan_count = conn.execute("SELECT COUNT(*) FROM scan_reports").fetchone()[0]             if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_reports'"
             ).fetchone() else 0
@@ -887,6 +894,7 @@ def overview() -> dict[str, Any]:
         "assets_total": asset_count,
         "agents_reporting": agent_count,
         "open_findings": finding_count,
+        "open_security_findings": security_finding_count,
         "findings_by_severity": by_severity,
         "findings_by_source": {row["source"]: row["count"] for row in source_rows},
         "findings_by_type": {
