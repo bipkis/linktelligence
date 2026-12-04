@@ -337,7 +337,7 @@ def run_network_scan(target: str) -> dict[str, Any]:
         for item in configured_network_templates.split(",")
         if item.strip()
     ]
-    configured_network_tags = os.getenv("CVE_NUCLEI_NETWORK_TAGS", "openssh")
+    configured_network_tags = os.getenv("CVE_NUCLEI_NETWORK_TAGS", "detect,discovery")
     network_template_tags = [
         item.strip()
         for item in configured_network_tags.split(",")
