@@ -183,6 +183,7 @@ def test_parse_nuclei_jsonl_extracts_tcp_endpoint():
 
 
 def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
+    monkeypatch.delenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", raising=False)
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "100")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_TAGS", "openssh,ssh")
@@ -265,6 +266,7 @@ def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
 
 
 def test_network_nuclei_is_skipped_when_template_allowlist_is_empty(monkeypatch):
+    monkeypatch.delenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", raising=False)
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_TEMPLATES", "")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_TAGS", "")
@@ -342,3 +344,120 @@ def test_external_tcp_findings_are_persisted_per_endpoint(tmp_path, monkeypatch)
     assert len(rows) == 2
     assert [row[2] for row in rows] == ["192.0.2.10:111", "192.0.2.10:222"]
     assert all(row[0] == "info" and row[3] == "nuclei" for row in rows)
+
+
+
+def test_service_profile_maps_known_nmap_services():
+    from cve_researcher.network_scanner import _service_profile
+
+    assert _service_profile({"name": "ssh", "port": 22}) == "ssh"
+    assert _service_profile({"name": "postgresql", "port": 5432}) == "postgresql"
+    assert _service_profile({"name": "redis", "port": 6379}) == "redis"
+    assert _service_profile({"name": "http", "port": 8080}) is None
+    assert _service_profile({"name": "unknown", "port": 49152}) is None
+
+
+def test_network_scan_uses_only_service_matched_template_profiles(tmp_path, monkeypatch):
+    monkeypatch.setenv("CVE_ALLOWED_CIDRS", "192.0.2.10/32")
+    monkeypatch.setenv("CVE_NUCLEI_TEMPLATES_DIR", str(tmp_path))
+    monkeypatch.setenv(
+        "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
+        json.dumps({
+            "ssh": ["network/detection/openssh-detect.yaml"],
+            "postgresql": ["network/detection/postgresql-detect.yaml"],
+        }),
+    )
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TAGS", "detect,discovery")
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TEMPLATES", "")
+    monkeypatch.setattr(
+        "cve_researcher.network_scanner.shutil.which",
+        lambda name: f"/usr/bin/{name}",
+    )
+
+    ssh_template = tmp_path / "network/detection/openssh-detect.yaml"
+    postgres_template = tmp_path / "network/detection/postgresql-detect.yaml"
+    ssh_template.parent.mkdir(parents=True)
+    ssh_template.write_text("id: openssh-detect\n", encoding="utf-8")
+    postgres_template.write_text("id: postgresql-detect\n", encoding="utf-8")
+
+    nmap_xml = """<?xml version="1.0"?>
+    <nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="192.0.2.10" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="22"><state state="open"/>
+            <service name="ssh" product="OpenSSH"/>
+          </port>
+          <port protocol="tcp" portid="5432"><state state="open"/>
+            <service name="postgresql" product="PostgreSQL"/>
+          </port>
+          <port protocol="tcp" portid="6379"><state state="open"/>
+            <service name="redis" product="Redis"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+
+    commands = []
+    captured_targets = []
+
+    def fake_run(command, timeout):
+        commands.append(command)
+        if command[0].endswith("nmap"):
+            return subprocess.CompletedProcess(command, 0, nmap_xml, "")
+        target_file = command[command.index("-list") + 1]
+        from pathlib import Path
+        captured_targets.extend(Path(target_file).read_text(encoding="utf-8").splitlines())
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
+    report = run_network_scan("192.0.2.10")
+
+    nuclei_commands = [command for command in commands if "-list" in command]
+    assert len(nuclei_commands) == 2
+
+    selected_templates = set()
+    for command in nuclei_commands:
+        selected_templates.update(
+            command[index + 1]
+            for index, value in enumerate(command[:-1])
+            if value == "-t"
+        )
+        assert "-tags" not in command
+
+    assert set(captured_targets) == {"192.0.2.10:22", "192.0.2.10:5432"}
+    assert selected_templates == {str(ssh_template), str(postgres_template)}
+    assert report["scan_coverage"]["network"]["targets"] == [
+        "192.0.2.10:22",
+        "192.0.2.10:5432",
+    ]
+    assert report["scan_coverage"]["network"]["target_profiles"]["192.0.2.10:22"]["service_profile"] == "ssh"
+    assert report["scan_coverage"]["network"]["target_profiles"]["192.0.2.10:5432"]["service_profile"] == "postgresql"
+    assert report["scan_coverage"]["network"]["skipped_targets"] == [
+        {
+            "target": "192.0.2.10:6379",
+            "service": "redis",
+            "profile": "redis",
+            "reason": "profile_not_configured",
+        }
+    ]
+    assert report["scanner"]["nuclei_network_target_count"] == 2
+    assert report["scanner"]["nuclei_network_service_mode"] is True
+
+
+def test_service_template_profiles_reject_paths_outside_templates_root(tmp_path, monkeypatch):
+    from cve_researcher.network_scanner import _load_service_template_profiles
+
+    templates_root = tmp_path / "templates"
+    templates_root.mkdir()
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("id: outside\n", encoding="utf-8")
+    monkeypatch.setenv("CVE_NUCLEI_TEMPLATES_DIR", str(templates_root))
+    monkeypatch.setenv(
+        "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
+        json.dumps({"ssh": [str(outside)]}),
+    )
+
+    with pytest.raises(ValueError, match="must stay inside"):
+        _load_service_template_profiles()
