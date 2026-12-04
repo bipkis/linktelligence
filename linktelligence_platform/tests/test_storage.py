@@ -1,3 +1,6 @@
+import json
+import sqlite3
+
 import pytest
 
 from linktelligence_platform.storage import (
@@ -10,6 +13,94 @@ from linktelligence_platform.storage import (
     record_external_report,
     save_topology,
 )
+
+
+def test_legacy_nuclei_reference_cves_are_migrated_to_template_finding(tmp_path, monkeypatch):
+    db = tmp_path / "legacy-platform.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    # Simulate the pre-finding_type schema produced by earlier application versions.
+    with sqlite3.connect(db) as connection:
+        connection.executescript("""
+            CREATE TABLE assets (
+                asset_key TEXT PRIMARY KEY,
+                hostname TEXT,
+                primary_ip TEXT,
+                mac_address TEXT,
+                asset_type TEXT,
+                os_name TEXT,
+                os_version TEXT,
+                architecture TEXT,
+                agent_version TEXT,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                last_agent_seen TEXT,
+                last_network_seen TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE platform_findings (
+                finding_key TEXT PRIMARY KEY,
+                asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+                source TEXT NOT NULL,
+                vulnerability_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                package TEXT NOT NULL DEFAULT '',
+                installed_version TEXT NOT NULL DEFAULT '',
+                fixed_versions_json TEXT NOT NULL DEFAULT '[]',
+                description TEXT NOT NULL DEFAULT '',
+                reference_url TEXT NOT NULL DEFAULT '',
+                matched_at TEXT NOT NULL DEFAULT '',
+                scan_report_id TEXT NOT NULL DEFAULT '',
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                raw_json TEXT NOT NULL DEFAULT '{}'
+            );
+        """)
+        connection.execute(
+            "INSERT INTO assets(asset_key, first_seen, last_seen) VALUES (?, ?, ?)",
+            ("ip:192.0.2.10", "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+        )
+        raw = {
+            "template_id": "openssh-detect",
+            "title": "OpenSSH Service - Detect",
+            "severity": "info",
+            "host": "192.0.2.10",
+            "ip": "192.0.2.10",
+            "port": "22",
+            "protocol": "tcp",
+            "type": "tcp",
+            "matched_at": "192.0.2.10:22",
+            "cve_ids": ["CVE-2016-6210", "CVE-2018-15473"],
+            "references": [
+                "https://nvd.nist.gov/vuln/detail/CVE-2016-6210",
+                "https://nvd.nist.gov/vuln/detail/CVE-2018-15473",
+            ],
+        }
+        for index, cve_id in enumerate(raw["cve_ids"], start=1):
+            connection.execute("""
+                INSERT INTO platform_findings(
+                    finding_key, asset_key, source, vulnerability_id, title, severity,
+                    matched_at, scan_report_id, first_seen, last_seen, raw_json
+                ) VALUES (?, ?, 'nuclei', ?, ?, 'info', ?, 'legacy-report',
+                          '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00', ?)
+            """, (
+                f"legacy-{index}",
+                "ip:192.0.2.10",
+                cve_id,
+                "OpenSSH Service - Detect",
+                "192.0.2.10:22",
+                json.dumps(raw),
+            ))
+
+    items, total = list_findings_page(status="all", limit=20)
+
+    assert total == 1
+    assert len(items) == 1
+    assert items[0]["vulnerability_id"] == "openssh-detect"
+    assert items[0]["finding_type"] == "service_detection"
 
 
 def test_topology_agent_and_external_reports_correlate_by_ip(tmp_path, monkeypatch):
