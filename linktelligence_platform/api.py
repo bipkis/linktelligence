@@ -133,11 +133,12 @@ def findings(
     severity: str = Query(default="", max_length=32),
     source: str = Query(default="", max_length=32),
     status: str = Query(default="open", max_length=32),
+    finding_type: str = Query(default="", max_length=32),
     asset_key: str = Query(default="", max_length=255),
     search: str = Query(default="", max_length=255),
     sort_by: Literal[
         "severity", "last_seen", "first_seen", "hostname",
-        "primary_ip", "vulnerability_id", "source", "package",
+        "primary_ip", "vulnerability_id", "source", "finding_type", "package",
     ] = Query(default="severity"),
     sort_order: Literal["asc", "desc"] = Query(default="asc"),
 ) -> dict[str, Any]:
@@ -147,6 +148,7 @@ def findings(
         severity=severity,
         source=source,
         status=status,
+        finding_type=finding_type,
         asset_key=asset_key,
         search=search,
         sort_by=sort_by,
