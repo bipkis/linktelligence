@@ -291,7 +291,9 @@ def run_network_scan(target: str) -> dict[str, Any]:
     http_targets = _http_targets(hosts)
     discovered_tcp_targets = _tcp_targets(hosts)
     try:
-        network_target_limit = max(1, int(os.getenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "2048")))
+        network_target_limit = int(os.getenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "2048"))
+        if network_target_limit < 1:
+            raise ValueError("CVE_NUCLEI_NETWORK_MAX_TARGETS must be a positive integer")
     except ValueError as exc:
         raise ValueError("CVE_NUCLEI_NETWORK_MAX_TARGETS must be a positive integer") from exc
     tcp_targets = discovered_tcp_targets[:network_target_limit]
