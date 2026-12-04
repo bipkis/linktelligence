@@ -1,8 +1,7 @@
 """Periodic launcher for authorized external Nmap/Nuclei scans.
 
-The scheduler calls the existing platform API instead of writing to SQLite
-itself. This keeps report persistence, asset correlation and findings updates
-in one code path.
+Uses the existing platform API so reports and findings follow the normal
+persistence and asset-correlation path.
 """
 from __future__ import annotations
 
@@ -17,14 +16,11 @@ from typing import Any
 
 
 def run_scan(api_url: str, api_key: str, target: str, timeout: int) -> dict[str, Any]:
-    """Start one external scan through the authenticated platform API."""
     base = api_url.rstrip("/")
     parsed = urlparse(base)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise RuntimeError("NUCLEI_SCAN_API_URL must be an absolute HTTP(S) URL")
-    if parsed.scheme != "https" and parsed.hostname not in {
-        "api", "localhost", "127.0.0.1", "::1"
-    }:
+    if parsed.scheme != "https" and parsed.hostname not in {"api", "localhost", "127.0.0.1", "::1"}:
         raise RuntimeError("HTTPS is required for non-local scheduler API URLs")
     if not api_key:
         raise RuntimeError("CVE_ADMIN_API_KEY is required for scheduled scans")
@@ -63,46 +59,36 @@ def run_scan(api_url: str, api_key: str, target: str, timeout: int) -> dict[str,
 def main() -> int:
     try:
         interval = int(os.getenv("NUCLEI_SCAN_INTERVAL_SECONDS", "0"))
-        timeout = int(os.getenv("NUCLEI_SCAN_HTTP_TIMEOUT", "1800"))
+        timeout = int(os.getenv("NUCLEI_SCAN_HTTP_TIMEOUT", "2100"))
     except ValueError:
         print("[scan-scheduler] interval and timeout must be integers", file=sys.stderr, flush=True)
         return 2
 
-    if interval == 0:
-        print("[scan-scheduler] scheduled Nuclei scans are disabled (interval=0)", flush=True)
-        return 0
-    if interval < 60:
-        print("[scan-scheduler] NUCLEI_SCAN_INTERVAL_SECONDS must be 0 or >= 60", file=sys.stderr, flush=True)
+    if interval < 0 or (0 < interval < 60):
+        print("[scan-scheduler] NUCLEI_SCAN_INTERVAL_SECONDS must be 0 (disabled) or >= 60", file=sys.stderr, flush=True)
         return 2
     if timeout < 1:
         print("[scan-scheduler] NUCLEI_SCAN_HTTP_TIMEOUT must be positive", file=sys.stderr, flush=True)
         return 2
 
+    if interval == 0:
+        print("[scan-scheduler] scheduled Nuclei scans disabled (interval=0)", flush=True)
+        while True:
+            time.sleep(3600)
+
     target = os.getenv("NUCLEI_SCAN_TARGET", "").strip()
     api_url = os.getenv("NUCLEI_SCAN_API_URL", "http://api:8000").strip()
     api_key = os.getenv("CVE_ADMIN_API_KEY", "")
-    if not target:
-        print("[scan-scheduler] set NUCLEI_SCAN_TARGET to an explicitly authorized IP/CIDR", file=sys.stderr, flush=True)
-        return 2
-    if not api_key:
-        print("[scan-scheduler] CVE_ADMIN_API_KEY is required", file=sys.stderr, flush=True)
+    if not target or not api_key:
+        print("[scan-scheduler] NUCLEI_SCAN_TARGET and CVE_ADMIN_API_KEY are required", file=sys.stderr, flush=True)
         return 2
 
-    print(
-        f"[scan-scheduler] target={target} interval={interval}s; "
-        "each run performs Nmap discovery/service detection followed by Nuclei checks",
-        flush=True,
-    )
-
-    # Start once immediately, then keep start-to-start cadence where possible.
-    # If a scan takes longer than the configured period, skip missed ticks and
-    # wait a full interval after completion. This prevents overlapping scans.
+    print(f"[scan-scheduler] target={target} interval={interval}s", flush=True)
     next_run = time.monotonic()
     while True:
         delay = next_run - time.monotonic()
         if delay > 0:
             time.sleep(delay)
-        started = time.monotonic()
         try:
             result = run_scan(api_url, api_key, target, timeout)
             summary = result.get("summary") or {}
