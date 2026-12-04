@@ -632,7 +632,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
             phase_coverage = scan_coverage.get(phase) or {}
             if phase_coverage.get("status") != "completed":
                 continue
-            scope_signature = _scan_scope_signature(phase, phase_coverage)
+            target_profiles = phase_coverage.get("target_profiles") or {}
             for target in phase_coverage.get("targets", []):
                 endpoint = _scan_target_endpoint(str(target), phase)
                 if endpoint is None:
@@ -641,6 +641,13 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
                 asset_key = ip_to_asset.get(ip)
                 if not asset_key:
                     continue
+                target_profile = target_profiles.get(str(target))
+                scope_config = (
+                    target_profile
+                    if isinstance(target_profile, dict)
+                    else phase_coverage
+                )
+                scope_signature = _scan_scope_signature(phase, scope_config)
                 coverage_by_asset.setdefault(asset_key, {}).setdefault(phase, {})[(ip, port)] = scope_signature
 
         observed_keys: set[str] = set()
