@@ -633,10 +633,12 @@ def latest_topology() -> dict[str, Any] | None:
                     WHERE f.asset_key=a.asset_key AND f.status='open') AS open_findings,
                    (SELECT COUNT(*) FROM platform_findings f
                     WHERE f.asset_key=a.asset_key AND f.status='open'
-                      AND lower(f.severity)='critical') AS critical_findings,
+                      AND lower(f.severity)='critical'
+                      AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS critical_findings,
                    (SELECT COUNT(*) FROM platform_findings f
                     WHERE f.asset_key=a.asset_key AND f.status='open'
-                      AND lower(f.severity)='high') AS high_findings
+                      AND lower(f.severity)='high'
+                      AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS high_findings
             FROM topology_asset_links l
             JOIN assets a ON a.asset_key=l.asset_key
             WHERE l.snapshot_id=?
@@ -671,7 +673,8 @@ def list_assets(limit: int = 200) -> list[dict[str, Any]]:
                WHERE f.asset_key=a.asset_key AND f.status='open'
                  AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS open_security_findings,
               (SELECT COUNT(*) FROM platform_findings f
-               WHERE f.asset_key=a.asset_key AND f.status='open' AND lower(f.severity)='critical') AS critical_findings
+               WHERE f.asset_key=a.asset_key AND f.status='open' AND lower(f.severity)='critical'
+                 AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS critical_findings
             FROM assets a ORDER BY a.last_seen DESC LIMIT ?
         """, (limit,)).fetchall()
         return [{
@@ -863,7 +866,9 @@ def overview() -> dict[str, Any]:
         ).fetchone()[0]
         severity_rows = conn.execute("""
             SELECT lower(severity) AS severity, COUNT(*) AS count
-            FROM platform_findings WHERE status='open' GROUP BY lower(severity)
+            FROM platform_findings WHERE status='open'
+              AND lower(finding_type) NOT IN ('service_detection','informational')
+            GROUP BY lower(severity)
         """).fetchall()
         source_rows = conn.execute("""
             SELECT lower(source) AS source, COUNT(*) AS count
