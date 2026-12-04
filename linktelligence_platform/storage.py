@@ -618,7 +618,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
         # A phase only contributes coverage when it completed successfully.
         # Coverage is endpoint- and template-profile-specific; absent matches from
         # failed, skipped, changed-profile, or unscanned endpoints are not resolved.
-        coverage_by_asset: dict[str, dict[str, dict[int, str]]] = {}
+        coverage_by_asset: dict[str, dict[str, dict[tuple[str, int], str]]] = {}
         scan_coverage = report.get("scan_coverage") or {}
         for phase in ("http", "network"):
             phase_coverage = scan_coverage.get(phase) or {}
@@ -656,7 +656,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
             endpoint = _finding_endpoint(raw_finding, str(raw_finding.get("matched_at") or ""))
             if endpoint:
                 phase, ip, port = endpoint
-                scope_signature = coverage_by_asset.get(asset_key, {}).get(phase, {}).get(port)
+                scope_signature = coverage_by_asset.get(asset_key, {}).get(phase, {}).get((ip, port))
                 if scope_signature:
                     raw_finding["scan_scope"] = scope_signature
 
