@@ -101,6 +101,7 @@ def test_legacy_nuclei_reference_cves_are_migrated_to_template_finding(tmp_path,
     assert len(items) == 1
     assert items[0]["vulnerability_id"] == "openssh-detect"
     assert items[0]["finding_type"] == "service_detection"
+    assert items[0]["raw"]["cve_ids"] == []
 
 
 def test_topology_agent_and_external_reports_correlate_by_ip(tmp_path, monkeypatch):
@@ -190,7 +191,13 @@ def test_nuclei_service_detection_is_not_classified_as_vulnerability(tmp_path, m
     assert detections[0]["finding_type"] == "service_detection"
     assert detections[0]["raw"]["cve_ids"] == []
     assert vulnerability_total == 0
-    assert overview()["findings_by_type"]["service_detection"] == 1
+    summary = overview()
+    assert summary["findings_by_type"]["service_detection"] == 1
+    assert summary["open_findings"] == 1
+    assert summary["open_security_findings"] == 0
+    assets = list_assets()
+    assert assets[0]["open_findings"] == 1
+    assert assets[0]["open_security_findings"] == 0
 
 
 def test_findings_filters_search_sort_and_pagination(tmp_path, monkeypatch):
