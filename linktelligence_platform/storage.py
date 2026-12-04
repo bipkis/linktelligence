@@ -552,7 +552,7 @@ def _scan_scope_signature(phase: str, coverage: dict[str, Any]) -> str:
 def _mark_unobserved_nuclei(
     conn: sqlite3.Connection,
     *,
-    coverage_by_asset: dict[str, dict[str, dict[int, str]]],
+    coverage_by_asset: dict[str, dict[str, dict[tuple[str, int], str]]],
     observed_keys: set[str],
     report_id: str,
 ) -> int:
@@ -579,7 +579,7 @@ def _mark_unobserved_nuclei(
         if endpoint is None:
             continue
         phase, ip, port = endpoint
-        expected_scope = coverage_by_asset.get(row["asset_key"], {}).get(phase, {}).get(port)
+        expected_scope = coverage_by_asset.get(row["asset_key"], {}).get(phase, {}).get((ip, port))
         # Historical findings without an explicit scope fingerprint are retained:
         # their exact template-selection profile cannot be proven retrospectively.
         if not expected_scope or raw.get("scan_scope") != expected_scope:
@@ -633,7 +633,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, 
                 asset_key = ip_to_asset.get(ip)
                 if not asset_key:
                     continue
-                coverage_by_asset.setdefault(asset_key, {}).setdefault(phase, {})[port] = scope_signature
+                coverage_by_asset.setdefault(asset_key, {}).setdefault(phase, {})[(ip, port)] = scope_signature
 
         observed_keys: set[str] = set()
         for finding in report.get("findings", []):
