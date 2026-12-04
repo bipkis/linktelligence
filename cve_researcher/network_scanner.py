@@ -450,5 +450,26 @@ def run_network_scan(target: str) -> dict[str, Any]:
         },
         "hosts": hosts,
         "findings": nuclei_findings,
+        # Explicit coverage is persisted so a later successful scan can mark only
+        # findings on endpoints/templates it actually rechecked as not observed.
+        "scan_coverage": {
+            "http": {
+                "status": http_status,
+                "targets": http_targets,
+                "tags": ["cve", "misconfig"],
+                "severity": "medium,high,critical",
+            },
+            "network": {
+                "status": network_status,
+                "targets": tcp_targets,
+                "tags": network_template_tags,
+                "template_paths": network_template_paths,
+                "types": network_types,
+                "severity": os.getenv(
+                    "CVE_NUCLEI_NETWORK_SEVERITY",
+                    "info,low,medium,high,critical,unknown",
+                ),
+            },
+        },
         "warnings": warnings,
     }
