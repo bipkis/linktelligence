@@ -83,6 +83,55 @@ def _http_targets(hosts: list[dict[str, Any]]) -> list[str]:
     return sorted(targets)
 
 
+def _tcp_targets(hosts: list[dict[str, Any]]) -> list[str]:
+    """Build deterministic IP:PORT targets for open TCP services discovered by Nmap."""
+    targets: set[str] = set()
+    for host in hosts:
+        address = str(host.get("address") or "").strip()
+        if not address:
+            continue
+        target_host = f"[{address}]" if ":" in address else address
+        for service in host.get("services", []):
+            if str(service.get("protocol") or "tcp").lower() != "tcp":
+                continue
+            try:
+                port = int(service.get("port", 0))
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= port <= 65535:
+                continue
+            targets.add(f"{target_host}:{port}")
+    return sorted(targets)
+
+
+def _extract_nuclei_ip(value: Any) -> str:
+    """Extract an IP from an IP, IP:PORT, bracketed IPv6 target, or URL."""
+    candidate = str(value or "").strip()
+    if not candidate:
+        return ""
+
+    candidates = [candidate]
+    if candidate.startswith("[") and "]" in candidate:
+        candidates.append(candidate[1:candidate.index("]")])
+    elif candidate.count(":") == 1:
+        address, port = candidate.rsplit(":", 1)
+        if port.isdigit():
+            candidates.append(address)
+
+    for item in candidates:
+        try:
+            return str(ipaddress.ip_address(item))
+        except ValueError:
+            pass
+
+    try:
+        from urllib.parse import urlparse
+        parsed_host = urlparse(candidate).hostname or ""
+        return str(ipaddress.ip_address(parsed_host))
+    except ValueError:
+        return ""
+
+
 def parse_nuclei_jsonl(output: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     for line in output.splitlines():
@@ -99,14 +148,25 @@ def parse_nuclei_jsonl(output: str) -> list[dict[str, Any]]:
             refs = [refs]
         candidates = " ".join([template_id, str(info.get("name", "")), *map(str, refs)])
         cve_ids = sorted({match.upper() for match in CVE_RE.findall(candidates)})
+        raw_host = item.get("host") or item.get("ip") or ""
+        matched_at = str(item.get("matched-at") or item.get("matched") or "")[:2048]
+        ip_value = (
+            _extract_nuclei_ip(item.get("ip"))
+            or _extract_nuclei_ip(raw_host)
+            or _extract_nuclei_ip(matched_at)
+        )
+        protocol = str(item.get("type") or item.get("protocol") or "")[:32].lower()
         findings.append({
             "source": "nuclei",
             "template_id": template_id,
             "title": str(info.get("name") or template_id)[:512],
             "severity": str(info.get("severity") or "unknown").lower(),
-            "matched_at": str(item.get("matched-at") or item.get("matched") or "")[:2048],
-            "host": str(item.get("host") or item.get("ip") or "")[:255],
-            "type": str(item.get("type") or "")[:64],
+            "matched_at": matched_at,
+            "host": str(ip_value or raw_host)[:255],
+            "ip": ip_value,
+            "port": str(item.get("port") or "")[:16],
+            "protocol": protocol,
+            "type": protocol,
             "cve_ids": cve_ids,
             "description": str(info.get("description") or "")[:12000],
             "references": [str(ref)[:2048] for ref in refs[:30]],
@@ -125,8 +185,77 @@ def _run(command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _run_nuclei_phase(
+    nuclei_bin: str,
+    targets: list[str],
+    *,
+    phase: str,
+    timeout: int,
+) -> tuple[list[dict[str, Any]], str, str | None]:
+    """Run one isolated Nuclei phase and return findings, status and warning."""
+    if not targets:
+        status = "skipped_no_http_targets" if phase == "http" else "skipped_no_tcp_targets"
+        return [], status, None
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
+        handle.write("\n".join(targets) + "\n")
+        targets_file = handle.name
+
+    try:
+        command = [
+            nuclei_bin,
+            "-list", targets_file,
+            "-jsonl",
+            "-silent",
+            "-omit-raw",
+            "-duc",
+            "-rate-limit", os.getenv("CVE_NUCLEI_RATE_LIMIT", "5"),
+            "-concurrency", os.getenv("CVE_NUCLEI_CONCURRENCY", "10"),
+            "-timeout", "5",
+            "-retries", "1",
+            "-exclude-tags", "dos,intrusive,bruteforce,fuzz,headless",
+        ]
+        if phase == "http":
+            # Keep the existing conservative HTTP template selection unchanged.
+            command.extend([
+                "-severity", "medium,high,critical",
+                "-tags", "cve,misconfig",
+            ])
+        else:
+            # Network templates use protocol types rather than the HTTP cve/misconfig
+            # tag filter; that filter would suppress many TCP discovery templates.
+            command.extend([
+                "-type", os.getenv("CVE_NUCLEI_NETWORK_TYPES", "tcp,ssl"),
+                "-severity", os.getenv(
+                    "CVE_NUCLEI_NETWORK_SEVERITY",
+                    "info,low,medium,high,critical,unknown",
+                ),
+            ])
+
+        try:
+            result = _run(command, timeout=timeout)
+            findings = parse_nuclei_jsonl(result.stdout)
+            if result.returncode == 0:
+                return findings, "completed", None
+            detail = (result.stderr or result.stdout or "Nuclei failed")[-1000:]
+            return findings, "failed", (
+                f"Nuclei {phase} phase exited with code {result.returncode}: {detail}"
+            )
+        except subprocess.TimeoutExpired as exc:
+            partial_output = exc.stdout or ""
+            if isinstance(partial_output, bytes):
+                partial_output = partial_output.decode("utf-8", errors="replace")
+            findings = parse_nuclei_jsonl(str(partial_output))
+            return findings, "timeout", f"Nuclei {phase} phase timed out"
+    finally:
+        try:
+            os.unlink(targets_file)
+        except OSError:
+            pass
+
+
 def run_network_scan(target: str) -> dict[str, Any]:
-    """Run bounded Nmap discovery and optional safe Nuclei templates."""
+    """Run bounded Nmap discovery and HTTP + TCP/SSL Nuclei template checks."""
     network = validate_scan_target(target)
     target_text = network.with_prefixlen
     nmap_bin = shutil.which(os.getenv("CVE_NMAP_BIN", "nmap"))
@@ -157,61 +286,79 @@ def run_network_scan(target: str) -> dict[str, Any]:
     except ET.ParseError as exc:
         raise RuntimeError("Nmap returned invalid XML output") from exc
 
-    nuclei_findings: list[dict[str, Any]] = []
     warnings: list[str] = []
     nuclei_bin = shutil.which(os.getenv("CVE_NUCLEI_BIN", "nuclei"))
-    targets = _http_targets(hosts)
-    nuclei_status = "unavailable" if not nuclei_bin else "skipped_no_http_targets"
-    if targets and nuclei_bin:
-        nuclei_status = "pending"
-        # A temporary target file avoids shell interpolation and command-line
-        # length limits. Raw HTTP request/response data is explicitly omitted.
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as handle:
-            handle.write("\n".join(targets) + "\n")
-            targets_file = handle.name
-        try:
-            nuclei_cmd = [
-                nuclei_bin,
-                "-list", targets_file,
-                "-jsonl",
-                "-silent",
-                "-omit-raw",
-                "-duc",
-                "-rate-limit", os.getenv("CVE_NUCLEI_RATE_LIMIT", "5"),
-                "-concurrency", os.getenv("CVE_NUCLEI_CONCURRENCY", "10"),
-                "-timeout", "5",
-                "-retries", "1",
-                "-severity", "medium,high,critical",
-                "-tags", "cve,misconfig",
-                "-exclude-tags", "dos,intrusive,bruteforce,fuzz,headless",
-            ]
-            try:
-                nuclei_result = _run(
-                    nuclei_cmd,
-                    timeout=int(os.getenv("CVE_NUCLEI_TIMEOUT", "900")),
-                )
-                if nuclei_result.returncode == 0:
-                    nuclei_findings = parse_nuclei_jsonl(nuclei_result.stdout)
-                    nuclei_status = "completed"
-                else:
-                    nuclei_status = "failed"
-                    warnings.append(
-                        f"Nuclei exited with code {nuclei_result.returncode}: "
-                        f"{(nuclei_result.stderr or '')[-1000:]}"
-                    )
-            except subprocess.TimeoutExpired:
-                nuclei_status = "timeout"
-                warnings.append("Nuclei timed out; Nmap service inventory is still available")
-        finally:
-            try:
-                os.unlink(targets_file)
-            except OSError:
-                pass
-    elif not nuclei_bin:
-        warnings.append("Nuclei executable is unavailable; template-based checks were skipped")
-    else:
-        warnings.append("No HTTP(S) endpoints were discovered; Nuclei was not run")
+    http_targets = _http_targets(hosts)
+    discovered_tcp_targets = _tcp_targets(hosts)
+    try:
+        network_target_limit = max(1, int(os.getenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "2048")))
+    except ValueError as exc:
+        raise ValueError("CVE_NUCLEI_NETWORK_MAX_TARGETS must be a positive integer") from exc
+    tcp_targets = discovered_tcp_targets[:network_target_limit]
+    if len(discovered_tcp_targets) > len(tcp_targets):
+        warnings.append(
+            f"TCP/SSL Nuclei target limit reached: scanning {len(tcp_targets)} of "
+            f"{len(discovered_tcp_targets)} discovered TCP services"
+        )
 
+    http_findings: list[dict[str, Any]] = []
+    network_findings: list[dict[str, Any]] = []
+    nuclei_timeout = int(os.getenv("CVE_NUCLEI_TIMEOUT", "900"))
+
+    if not nuclei_bin:
+        http_status = "unavailable"
+        network_status = "unavailable"
+        warnings.append("Nuclei executable is unavailable; HTTP and TCP/SSL template checks were skipped")
+    else:
+        if http_targets:
+            http_findings, http_status, warning = _run_nuclei_phase(
+                nuclei_bin, http_targets, phase="http", timeout=nuclei_timeout
+            )
+            if warning:
+                warnings.append(warning)
+        else:
+            http_status = "skipped_no_http_targets"
+            warnings.append("No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped")
+
+        if tcp_targets:
+            network_findings, network_status, warning = _run_nuclei_phase(
+                nuclei_bin, tcp_targets, phase="network", timeout=nuclei_timeout
+            )
+            if warning:
+                warnings.append(warning)
+        else:
+            network_status = "skipped_no_tcp_targets"
+            warnings.append("No open TCP services were discovered; TCP/SSL Nuclei phase was skipped")
+
+    attempted_statuses = [
+        value for value in (http_status, network_status)
+        if value not in {
+            "unavailable",
+            "skipped_no_http_targets",
+            "skipped_no_tcp_targets",
+        }
+    ]
+    if not nuclei_bin:
+        nuclei_status = "unavailable"
+    elif not attempted_statuses:
+        nuclei_status = "skipped_no_targets"
+    elif "completed" in attempted_statuses:
+        nuclei_status = (
+            "partial"
+            if any(value in {"failed", "timeout"} for value in attempted_statuses)
+            else "completed"
+        )
+    elif "timeout" in attempted_statuses:
+        nuclei_status = "timeout"
+    else:
+        nuclei_status = "failed"
+
+    nuclei_findings = http_findings + network_findings
+    network_types = [
+        item.strip()
+        for item in os.getenv("CVE_NUCLEI_NETWORK_TYPES", "tcp,ssl").split(",")
+        if item.strip()
+    ]
     return {
         "scan_type": "external",
         "target": target_text,
@@ -221,15 +368,32 @@ def run_network_scan(target: str) -> dict[str, Any]:
             "nmap": "nmap",
             "nuclei": "nuclei" if nuclei_bin else None,
             "nuclei_status": nuclei_status,
-            "nuclei_target_count": len(targets),
+            "nuclei_http_status": http_status,
+            "nuclei_network_status": network_status,
+            "nuclei_target_count": len(http_targets),
+            "nuclei_http_target_count": len(http_targets),
+            "nuclei_network_target_count": len(tcp_targets),
+            "nuclei_tcp_target_count": len(tcp_targets),
             "nuclei_template_scope": ["cve", "misconfig"],
+            "nuclei_network_template_types": network_types,
+            "nuclei_network_severity": os.getenv(
+                "CVE_NUCLEI_NETWORK_SEVERITY",
+                "info,low,medium,high,critical,unknown",
+            ),
+            "nuclei_network_max_targets": network_target_limit,
             "intrusive_templates_excluded": True,
         },
         "summary": {
             "hosts_discovered": len(hosts),
             "open_services": sum(len(host["services"]) for host in hosts),
-            "nuclei_targets": len(targets),
+            "nuclei_targets": len(http_targets),
+            "nuclei_http_targets": len(http_targets),
+            "nuclei_network_targets": len(tcp_targets),
+            "nuclei_tcp_targets": len(tcp_targets),
             "nuclei_findings": len(nuclei_findings),
+            "nuclei_http_findings": len(http_findings),
+            "nuclei_network_findings": len(network_findings),
+            "nuclei_tcp_findings": len(network_findings),
         },
         "hosts": hosts,
         "findings": nuclei_findings,
