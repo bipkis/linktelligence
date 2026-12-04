@@ -346,7 +346,8 @@ def test_grype_full_root_report_reconciles_missing_findings(tmp_path, monkeypatc
         "architecture": "x86_64",
         "agent_version": "0.1.0",
         "grype_version": "test",
-        "scan_root": "/",
+        "scan_root": "/host",
+        "scan_is_full_host": True,
     }
     finding = {
         "vulnerability_id": "CVE-2025-5555",
@@ -388,10 +389,10 @@ def test_grype_scoped_scan_does_not_mark_full_host_findings_not_observed(tmp_pat
         "installed_version": "8.0.0",
     }
     record_agent_report("grype-full", {
-        **base, "scan_root": "/", "findings": [finding],
+        **base, "scan_root": "/host", "scan_is_full_host": True, "findings": [finding],
     })
     record_agent_report("grype-scoped", {
-        **base, "scan_root": "/opt/application", "findings": [],
+        **base, "scan_root": "/host/opt/application", "scan_is_full_host": False, "findings": [],
     })
 
     items, total = list_findings_page(source="grype", status="open")
