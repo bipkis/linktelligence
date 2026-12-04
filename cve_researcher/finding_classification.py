@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-CVE_RE = re.compile(r"CVE-\\d{4}-\\d{4,}", re.IGNORECASE)
+CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
 
 THREAT_TAGS = {
     "c2", "malware", "botnet", "rat", "ransomware", "trojan", "backdoor", "implant",
