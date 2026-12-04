@@ -148,7 +148,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
     <option value="severity">Критичности</option><option value="last_seen">Последнему обнаружению</option>
     <option value="first_seen">Первому обнаружению</option><option value="hostname">Имени хоста</option>
     <option value="primary_ip">IP-адресу</option><option value="vulnerability_id">CVE / ID</option>
-    <option value="source">Источнику</option><option value="package">Пакету</option>
+    <option value="source">Источнику</option><option value="finding_type">Типу находки</option><option value="package">Пакету</option>
    </select>
   </label>
   <label>Порядок
@@ -290,6 +290,7 @@ function renderExternalReportDetail(item){
   skipped_no_targets:"Цели не обнаружены",
   skipped_no_http_targets:"HTTP(S)-цели не обнаружены",
   skipped_no_tcp_targets:"Открытые TCP-цели не обнаружены",
+  skipped_no_templates:"Сетевые шаблоны отключены",
   unavailable:"Nuclei недоступен",
   failed:"Ошибка запуска",
   timeout:"Превышено время ожидания",
