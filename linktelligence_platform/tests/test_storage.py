@@ -55,8 +55,51 @@ def test_topology_agent_and_external_reports_correlate_by_ip(tmp_path, monkeypat
     findings = list_findings()
     assert len(findings) == 1
     assert findings[0]["vulnerability_id"] == "CVE-2025-1234"
+    assert findings[0]["finding_type"] == "vulnerability"
     assert overview()["assets_total"] == 1
 
+
+
+def test_nuclei_service_detection_is_not_classified_as_vulnerability(tmp_path, monkeypatch):
+    db = tmp_path / "finding-types.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    record_external_report("nuclei-detection-test", {
+        "hosts": [{
+            "address": "192.0.2.10",
+            "hostnames": ["ssh-host"],
+            "services": [{"port": 22, "protocol": "tcp", "name": "ssh"}],
+        }],
+        "findings": [{
+            "source": "nuclei",
+            "template_id": "openssh-detect",
+            "title": "OpenSSH Service - Detect",
+            "severity": "info",
+            "finding_type": "service_detection",
+            "template_tags": ["network", "ssh", "detect", "detection"],
+            "cve_ids": [],
+            "host": "192.0.2.10",
+            "ip": "192.0.2.10",
+            "port": "22",
+            "protocol": "tcp",
+            "matched_at": "192.0.2.10:22",
+        }],
+    })
+
+    detections, detection_total = list_findings_page(
+        finding_type="service_detection", status="all"
+    )
+    vulnerabilities, vulnerability_total = list_findings_page(
+        finding_type="vulnerability", status="all"
+    )
+
+    assert detection_total == 1
+    assert detections[0]["vulnerability_id"] == "openssh-detect"
+    assert detections[0]["finding_type"] == "service_detection"
+    assert detections[0]["raw"]["cve_ids"] == []
+    assert vulnerability_total == 0
+    assert overview()["findings_by_type"]["service_detection"] == 1
 
 
 def test_findings_filters_search_sort_and_pagination(tmp_path, monkeypatch):
@@ -105,6 +148,7 @@ def test_findings_filters_search_sort_and_pagination(tmp_path, monkeypatch):
             "cve_ids": ["CVE-2025-0004"],
             "title": "HTTP exposure",
             "severity": "High",
+            "finding_type": "vulnerability",
             "matched_at": "http://10.10.0.10:8080/health",
         }],
     })
