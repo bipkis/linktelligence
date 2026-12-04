@@ -663,6 +663,7 @@ def list_findings_page(
     severity: str = "",
     source: str = "",
     status: str = "open",
+    finding_type: str = "",
     asset_key: str = "",
     search: str = "",
     sort_by: str = "severity",
@@ -687,6 +688,7 @@ def list_findings_page(
         "primary_ip": "lower(COALESCE(a.primary_ip, ''))",
         "vulnerability_id": "lower(f.vulnerability_id)",
         "source": "lower(f.source)",
+        "finding_type": "lower(f.finding_type)",
         "package": "lower(f.package)",
     }
     sort_by = str(sort_by or "severity").strip().lower()
@@ -704,6 +706,9 @@ def list_findings_page(
     if source:
         clauses.append("lower(f.source)=?")
         params.append(str(source).strip().lower())
+    if finding_type:
+        clauses.append("lower(f.finding_type)=?")
+        params.append(str(finding_type).strip().lower())
     if status and str(status).strip().lower() not in {"all", "*"}:
         clauses.append("lower(f.status)=?")
         params.append(str(status).strip().lower())
@@ -806,6 +811,10 @@ def overview() -> dict[str, Any]:
             SELECT lower(source) AS source, COUNT(*) AS count
             FROM platform_findings WHERE status='open' GROUP BY lower(source)
         """).fetchall()
+        finding_type_rows = conn.execute("""
+            SELECT lower(finding_type) AS finding_type, COUNT(*) AS count
+            FROM platform_findings WHERE status='open' GROUP BY lower(finding_type)
+        """).fetchall()
         finding_count = conn.execute(
             "SELECT COUNT(*) FROM platform_findings WHERE status='open'"
         ).fetchone()[0]
@@ -825,6 +834,9 @@ def overview() -> dict[str, Any]:
         "open_findings": finding_count,
         "findings_by_severity": by_severity,
         "findings_by_source": {row["source"]: row["count"] for row in source_rows},
+        "findings_by_type": {
+            row["finding_type"]: row["count"] for row in finding_type_rows
+        },
         "scan_reports_total": scan_count,
         "latest_topology": topology,
         "recent_findings": list_findings(limit=12),
