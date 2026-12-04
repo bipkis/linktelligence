@@ -821,6 +821,35 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 scan_report_id=report_id,
                 raw=finding,
             )
+
+        # Only an explicitly declared full-root Grype scan can prove that a
+        # previously reported package finding was absent. Scoped/legacy reports
+        # update observations but never resolve findings outside their scope.
+        if report.get("scan_root") == "/":
+            observed = {
+                row["finding_key"]
+                for row in conn.execute(
+                    "SELECT finding_key FROM platform_findings "
+                    "WHERE asset_key=? AND lower(source)='grype' "
+                    "AND scan_report_id=?",
+                    (asset_key, report_id),
+                ).fetchall()
+            }
+            previous = conn.execute(
+                "SELECT finding_key FROM platform_findings "
+                "WHERE asset_key=? AND lower(source)='grype' AND status='open'",
+                (asset_key,),
+            ).fetchall()
+            now = utc_now()
+            for row in previous:
+                if row["finding_key"] in observed:
+                    continue
+                conn.execute(
+                    "UPDATE platform_findings SET status='not_observed', "
+                    "not_observed_at=?, last_checked_at=?, last_checked_report_id=? "
+                    "WHERE finding_key=? AND status='open'",
+                    (now, now, report_id, row["finding_key"]),
+                )
         conn.commit()
         return asset_key
     except Exception:
