@@ -51,7 +51,7 @@ The platform distinguishes **open** from **not observed**. A finding becomes `no
 
 Each row tracks `first_seen`, `last_seen`, `seen_count`, `reopen_count`, `last_checked_at`, `last_checked_report_id`, and `not_observed_at`. A later match returns the row to `open`, increments its observation and reopen counters, and clears `not_observed_at`. External scan reports store the exact HTTP and TCP/SSL targets and selector settings used, so lifecycle reconciliation is endpoint- and profile-aware.
 
-Grype findings are marked `not_observed` only after a report explicitly declares `scan_root: "/"`, meaning a successful full-root scan. Older agent reports or scoped directory scans never close findings outside their declared scope. Existing databases receive additive SQLite migrations; no finding history is deleted.
+Grype findings are marked `not_observed` only after the agent explicitly declares `scan_is_full_host: true`. The agent sets this when the scan root is the entire host root, including the Docker bind-mount arrangement where both `scan_root` and `host_root` resolve to `/host`. Older agents and scoped directory scans default to incomplete coverage and never close findings outside their declared scope. Existing databases receive additive SQLite migrations; no finding history is deleted.
 
 ## 2. Configure server
 
