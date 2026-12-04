@@ -8,7 +8,7 @@ This file describes the integrated deployment on top of the existing GNN, LAN co
 |---|---|---|
 | FastAPI + GNN | api | Existing GNN inference, deterministic topology diagnostics, unified ingestion and asset/finding API |
 | External network scanner | network-scanner | Nmap TCP inventory + Nuclei HTTP(S) CVE/misconfiguration templates |
-| Dashboard | dashboard | Single UI for GNN result, topology diagnostics, assets, agent status and vulnerability register |
+| Dashboard | dashboard | Single UI for GNN result, topology diagnostics, assets, agent status, vulnerability register and detailed scan reports |
 | LAN topology collector | lan-collector profile | Existing ARP/Nmap/SNMP/HTTP-fingerprint collector, scheduled upload |
 | Host vulnerability agent | host-agent profile | Grype filesystem/package scan and secure report upload |
 
@@ -157,7 +157,7 @@ docker compose --env-file .env --profile collector up --build -d lan-collector
 docker compose --env-file .env --profile agent up --build -d host-agent
 ```
 
-Check scheduler and worker logs:
+The Dashboard's **История сканирований** table has an **Открыть** action for each report. External scan details include Nuclei execution state, HTTP(S) target count, findings, warnings and Nmap-discovered services.\n\nCheck scheduler and worker logs:
 
 ```bash
 docker compose logs -f scan-scheduler
