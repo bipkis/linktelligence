@@ -107,6 +107,11 @@ def _connect() -> sqlite3.Connection:
             first_seen TEXT NOT NULL,
             last_seen TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'open',
+            seen_count INTEGER NOT NULL DEFAULT 1,
+            reopen_count INTEGER NOT NULL DEFAULT 0,
+            last_checked_at TEXT,
+            last_checked_report_id TEXT NOT NULL DEFAULT '',
+            not_observed_at TEXT,
             raw_json TEXT NOT NULL DEFAULT '{}'
         );
 
@@ -224,8 +229,28 @@ def _connect() -> sqlite3.Connection:
                     (finding_type, normalized_raw_json, row["finding_key"]),
                 )
 
+    lifecycle_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(platform_findings)")
+    }
+    lifecycle_migrations = {
+        "seen_count": "INTEGER NOT NULL DEFAULT 1",
+        "reopen_count": "INTEGER NOT NULL DEFAULT 0",
+        "last_checked_at": "TEXT",
+        "last_checked_report_id": "TEXT NOT NULL DEFAULT ''",
+        "not_observed_at": "TEXT",
+    }
+    for column, definition in lifecycle_migrations.items():
+        if column not in lifecycle_columns:
+            conn.execute(
+                f"ALTER TABLE platform_findings ADD COLUMN {column} {definition}"
+            )
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_findings_type ON platform_findings(finding_type)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_findings_status_checked "
+        "ON platform_findings(status, last_checked_at)"
     )
     conn.commit()
     return conn
