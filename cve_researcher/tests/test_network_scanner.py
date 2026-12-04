@@ -347,6 +347,22 @@ def test_external_tcp_findings_are_persisted_per_endpoint(tmp_path, monkeypatch)
 
 
 
+@pytest.mark.parametrize(
+    ("statuses", "expected"),
+    [
+        ([], "skipped_no_templates"),
+        (["completed"], "completed"),
+        (["completed", "failed"], "partial"),
+        (["failed", "timeout"], "timeout"),
+        (["failed"], "failed"),
+    ],
+)
+def test_combine_nuclei_phase_statuses(statuses, expected):
+    from cve_researcher.network_scanner import _combine_nuclei_phase_statuses
+
+    assert _combine_nuclei_phase_statuses(statuses) == expected
+
+
 def test_service_profile_maps_known_nmap_services():
     from cve_researcher.network_scanner import _service_profile
 
