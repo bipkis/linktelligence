@@ -121,53 +121,102 @@ def _connect() -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_topology_created ON topology_snapshots(created_at);
     """)
 
-    # Existing installations predate finding_type. Keep their rows and add a
-    # conservative default; backfill Grype as package vulnerability findings.
+    # Existing installations predate finding_type. Run the backfill only once,
+    # when the column is first introduced.
     finding_columns = {
         row["name"] for row in conn.execute("PRAGMA table_info(platform_findings)")
     }
-    if "finding_type" not in finding_columns:
+    needs_finding_type_migration = "finding_type" not in finding_columns
+    if needs_finding_type_migration:
         conn.execute(
             "ALTER TABLE platform_findings "
             "ADD COLUMN finding_type TEXT NOT NULL DEFAULT 'unclassified'"
         )
-    conn.execute(
-        "UPDATE platform_findings SET finding_type='vulnerability' "
-        "WHERE lower(source)='grype' AND finding_type='unclassified'"
-    )
-
-    # Reclassify legacy Nuclei service-detection rows when their template metadata
-    # allows it. Do not trust historical cve_ids: older parser versions extracted
-    # CVE strings from reference URLs, which are not evidence of a target CVE.
-    legacy_rows = conn.execute(
-        "SELECT finding_key, vulnerability_id, severity, raw_json "
-        "FROM platform_findings "
-        "WHERE lower(source)='nuclei' AND finding_type='unclassified'"
-    ).fetchall()
-    for row in legacy_rows:
-        try:
-            raw_finding = json.loads(row["raw_json"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            raw_finding = {}
-        if not isinstance(raw_finding, dict):
-            raw_finding = {}
-        template_id = str(raw_finding.get("template_id") or row["vulnerability_id"])
-        tags = raw_finding.get("template_tags") or []
-        if isinstance(tags, str):
-            tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
-        template_classification = raw_finding.get("template_classification") or {}
-        explicit_cves = extract_explicit_cve_ids(template_id, template_classification)
-        finding_type = classify_nuclei_finding(
-            template_id,
-            tags=tags if isinstance(tags, list) else [],
-            severity=row["severity"],
-            cve_ids=explicit_cves,
+        conn.execute(
+            "UPDATE platform_findings SET finding_type='vulnerability' "
+            "WHERE lower(source)='grype'"
         )
-        if finding_type != "unclassified":
-            conn.execute(
-                "UPDATE platform_findings SET finding_type=? WHERE finding_key=?",
-                (finding_type, row["finding_key"]),
+
+        # Reclassify legacy Nuclei rows. Older parser versions incorrectly extracted
+        # CVE strings from reference URLs; those rows must retain the template ID,
+        # not keep presenting a reference-only CVE as a target vulnerability.
+        legacy_rows = conn.execute(
+            "SELECT * FROM platform_findings WHERE lower(source)='nuclei'"
+        ).fetchall()
+        for row in legacy_rows:
+            try:
+                raw_finding = json.loads(row["raw_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                raw_finding = {}
+            if not isinstance(raw_finding, dict):
+                raw_finding = {}
+            template_id = str(raw_finding.get("template_id") or row["vulnerability_id"])
+            tags = raw_finding.get("template_tags") or []
+            if isinstance(tags, str):
+                tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
+            template_classification = raw_finding.get("template_classification") or {}
+            explicit_cves = extract_explicit_cve_ids(template_id, template_classification)
+            finding_type = classify_nuclei_finding(
+                template_id,
+                tags=tags if isinstance(tags, list) else [],
+                severity=row["severity"],
+                cve_ids=explicit_cves,
             )
+
+            old_id = str(row["vulnerability_id"] or "")
+            has_reference_only_cve = (
+                old_id.upper().startswith("CVE-")
+                and old_id.upper() not in explicit_cves
+                and template_id not in {"", "unknown"}
+            )
+            if has_reference_only_cve:
+                # Match _upsert_finding's current identity so several old rows that
+                # came from reference URLs collapse into one template-level finding.
+                protocol = str(
+                    raw_finding.get("protocol") or raw_finding.get("type") or ""
+                ).lower()
+                endpoint_scope = ""
+                if protocol in {"tcp", "ssl"}:
+                    endpoint_scope = str(
+                        row["matched_at"]
+                        or f"{raw_finding.get('ip', '')}:{raw_finding.get('port', '')}"
+                    ).strip()
+                identity_parts = (
+                    str(row["asset_key"]),
+                    str(row["source"]),
+                    template_id,
+                    str(row["package"] or ""),
+                )
+                if endpoint_scope:
+                    identity_parts += (endpoint_scope,)
+                new_key = str(uuid.uuid5(uuid.NAMESPACE_URL, "|".join(identity_parts)))
+                existing = conn.execute(
+                    "SELECT first_seen, last_seen FROM platform_findings WHERE finding_key=?",
+                    (new_key,),
+                ).fetchone()
+                if existing and new_key != row["finding_key"]:
+                    first_seen = min(str(existing["first_seen"]), str(row["first_seen"]))
+                    last_seen = max(str(existing["last_seen"]), str(row["last_seen"]))
+                    conn.execute(
+                        "UPDATE platform_findings SET first_seen=?, last_seen=?, finding_type=? "
+                        "WHERE finding_key=?",
+                        (first_seen, last_seen, finding_type, new_key),
+                    )
+                    conn.execute(
+                        "DELETE FROM platform_findings WHERE finding_key=?",
+                        (row["finding_key"],),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE platform_findings SET finding_key=?, vulnerability_id=?, "
+                        "finding_type=? WHERE finding_key=?",
+                        (new_key, template_id, finding_type, row["finding_key"]),
+                    )
+            elif finding_type != "unclassified":
+                conn.execute(
+                    "UPDATE platform_findings SET finding_type=? WHERE finding_key=?",
+                    (finding_type, row["finding_key"]),
+                )
 
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_findings_type ON platform_findings(finding_type)"
