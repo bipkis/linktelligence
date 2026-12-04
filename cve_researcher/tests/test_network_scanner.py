@@ -5,6 +5,7 @@ import subprocess
 import pytest
 
 from cve_researcher.config import validate_scan_target
+from cve_researcher.finding_classification import classify_nuclei_finding
 from cve_researcher.network_scanner import (
     _tcp_targets,
     parse_nmap_xml,
@@ -118,6 +119,27 @@ def test_parse_nuclei_extracts_only_structured_cve_metadata():
 
     assert finding["cve_ids"] == ["CVE-2025-12345"]
     assert finding["finding_type"] == "vulnerability"
+
+
+@pytest.mark.parametrize(
+    ("template_id", "tags", "severity", "expected"),
+    [
+        ("CVE-2025-1234", [], "high", "vulnerability"),
+        ("generic-rce-check", ["rce", "network"], "critical", "vulnerability"),
+        ("mongodb-unauth", ["unauth", "network"], "high", "exposure"),
+        ("nginx-config-check", ["misconfig"], "medium", "misconfiguration"),
+        ("cobalt-strike-c2", ["c2", "detect"], "info", "threat_detection"),
+        ("openssh-detect", ["ssh", "detect"], "info", "service_detection"),
+        ("generic-banner", [], "info", "informational"),
+        ("unknown-check", [], "high", "unclassified"),
+    ],
+)
+def test_nuclei_finding_classification(template_id, tags, severity, expected):
+    assert classify_nuclei_finding(
+        template_id,
+        tags=tags,
+        severity=severity,
+    ) == expected
 
 
 def test_tcp_targets_uses_only_open_tcp_services_and_formats_ipv6():
