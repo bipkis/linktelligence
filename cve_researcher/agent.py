@@ -177,6 +177,10 @@ def build_report(
         "agent_version": __version__,
         "grype_version": grype_version[:128],
         "scan_root": str(Path(scan_root).resolve())[:1024],
+        "scan_is_full_host": (
+            Path(scan_root).resolve() == Path(host_root).resolve()
+            or Path(scan_root).resolve() == Path("/").resolve()
+        ),
         "scan_started_at": started_at,
         "scan_finished_at": _now(),
         "vulnerable_package_count": len(vulnerable_packages),
