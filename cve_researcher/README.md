@@ -44,6 +44,15 @@ Nuclei community templates change over time. Review and pin/update the template 
 
 Each parsed Nuclei match receives a `finding_type`: `vulnerability` (an explicit CVE in the template ID or structured `classification.cve-id` metadata), `misconfiguration`, `exposure`, `service_detection`, `threat_detection`, `informational`, or `unclassified`. References are retained as supporting links but are **never** parsed as CVE evidence: detection templates may cite historical CVEs without claiming that the target is affected. Grype package matches are classified as `vulnerability`. These categories describe the observation and do not assert exploitability. The platform API persists and filters by `finding_type`; existing SQLite databases are migrated in place, including correction of legacy Nuclei CVE IDs that came only from references.
 
+
+## Finding lifecycle
+
+The platform distinguishes **open** from **not observed**. A finding becomes `not_observed` only when a later successful scan explicitly covered the same asset IP/port and the same Nuclei template-selection profile, but did not return that finding. Failed/skipped phases, endpoints that were not scanned, legacy observations without a stored scope, and scans using a changed template profile do not change its status. This state is not a remediation claim: it means only that the finding did not recur in the matching completed scan.
+
+Each row tracks `first_seen`, `last_seen`, `seen_count`, `reopen_count`, `last_checked_at`, `last_checked_report_id`, and `not_observed_at`. A later match returns the row to `open`, increments its observation and reopen counters, and clears `not_observed_at`. External scan reports store the exact HTTP and TCP/SSL targets and selector settings used, so lifecycle reconciliation is endpoint- and profile-aware.
+
+Grype findings are marked `not_observed` only after a report explicitly declares `scan_root: "/"`, meaning a successful full-root scan. Older agent reports or scoped directory scans never close findings outside their declared scope. Existing databases receive additive SQLite migrations; no finding history is deleted.
+
 ## 2. Configure server
 
 Example (Linux shell):
