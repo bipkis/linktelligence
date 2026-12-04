@@ -343,7 +343,7 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> None:
                 ip_to_asset[ip] = key
 
         for finding in report.get("findings", []):
-            host = _clean(finding.get("host"), 255)
+            host = _clean(finding.get("ip") or finding.get("host"), 255)
             normalized_ip = _ip(host)
             if not normalized_ip:
                 matched = _clean(finding.get("matched_at"), 2048)
@@ -402,7 +402,17 @@ def _upsert_finding(
     vuln = _clean(vulnerability_id, 128) or "unknown"
     package_value = _clean(package, 512)
     # Include package in Grype identity: one CVE can affect multiple packages.
-    identity = "|".join((asset_key, source, vuln, package_value))
+    # TCP/SSL Nuclei checks may match the same template on multiple ports of one
+    # host; include the endpoint so those distinct exposures remain separate.
+    raw_data = raw or {}
+    endpoint_scope = ""
+    if source == "nuclei" and str(
+        raw_data.get("protocol") or raw_data.get("type") or ""
+    ).lower() in {"tcp", "ssl"}:
+        endpoint_scope = _clean(matched_at, 2048) or _clean(
+            f"{raw_data.get('ip', '')}:{raw_data.get('port', '')}", 255
+        )
+    identity = "|".join((asset_key, source, vuln, package_value, endpoint_scope))
     finding_key = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
     conn.execute("""
         INSERT INTO platform_findings(
@@ -430,7 +440,7 @@ def _upsert_finding(
         _clean(description, 12000), _clean(reference_url, 2048),
         _clean(matched_at, 2048), _clean(scan_report_id, 128),
         now, now,
-        json.dumps(raw or {}, ensure_ascii=False, separators=(",", ":"), default=str),
+        json.dumps(raw_data, ensure_ascii=False, separators=(",", ":"), default=str),
     ))
 
 
