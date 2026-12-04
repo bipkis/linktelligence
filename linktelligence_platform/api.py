@@ -128,7 +128,7 @@ def asset_detail(asset_key: str) -> dict[str, Any]:
 
 @router.get("/findings", dependencies=[Depends(require_admin)])
 def findings(
-    limit: int = Query(default=50, ge=1, le=1000),
+    limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0, le=1_000_000),
     severity: str = Query(default="", max_length=32),
     source: str = Query(default="", max_length=32),
