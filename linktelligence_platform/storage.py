@@ -163,6 +163,11 @@ def _connect() -> sqlite3.Connection:
                 severity=row["severity"],
                 cve_ids=explicit_cves,
             )
+            raw_finding["cve_ids"] = explicit_cves
+            raw_finding["finding_type"] = finding_type
+            normalized_raw_json = json.dumps(
+                raw_finding, ensure_ascii=False, separators=(",", ":"), default=str
+            )
 
             old_id = str(row["vulnerability_id"] or "")
             has_reference_only_cve = (
@@ -199,9 +204,9 @@ def _connect() -> sqlite3.Connection:
                     first_seen = min(str(existing["first_seen"]), str(row["first_seen"]))
                     last_seen = max(str(existing["last_seen"]), str(row["last_seen"]))
                     conn.execute(
-                        "UPDATE platform_findings SET first_seen=?, last_seen=?, finding_type=? "
-                        "WHERE finding_key=?",
-                        (first_seen, last_seen, finding_type, new_key),
+                        "UPDATE platform_findings SET first_seen=?, last_seen=?, "
+                        "finding_type=?, raw_json=? WHERE finding_key=?",
+                        (first_seen, last_seen, finding_type, normalized_raw_json, new_key),
                     )
                     conn.execute(
                         "DELETE FROM platform_findings WHERE finding_key=?",
@@ -210,13 +215,13 @@ def _connect() -> sqlite3.Connection:
                 else:
                     conn.execute(
                         "UPDATE platform_findings SET finding_key=?, vulnerability_id=?, "
-                        "finding_type=? WHERE finding_key=?",
-                        (new_key, template_id, finding_type, row["finding_key"]),
+                        "finding_type=?, raw_json=? WHERE finding_key=?",
+                        (new_key, template_id, finding_type, normalized_raw_json, row["finding_key"]),
                     )
             elif finding_type != "unclassified":
                 conn.execute(
-                    "UPDATE platform_findings SET finding_type=? WHERE finding_key=?",
-                    (finding_type, row["finding_key"]),
+                    "UPDATE platform_findings SET finding_type=?, raw_json=? WHERE finding_key=?",
+                    (finding_type, normalized_raw_json, row["finding_key"]),
                 )
 
     conn.execute(
