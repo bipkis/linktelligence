@@ -123,8 +123,8 @@ def network_scan(payload: NetworkScanRequest) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     report_id = save_report("external", report["target"], report)
-    record_external_report(report_id, report)
-    return {"report_id": report_id, **report}
+    lifecycle = record_external_report(report_id, report)
+    return {"report_id": report_id, **report, "lifecycle": lifecycle}
 
 
 @router.post("/agent-reports", dependencies=[Depends(require_agent)])
