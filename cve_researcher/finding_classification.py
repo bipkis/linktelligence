@@ -20,6 +20,9 @@ FINDING_TYPES = frozenset({
     "unclassified",
 })
 
+VULNERABILITY_TAGS = {
+    "cve", "vuln", "vulnerability", "rce", "remote-code-execution",
+}
 THREAT_TAGS = {
     "c2", "malware", "botnet", "rat", "ransomware", "trojan", "backdoor", "implant",
 }
@@ -82,7 +85,10 @@ def classify_nuclei_finding(
     template = str(template_id or "").strip().lower()
     normalized_severity = str(severity or "unknown").strip().lower()
 
-    if any(CVE_RE.fullmatch(str(value).strip()) for value in cve_ids):
+    if (
+        any(CVE_RE.fullmatch(str(value).strip()) for value in cve_ids)
+        or normalized_tags & VULNERABILITY_TAGS
+    ):
         return "vulnerability"
     if normalized_tags & THREAT_TAGS:
         return "threat_detection"
