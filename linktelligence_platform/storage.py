@@ -710,7 +710,7 @@ def _upsert_finding(
     matched_at: str = "",
     scan_report_id: str = "",
     raw: dict[str, Any] | None = None,
-) -> None:
+) -> str:
     now = utc_now()
     vuln = _clean(vulnerability_id, 128) or "unknown"
     package_value = _clean(package, 512)
@@ -742,8 +742,10 @@ def _upsert_finding(
             finding_key, asset_key, source, vulnerability_id, title, severity,
             finding_type, package, installed_version, fixed_versions_json, description,
             reference_url, matched_at, scan_report_id, first_seen, last_seen,
-            status, raw_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+            status, seen_count, reopen_count, last_checked_at,
+            last_checked_report_id, not_observed_at, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                  'open', 1, 0, ?, ?, NULL, ?)
         ON CONFLICT(finding_key) DO UPDATE SET
             title=excluded.title,
             severity=excluded.severity,
@@ -755,6 +757,17 @@ def _upsert_finding(
             matched_at=excluded.matched_at,
             scan_report_id=excluded.scan_report_id,
             last_seen=excluded.last_seen,
+            status='open',
+            seen_count=platform_findings.seen_count + CASE
+                WHEN excluded.scan_report_id <> platform_findings.scan_report_id THEN 1
+                ELSE 0 END,
+            reopen_count=platform_findings.reopen_count + CASE
+                WHEN platform_findings.status <> 'open'
+                 AND excluded.scan_report_id <> platform_findings.scan_report_id THEN 1
+                ELSE 0 END,
+            last_checked_at=excluded.last_checked_at,
+            last_checked_report_id=excluded.last_checked_report_id,
+            not_observed_at=NULL,
             raw_json=excluded.raw_json
     """, (
         finding_key, asset_key, _clean(source, 32), vuln,
@@ -764,8 +777,10 @@ def _upsert_finding(
         _clean(description, 12000), _clean(reference_url, 2048),
         _clean(matched_at, 2048), _clean(scan_report_id, 128),
         now, now,
+        now, _clean(scan_report_id, 128),
         json.dumps(raw_data, ensure_ascii=False, separators=(",", ":"), default=str),
     ))
+    return finding_key
 
 
 def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
