@@ -191,6 +191,7 @@ def _run_nuclei_phase(
     *,
     phase: str,
     timeout: int,
+    network_template_paths: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str, str | None]:
     """Run one isolated Nuclei phase and return findings, status and warning."""
     if not targets:
@@ -222,8 +223,12 @@ def _run_nuclei_phase(
                 "-tags", "cve,misconfig",
             ])
         else:
-            # Network templates use protocol types rather than the HTTP cve/misconfig
-            # tag filter; that filter would suppress many TCP discovery templates.
+            # Fail closed on network templates: protocol types alone select a very
+            # broad set, including checks that may probe unauthenticated access or RCE.
+            # The default path is the service-detection template directory. Additional
+            # paths must be explicitly configured and reviewed by the operator.
+            for template_path in network_template_paths or []:
+                command.extend(["-t", template_path])
             command.extend([
                 "-type", os.getenv("CVE_NUCLEI_NETWORK_TYPES", "tcp,ssl"),
                 "-severity", os.getenv(
@@ -306,6 +311,15 @@ def run_network_scan(target: str) -> dict[str, Any]:
     http_findings: list[dict[str, Any]] = []
     network_findings: list[dict[str, Any]] = []
     nuclei_timeout = int(os.getenv("CVE_NUCLEI_TIMEOUT", "900"))
+    configured_network_templates = os.getenv(
+        "CVE_NUCLEI_NETWORK_TEMPLATES",
+        "/root/nuclei-templates/network/detection",
+    )
+    network_template_paths = [
+        item.strip()
+        for item in configured_network_templates.split(",")
+        if item.strip()
+    ]
 
     if not nuclei_bin:
         http_status = "unavailable"
@@ -322,12 +336,21 @@ def run_network_scan(target: str) -> dict[str, Any]:
             http_status = "skipped_no_http_targets"
             warnings.append("No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped")
 
-        if tcp_targets:
+        if tcp_targets and network_template_paths:
             network_findings, network_status, warning = _run_nuclei_phase(
-                nuclei_bin, tcp_targets, phase="network", timeout=nuclei_timeout
+                nuclei_bin,
+                tcp_targets,
+                phase="network",
+                timeout=nuclei_timeout,
+                network_template_paths=network_template_paths,
             )
             if warning:
                 warnings.append(warning)
+        elif tcp_targets:
+            network_status = "skipped_no_templates"
+            warnings.append(
+                "CVE_NUCLEI_NETWORK_TEMPLATES is empty; TCP/SSL Nuclei phase was skipped"
+            )
         else:
             network_status = "skipped_no_tcp_targets"
             warnings.append("No open TCP services were discovered; TCP/SSL Nuclei phase was skipped")
@@ -338,6 +361,7 @@ def run_network_scan(target: str) -> dict[str, Any]:
             "unavailable",
             "skipped_no_http_targets",
             "skipped_no_tcp_targets",
+            "skipped_no_templates",
         }
     ]
     if not nuclei_bin:
@@ -378,6 +402,7 @@ def run_network_scan(target: str) -> dict[str, Any]:
             "nuclei_tcp_target_count": len(tcp_targets),
             "nuclei_template_scope": ["cve", "misconfig"],
             "nuclei_network_template_types": network_types,
+            "nuclei_network_template_paths": network_template_paths,
             "nuclei_network_severity": os.getenv(
                 "CVE_NUCLEI_NETWORK_SEVERITY",
                 "info,low,medium,high,critical,unknown",
