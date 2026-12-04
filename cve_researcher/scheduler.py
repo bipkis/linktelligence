@@ -59,7 +59,7 @@ def run_scan(api_url: str, api_key: str, target: str, timeout: int) -> dict[str,
 def main() -> int:
     try:
         interval = int(os.getenv("NUCLEI_SCAN_INTERVAL_SECONDS", "0"))
-        timeout = int(os.getenv("NUCLEI_SCAN_HTTP_TIMEOUT", "2100"))
+        timeout = int(os.getenv("NUCLEI_SCAN_HTTP_TIMEOUT", "3300"))
     except ValueError:
         print("[scan-scheduler] interval and timeout must be integers", file=sys.stderr, flush=True)
         return 2
