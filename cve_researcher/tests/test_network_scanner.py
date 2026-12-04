@@ -118,9 +118,10 @@ def test_parse_nuclei_jsonl_extracts_tcp_endpoint():
 def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "100")
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TAGS", "openssh,ssh")
     monkeypatch.setenv(
         "CVE_NUCLEI_NETWORK_TEMPLATES",
-        "/templates/network/detection,/approved/custom-template.yaml",
+        "/approved/extra-template.yaml",
     )
     monkeypatch.setattr(
         "cve_researcher.network_scanner.shutil.which",
@@ -186,16 +187,14 @@ def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
         for index, value in enumerate(network_command[:-1])
         if value == "-t"
     ]
-    assert template_paths == [
-        "/templates/network/detection",
-        "/approved/custom-template.yaml",
-    ]
-    assert "-tags" not in network_command
+    assert template_paths == ["/approved/extra-template.yaml"]
+    assert network_command[network_command.index("-tags") + 1] == "openssh,ssh"
 
 
 def test_network_nuclei_is_skipped_when_template_allowlist_is_empty(monkeypatch):
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_TEMPLATES", "")
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TAGS", "")
     monkeypatch.setattr(
         "cve_researcher.network_scanner.shutil.which",
         lambda name: f"/usr/bin/{name}",
@@ -224,7 +223,8 @@ def test_network_nuclei_is_skipped_when_template_allowlist_is_empty(monkeypatch)
     assert report["scanner"]["nuclei_network_status"] == "skipped_no_templates"
     assert report["summary"]["nuclei_network_findings"] == 0
     assert not any("-type" in command for command in commands)
-    assert any("CVE_NUCLEI_NETWORK_TEMPLATES is empty" in item for item in report["warnings"])
+    assert any("CVE_NUCLEI_NETWORK_TAGS and CVE_NUCLEI_NETWORK_TEMPLATES are empty" in item
+               for item in report["warnings"])
 
 
 def test_external_tcp_findings_are_persisted_per_endpoint(tmp_path, monkeypatch):
