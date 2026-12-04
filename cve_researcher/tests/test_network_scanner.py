@@ -118,6 +118,10 @@ def test_parse_nuclei_jsonl_extracts_tcp_endpoint():
 def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "100")
+    monkeypatch.setenv(
+        "CVE_NUCLEI_NETWORK_TEMPLATES",
+        "/templates/network/detection,/approved/custom-template.yaml",
+    )
     monkeypatch.setattr(
         "cve_researcher.network_scanner.shutil.which",
         lambda name: f"/usr/bin/{name}",
@@ -177,7 +181,50 @@ def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
     assert report["summary"]["nuclei_findings"] == 2
     network_command = next(command for command in commands if "-type" in command)
     assert network_command[network_command.index("-type") + 1] == "tcp,ssl"
+    template_paths = [
+        network_command[index + 1]
+        for index, value in enumerate(network_command[:-1])
+        if value == "-t"
+    ]
+    assert template_paths == [
+        "/templates/network/detection",
+        "/approved/custom-template.yaml",
+    ]
     assert "-tags" not in network_command
+
+
+def test_network_nuclei_is_skipped_when_template_allowlist_is_empty(monkeypatch):
+    monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TEMPLATES", "")
+    monkeypatch.setattr(
+        "cve_researcher.network_scanner.shutil.which",
+        lambda name: f"/usr/bin/{name}",
+    )
+    nmap_xml = """<?xml version="1.0"?>
+    <nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="10.20.0.15" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="22"><state state="open"/>
+            <service name="ssh"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+    commands = []
+
+    def fake_run(command, timeout):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, nmap_xml, "")
+
+    monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
+    report = run_network_scan("10.20.0.15")
+
+    assert report["scanner"]["nuclei_network_status"] == "skipped_no_templates"
+    assert report["summary"]["nuclei_network_findings"] == 0
+    assert not any("-type" in command for command in commands)
+    assert any("CVE_NUCLEI_NETWORK_TEMPLATES is empty" in item for item in report["warnings"])
 
 
 def test_external_tcp_findings_are_persisted_per_endpoint(tmp_path, monkeypatch):
