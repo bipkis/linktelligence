@@ -247,6 +247,12 @@ def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
     assert report["summary"]["nuclei_http_targets"] == 1
     assert report["summary"]["nuclei_network_targets"] == 2
     assert report["summary"]["nuclei_findings"] == 2
+    assert report["scan_coverage"]["http"]["status"] == "completed"
+    assert report["scan_coverage"]["http"]["targets"] == ["http://10.20.0.15:80"]
+    assert report["scan_coverage"]["network"]["status"] == "completed"
+    assert report["scan_coverage"]["network"]["targets"] == [
+        "10.20.0.15:111", "10.20.0.15:80"
+    ]
     network_command = next(command for command in commands if "-type" in command)
     assert network_command[network_command.index("-type") + 1] == "tcp,ssl"
     template_paths = [
