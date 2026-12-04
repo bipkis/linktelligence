@@ -142,15 +142,19 @@ services:
         case "$$interval" in
           ''|*[!0-9]*) echo "GRYPE_SCAN_INTERVAL_SECONDS must be an integer >= 60" >&2; exit 2 ;;
         esac
-        if [ "$$interval" -lt 60 ]; then
-          echo "GRYPE_SCAN_INTERVAL_SECONDS must be >= 60" >&2
+        if [ "$interval" -lt 0 ] || { [ "$interval" -gt 0 ] && [ "$interval" -lt 60 ]; }; then
+          echo "GRYPE_SCAN_INTERVAL_SECONDS must be 0 (disabled) or >= 60" >&2
           exit 2
+        fi
+        if [ "$interval" -eq 0 ]; then
+          echo "[host-agent] scheduled Grype scans disabled (interval=0)"
+          while true; do sleep 3600; done
         fi
         while true; do
           python -m cve_researcher.agent --root /host --host-root /host
-          rc=$$?
-          echo "[host-agent] scan exit: $$rc"
-          sleep "$$interval"
+          rc=$?
+          echo "[host-agent] scan exit: $rc"
+          sleep "$interval"
         done
     restart: unless-stopped
 
