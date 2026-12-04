@@ -412,7 +412,10 @@ def _upsert_finding(
         endpoint_scope = _clean(matched_at, 2048) or _clean(
             f"{raw_data.get('ip', '')}:{raw_data.get('port', '')}", 255
         )
-    identity = "|".join((asset_key, source, vuln, package_value, endpoint_scope))
+    identity_parts = (asset_key, source, vuln, package_value)
+    if endpoint_scope:
+        identity_parts += (endpoint_scope,)
+    identity = "|".join(identity_parts)
     finding_key = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
     conn.execute("""
         INSERT INTO platform_findings(
