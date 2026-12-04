@@ -1,7 +1,7 @@
 """Unified REST API for topology snapshots, assets and vulnerability findings."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ValidationError
@@ -12,7 +12,7 @@ from .storage import (
     get_asset,
     latest_topology,
     list_assets,
-    list_findings,
+    list_findings_page,
     overview,
     save_topology,
 )
@@ -128,10 +128,36 @@ def asset_detail(asset_key: str) -> dict[str, Any]:
 
 @router.get("/findings", dependencies=[Depends(require_admin)])
 def findings(
-    limit: int = Query(default=200, ge=1, le=1000),
+    limit: int = Query(default=50, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
     severity: str = Query(default="", max_length=32),
     source: str = Query(default="", max_length=32),
     status: str = Query(default="open", max_length=32),
+    asset_key: str = Query(default="", max_length=255),
+    search: str = Query(default="", max_length=255),
+    sort_by: Literal[
+        "severity", "last_seen", "first_seen", "hostname",
+        "primary_ip", "vulnerability_id", "source", "package",
+    ] = Query(default="severity"),
+    sort_order: Literal["asc", "desc"] = Query(default="asc"),
 ) -> dict[str, Any]:
-    items = list_findings(limit=limit, severity=severity, source=source, status=status)
-    return {"items": items, "count": len(items)}
+    items, total = list_findings_page(
+        limit=limit,
+        offset=offset,
+        severity=severity,
+        source=source,
+        status=status,
+        asset_key=asset_key,
+        search=search,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
+    return {
+        "items": items,
+        "count": len(items),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "sort_by": sort_by,
+        "sort_order": sort_order,
+    }
