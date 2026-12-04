@@ -1,4 +1,4 @@
-"""Shared SQLite store for assets, topology snapshots and vulnerability findings.
+"""Shared SQLite store for assets, topology snapshots and security findings.
 
 CVE reports and platform data deliberately share one database file. Raw scan
 reports remain available through cve_researcher.storage; this module provides
@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from cve_researcher.finding_classification import (
+    FINDING_TYPES,
     classify_nuclei_finding,
     extract_explicit_cve_ids,
 )
@@ -518,10 +519,10 @@ def _upsert_finding(
     if source == "grype":
         finding_type_value = "vulnerability"
     else:
-        finding_type_value = (
-            _clean(finding_type or raw_data.get("finding_type"), 32).lower()
-            or "unclassified"
-        )
+        candidate_type = raw_data.get("finding_type") or finding_type
+        finding_type_value = _clean(candidate_type, 32).lower()
+        if finding_type_value not in FINDING_TYPES:
+            finding_type_value = "unclassified"
     endpoint_scope = ""
     if source == "nuclei" and str(
         raw_data.get("protocol") or raw_data.get("type") or ""
