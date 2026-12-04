@@ -131,13 +131,23 @@ def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:
 
 def build_report(grype_json: dict[str, Any], grype_version: str, started_at: str, host_root: str = "/", hostname: str | None = None) -> dict[str, Any]:
     matches = grype_json.get("matches") or []
-    findings = [
-        normalized
-        for match in matches
-        if isinstance(match, dict)
-        for normalized in [_normalize_grype_match(match)]
-        if normalized is not None
-    ]
+    # Grype emits one match per package occurrence (one per docker layer under
+    # /var/lib/docker/overlay2), so the same (vuln, package, version) triple
+    # appears many times. Dedupe on that key to keep the vulnerability register
+    # meaningful and stay under the server-side max_length=20000.
+    seen: set[tuple[str, str, str]] = set()
+    findings: list[dict[str, Any]] = []
+    for match in matches:
+        if not isinstance(match, dict):
+            continue
+        normalized = _normalize_grype_match(match)
+        if normalized is None:
+            continue
+        key = (normalized["vulnerability_id"], normalized["package"], normalized["installed_version"])
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append(normalized)
     vulnerable_packages = {
         (item["package"], item["installed_version"]) for item in findings
     }
