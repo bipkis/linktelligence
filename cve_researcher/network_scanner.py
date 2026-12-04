@@ -4,7 +4,6 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -13,8 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import validate_scan_target
-
-CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+from .finding_classification import classify_nuclei_finding, extract_explicit_cve_ids
 HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8443, 8888, 9443}
 
 
@@ -142,12 +140,27 @@ def parse_nuclei_jsonl(output: str) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             continue
         info = item.get("info") or {}
+        if not isinstance(info, dict):
+            info = {}
         template_id = str(item.get("template-id") or item.get("templateID") or "unknown")
         refs = info.get("reference") or []
         if isinstance(refs, str):
             refs = [refs]
-        candidates = " ".join([template_id, str(info.get("name", "")), *map(str, refs)])
-        cve_ids = sorted({match.upper() for match in CVE_RE.findall(candidates)})
+        classification = info.get("classification") or {}
+        if not isinstance(classification, dict):
+            classification = {}
+        tags = info.get("tags") or []
+        if isinstance(tags, str):
+            tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
+        elif not isinstance(tags, list):
+            tags = []
+        severity = str(info.get("severity") or "unknown").lower()
+        # CVE identifiers come only from the template ID or structured Nuclei
+        # classification metadata. References may mention unrelated historical CVEs.
+        cve_ids = extract_explicit_cve_ids(template_id, classification)
+        finding_type = classify_nuclei_finding(
+            template_id, tags=tags, severity=severity, cve_ids=cve_ids
+        )
         raw_host = item.get("host") or item.get("ip") or ""
         matched_at = str(item.get("matched-at") or item.get("matched") or "")[:2048]
         ip_value = (
@@ -160,7 +173,10 @@ def parse_nuclei_jsonl(output: str) -> list[dict[str, Any]]:
             "source": "nuclei",
             "template_id": template_id,
             "title": str(info.get("name") or template_id)[:512],
-            "severity": str(info.get("severity") or "unknown").lower(),
+            "severity": severity,
+            "finding_type": finding_type,
+            "template_tags": [str(tag)[:64] for tag in tags[:50]],
+            "template_classification": classification,
             "matched_at": matched_at,
             "host": str(ip_value or raw_host)[:255],
             "ip": ip_value,
