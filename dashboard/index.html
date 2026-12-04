@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linktelligence — Security & Infrastructure</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#131e30;--panel2:#1a2940;--border:#2b3b52;--text:#e5edf7;--muted:#93a4ba;--blue:#60a5fa;--green:#34d399;--amber:#fbbf24;--red:#fb7185}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 Inter,system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:1440px;margin:auto;padding:24px}header{display:flex;justify-content:space-between;align-items:center;gap:20px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:18px;margin-bottom:20px}
+h1{font-size:25px;margin:0}h2{font-size:16px;margin:0 0 14px}h3{font-size:14px;margin:0 0 8px}.muted{color:var(--muted)}small{color:var(--muted)}
+.auth{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.auth input,.scan input{background:#0b1424;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;min-width:240px}
+button{border:1px solid var(--border);background:#22334c;color:var(--text);border-radius:8px;padding:9px 13px;font-weight:650;cursor:pointer}button.primary{background:#2563eb;border-color:#3b82f6}button:disabled{opacity:.5;cursor:wait}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px}.two{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;margin-bottom:14px}.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;min-width:0}
+.kpi{font-size:30px;font-weight:750;line-height:1.2;margin:5px 0}.kpi-label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em}
+.severity{display:flex;gap:8px;flex-wrap:wrap}.sev{padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:#0d1829;min-width:85px}.sev strong{font-size:19px;display:block}.critical{color:var(--red)}.high{color:#fb923c}.medium{color:var(--amber)}.low{color:var(--green)}
+table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}td{overflow-wrap:anywhere}.tablewrap{overflow:auto;max-height:430px}
+.pill{display:inline-block;border:1px solid var(--border);border-radius:20px;padding:2px 8px;font-size:11px}.ok{color:var(--green)}.warn{color:var(--amber)}.bad{color:var(--red)}
+.scan{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}.scan input{flex:1}
+.issue{border-left:3px solid var(--amber);background:#0d1829;border-radius:4px;padding:9px 11px;margin:8px 0}.issue strong{display:block}.empty{padding:18px;text-align:center;color:var(--muted)}
+.status{min-height:20px;color:var(--muted);margin:7px 0}.status.error{color:var(--red)}.status.success{color:var(--green)}
+.topobar{height:8px;background:#22334c;border-radius:20px;overflow:hidden;margin-top:8px}.topobar i{display:block;height:100%;background:var(--blue)}
+footer{padding:18px 0;color:var(--muted);font-size:12px}
+@media(max-width:950px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:1fr}}
+@media(max-width:560px){main{padding:12px}.grid{grid-template-columns:1fr 1fr}.kpi{font-size:24px}header{align-items:flex-start}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div><h1>Linktelligence</h1><div class="muted">Infrastructure intelligence · topology · vulnerability management</div></div>
+ <div class="auth">
+  <input id="apiKey" type="password" placeholder="CVE_ADMIN_API_KEY" autocomplete="off">
+  <button class="primary" id="connectBtn" onclick="connect()">Подключиться</button>
+ </div>
+</header>
+<div id="status" class="status">Введите административный API-ключ для загрузки инвентаризации и отчётов.</div>
+<section class="grid">
+ <div class="panel"><div class="kpi-label">Активы</div><div class="kpi" id="assetsTotal">—</div><small id="assetsHint">Обнаруженные устройства</small></div>
+ <div class="panel"><div class="kpi-label">Открытые находки</div><div class="kpi" id="findingsTotal">—</div><small>Подтверждения требуют проверки</small></div>
+ <div class="panel"><div class="kpi-label">Агенты на связи</div><div class="kpi" id="agentsTotal">—</div><small>Уникальные хосты, присылавшие отчёт</small></div>
+ <div class="panel"><div class="kpi-label">Оценка топологии GNN</div><div class="kpi" id="gnnScore">—</div><small id="topologyMeta">Ожидание снимка топологии</small></div>
+</section>
+<section class="two">
+ <div class="panel">
+  <h2>Профиль уязвимостей</h2>
+  <div class="severity">
+   <div class="sev"><strong class="critical" id="criticalCount">0</strong><small>Critical</small></div>
+   <div class="sev"><strong class="high" id="highCount">0</strong><small>High</small></div>
+   <div class="sev"><strong class="medium" id="mediumCount">0</strong><small>Medium</small></div>
+   <div class="sev"><strong class="low" id="lowCount">0</strong><small>Low</small></div>
+  </div>
+  <div id="sources" class="muted" style="margin-top:16px">Источники: Nuclei, Grype</div>
+  <div class="topobar"><i id="severityBar" style="width:0%"></i></div>
+  <small>Доля Critical/High среди открытых находок</small>
+ </div>
+ <div class="panel">
+  <h2>Последняя экспертиза топологии</h2>
+  <div id="topologySummary" class="muted">Нет сохранённых анализов.</div>
+  <div id="topologyIssues"></div>
+  <small id="topologyTimestamp"></small>
+ </div>
+</section>
+<section class="panel" style="margin-bottom:14px">
+ <h2>Загрузка топологии</h2>
+ <textarea id="topologyJson" spellcheck="false" style="width:100%;min-height:145px;background:#0b1424;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;font:12px/1.45 ui-monospace,monospace" placeholder='{"nodes":[{"id":1,"type":"router"},{"id":2,"type":"host"}],"edges":[{"source":1,"target":2,"bandwidth":1000,"throughput":500}]}'></textarea>
+ <div class="scan" style="margin-top:8px"><input id="topologyFile" type="file" accept=".json,application/json" style="flex:1"><button onclick="loadTopologySample()">Демо-топология</button><button class="primary" onclick="submitTopology()">Проанализировать и сохранить</button></div>
+ <div class="muted" id="topologyUploadStatus">Допустимы nodes/edges и необязательный массив assets с IP/MAC метаданными узлов.</div>
+</section>
+<section class="panel" style="margin-bottom:14px">
+ <h2>Граф инфраструктуры</h2>
+ <div class="muted" id="graphMeta">Топология появится после отправки снимка коллектором.</div>
+ <svg id="topologyGraph" viewBox="0 0 960 420" role="img" aria-label="Граф топологии" style="width:100%;height:auto;min-height:180px;background:#0d1829;border:1px solid var(--border);border-radius:8px;margin-top:10px"></svg>
+ <div class="muted" style="margin-top:8px">Схема использует topology snapshot. Если коллектор построил collapsed-core, рёбра являются эвристической оценкой, а не подтверждённой LLDP-связью.</div>
+</section>
+<section class="panel" style="margin-bottom:14px">
+ <h2>Внешнее сканирование сети</h2>
+ <div class="scan">
+  <input id="scanTarget" placeholder="Разрешённый IPv4/IPv6 или CIDR, например 10.20.0.0/24">
+  <button class="primary" id="scanBtn" onclick="startScan()">Запустить сканирование</button>
+  <button onclick="refreshAll()">Обновить данные</button>
+ </div>
+ <small>Цель должна входить в CVE_ALLOWED_CIDRS на scanner service. Сканирование запускайте только для сетей, на которые у вас есть разрешение.</small>
+ <div id="scanStatus" class="status"></div>
+</section>
+<section class="panel" style="margin-bottom:14px">
+ <h2>История сканирований</h2>
+ <div class="tablewrap"><table><thead><tr><th>Тип</th><th>Объект</th><th>Report ID</th><th>Дата</th></tr></thead><tbody id="scanRows"><tr><td colspan="4" class="empty">Нет отчётов.</td></tr></tbody></table></div>
+</section>
+<section class="panel" style="margin-bottom:14px">
+ <h2>Активы и инвентаризация</h2>
+ <div class="tablewrap"><table><thead><tr><th>Hostname / Asset key</th><th>IP</th><th>Тип</th><th>ОС</th><th>Находки</th><th>Последнее наблюдение</th><th>Агент</th></tr></thead><tbody id="assetsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
+</section>
+<section class="panel">
+ <h2>Реестр уязвимостей</h2>
+ <div class="tablewrap"><table><thead><tr><th>Severity</th><th>CVE / ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
+</section>
+<footer>GNN — модельная оценка графа; topology diagnostics — правила; Nmap/Nuclei — внешние сетевые наблюдения; Grype — локальный анализ пакетов. Совпадение источников не означает автоматически подтверждённую эксплуатацию уязвимости.</footer>
+</main>
+<script>
+let adminKey = "";
+const $ = id => document.getElementById(id);
+function esc(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function status(message,kind=""){ $("status").textContent=message; $("status").className="status "+kind; }
+async function api(path,options={}){
+ const response=await fetch(path,{...options,headers:{"X-API-Key":adminKey,...(options.headers||{})}});
+ const text=await response.text(); let data={}; try{data=text?JSON.parse(text):{};}catch{throw new Error("Сервер вернул некорректный JSON");}
+ if(!response.ok) throw new Error(data.detail||("HTTP "+response.status));
+ return data;
+}
+function fmtDate(value){if(!value)return "—";const d=new Date(value);return Number.isNaN(d.getTime())?esc(value):d.toLocaleString();}
+function severityClass(value){const s=String(value||"unknown").toLowerCase();return ["critical","high","medium","low"].includes(s)?s:"";}
+async function connect(){
+ adminKey=$("apiKey").value.trim();
+ if(!adminKey){status("Необходимо указать административный ключ.","error");return;}
+ try{await refreshAll();status("Подключено. Данные загружены.","success");}
+ catch(e){adminKey="";status(e.message,"error");}
+}
+async function refreshAll(){
+ if(!adminKey) throw new Error("Сначала подключитесь по API-ключу");
+ const [overview,assets,findings,reports]=await Promise.all([
+  api("/api/v1/platform/overview"),
+  api("/api/v1/platform/assets?limit=250"),
+  api("/api/v1/platform/findings?limit=500&status=open"),
+  api("/api/v1/cve/reports?limit=30")
+ ]);
+ renderOverview(overview);renderAssets(assets.items||[]);renderFindings(findings.items||[]);renderReports(reports.items||[]);
+ status("Обновлено: "+fmtDate(overview.generated_at),"success");
+}
+function renderOverview(d){
+ $("assetsTotal").textContent=d.assets_total??0;
+ $("findingsTotal").textContent=d.open_findings??0;
+ $("agentsTotal").textContent=d.agents_reporting??0;
+ const t=d.latest_topology;
+ if(t){
+  const score=t.model?.score;
+  $("gnnScore").textContent=typeof score==="number"?(score*100).toFixed(1)+"%":"—";
+  $("topologyMeta").textContent=(t.nodes_count??0)+" узлов · "+(t.edges_count??0)+" рёбер · "+fmtDate(t.created_at);
+  $("topologySummary").textContent=t.summary||"Анализ завершён.";
+  renderTopologyGraph(t.topology||{nodes:[],edges:[]},t.asset_links||[]);
+  $("graphMeta").textContent=(t.nodes_count||0)+" узлов · "+(t.edges_count||0)+" связей";
+  const issues=t.diagnostics?.issues||[];
+  $("topologyIssues").innerHTML=issues.length?issues.map(x=>'<div class="issue"><strong>'+esc(x.title||x.code)+'</strong><span>'+esc(x.description||"")+'</span></div>').join(""):'<div class="issue"><strong class="ok">Критические правила не выявили проблем</strong></div>';
+  $("topologyTimestamp").textContent="Источник: "+esc(t.source||"unknown")+" · Site: "+esc(t.site||"—");
+ }else{
+  $("gnnScore").textContent="—";$("topologyMeta").textContent="Нет снимка топологии";$("topologySummary").textContent="Коллектор ещё не отправлял топологию.";$("topologyIssues").innerHTML="";$("graphMeta").textContent="Ожидание топологии";$("topologyGraph").innerHTML="";
+ }
+ const counts=d.findings_by_severity||{};
+ for(const name of ["critical","high","medium","low"]) $(name+"Count").textContent=counts[name]||0;
+ const total=d.open_findings||0;const top=(counts.critical||0)+(counts.high||0);
+ $("severityBar").style.width=(total?Math.round(top/total*100):0)+"%";
+ const sources=d.findings_by_source||{};
+ $("sources").textContent="Nuclei: "+(sources.nuclei||0)+" · Grype: "+(sources.grype||0);
+}
+function renderTopologyGraph(topology,assetLinks=[]){
+ const svg=$("topologyGraph"),nodes=topology.nodes||[],edges=topology.edges||[];
+ const byNode=new Map(assetLinks.map(a=>[Number(a.node_id),a]));
+ const W=960,H=420,cx=W/2,cy=H/2,rx=350,ry=155;
+ if(!nodes.length){svg.innerHTML="";return;}
+ const points=new Map();
+ nodes.forEach((node,i)=>{const a=(2*Math.PI*i/nodes.length)-Math.PI/2;points.set(node.id,{x:cx+Math.cos(a)*rx,y:cy+Math.sin(a)*ry});});
+ let markup="";
+ edges.forEach(edge=>{const a=points.get(edge.source),b=points.get(edge.target);if(!a||!b)return;markup+='<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="#52647d" stroke-width="2" opacity=".8"><title>'+esc(edge.source)+' ↔ '+esc(edge.target)+' · '+esc(edge.throughput)+'/'+esc(edge.bandwidth)+' Mbps</title></line>';});
+ const palette={router:"#f59e0b",firewall:"#fb7185",ids_ips:"#a78bfa",l3_switch:"#60a5fa",switch:"#38bdf8",host:"#34d399",printer:"#fbbf24"};
+ nodes.forEach(node=>{
+  const p=points.get(node.id),asset=byNode.get(Number(node.id)),baseColor=palette[node.type]||"#94a3b8";
+  const color=asset?.critical_findings>0?"#fb7185":asset?.high_findings>0?"#fb923c":baseColor;
+  const details=asset?(" · "+(asset.hostname||asset.primary_ip||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
+  markup+='<g><title>Node '+esc(node.id)+' · '+esc(node.type)+esc(details)+'</title><circle cx="'+p.x+'" cy="'+p.y+'" r="17" fill="'+baseColor+'" stroke="'+color+'" stroke-width="'+(asset?.critical_findings>0||asset?.high_findings>0?5:1.5)+'"/><text x="'+p.x+'" y="'+(p.y+4)+'" text-anchor="middle" fill="#07111f" font-size="11" font-weight="800">'+esc(node.id)+'</text><text x="'+p.x+'" y="'+(p.y+31)+'" text-anchor="middle" fill="#cbd5e1" font-size="11">'+esc(node.type)+'</text></g>';
+ });
+ svg.innerHTML=markup;
+}
+function renderAssets(items){
+ $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":a.open_findings?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
+}
+function renderReports(items){
+ $("scanRows").innerHTML=items.length?items.map(report=>{
+  const label=report.scan_type==="external"?"External network":"Host agent";
+  return '<tr><td>'+esc(label)+'</td><td>'+esc(report.asset||"—")+'</td><td><code>'+esc(report.id)+'</code></td><td>'+fmtDate(report.created_at)+'</td></tr>';
+ }).join(""):'<tr><td colspan="4" class="empty">Отчёты сканирования ещё не поступали.</td></tr>';
+}
+function renderFindings(items){
+ $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Открытые уязвимости не зарегистрированы.</td></tr>';
+}
+async function loadTopologySample(){
+ try{const response=await fetch("/api/sample");if(!response.ok)throw new Error("Не удалось загрузить пример");const data=await response.json();$("topologyJson").value=JSON.stringify(data,null,2);$("topologyUploadStatus").textContent="Демо-топология загружена.";}
+ catch(e){$("topologyUploadStatus").textContent=e.message;}
+}
+$("topologyFile").addEventListener("change",async event=>{
+ const file=event.target.files?.[0];if(!file)return;
+ try{$("topologyJson").value=await file.text();$("topologyUploadStatus").textContent="Файл загружен: "+file.name;}
+ catch(e){$("topologyUploadStatus").textContent="Не удалось прочитать файл: "+e.message;}
+});
+async function submitTopology(){
+ if(!adminKey){$("topologyUploadStatus").textContent="Сначала подключитесь по API-ключу.";return;}
+ let payload;
+ try{payload=JSON.parse($("topologyJson").value);}catch(e){$("topologyUploadStatus").textContent="Некорректный JSON: "+e.message;return;}
+ if(!payload||!Array.isArray(payload.nodes)||!Array.isArray(payload.edges)){$("topologyUploadStatus").textContent="Ожидается объект с массивами nodes и edges.";return;}
+ $("topologyUploadStatus").textContent="Выполняется GNN-анализ и сохранение снимка...";
+ try{
+  const result=await api("/api/v1/platform/topology",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nodes:payload.nodes,edges:payload.edges,assets:payload.assets||[],source:"dashboard"})});
+  $("topologyUploadStatus").textContent="Сохранено: "+result.snapshot_id+" · активов связано: "+result.assets_linked;
+  await refreshAll();
+ }catch(e){$("topologyUploadStatus").textContent="Ошибка: "+e.message;}
+}
+async function startScan(){
+ if(!adminKey){status("Сначала подключитесь по API-ключу.","error");return;}
+ const target=$("scanTarget").value.trim();if(!target){$("scanStatus").textContent="Введите IP или CIDR.";return;}
+ const button=$("scanBtn");button.disabled=true;$("scanStatus").textContent="Сканирование выполняется. Длительность зависит от сети и количества сервисов.";
+ try{
+  const result=await api("/api/v1/cve/network-scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target})});
+  $("scanStatus").textContent="Готово: "+(result.summary?.hosts_discovered||0)+" хостов, "+(result.summary?.nuclei_findings||0)+" находок. Report ID: "+result.report_id;
+  await refreshAll();
+ }catch(e){$("scanStatus").textContent="Ошибка: "+e.message;}
+ finally{button.disabled=false;}
+}
+$("apiKey").addEventListener("keydown",e=>{if(e.key==="Enter")connect();});
+</script>
+</body>
+</html>

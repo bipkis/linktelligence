@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linktelligence — экспертиза топологии ЛВС</title>
+<style>
+  :root{
+    --bg:#0f172a; --panel:#1e293b; --panel2:#273449; --border:#334155;
+    --text:#e2e8f0; --muted:#94a3b8; --accent:#3b82f6; --ok:#10b981;
+    --warn:#f59e0b; --bad:#ef4444; --good-bg:rgba(16,185,129,.12); --bad-bg:rgba(239,68,68,.12);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    background:var(--bg); color:var(--text); line-height:1.5;
+    font-size:clamp(14px,2.5vw,16px);
+  }
+  .wrap{max-width:1200px;margin:0 auto;padding:clamp(12px,3vw,24px);overflow-x:hidden}
+  header{padding:clamp(12px,3vw,20px) 0; border-bottom:1px solid var(--border); margin-bottom:clamp(12px,3vw,20px)}
+  h1{margin:0; font-size:clamp(1.3rem,4vw,2rem); font-weight:700}
+  header p{margin:.3rem 0 0; color:var(--muted); font-size:clamp(.8rem,2vw,.95rem)}
+  .grid{display:grid; grid-template-columns:1fr 1fr; gap:clamp(12px,3vw,20px)}
+  @media (max-width:760px){ .grid{grid-template-columns:1fr} }
+  .panel{background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:clamp(12px,3vw,18px); min-width:0; overflow-wrap:break-word}
+  .panel h2{margin:0 0 .6rem; font-size:clamp(1rem,2.6vw,1.15rem)}
+  textarea{
+    width:100%; min-height:clamp(140px,28vw,240px); resize:vertical;
+    background:#0b1220; color:#d1d5db; border:1px solid var(--border); border-radius:8px;
+    padding:.7rem; font-family:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+    font-size:clamp(11px,2vw,13px); line-height:1.45;
+  }
+  .btns{display:flex; flex-wrap:wrap; gap:.5rem; margin-top:.7rem}
+  button{
+    flex:1 1 auto; min-width:120px; cursor:pointer; border:1px solid var(--border);
+    background:var(--panel2); color:var(--text); padding:.6rem .9rem; border-radius:8px;
+    font-size:clamp(.82rem,2vw,.95rem); font-weight:600; transition:background .15s,border-color .15s;
+  }
+  button:hover{background:#34465f; border-color:#475569}
+  button.primary{background:var(--accent); border-color:var(--accent); color:#fff}
+  button.primary:hover{background:#2563eb}
+  button:disabled{opacity:.5; cursor:not-allowed}
+  .hint{color:var(--muted); font-size:.82rem; margin-top:.6rem}
+  .file-label{display:inline-block}
+  #fileInput{display:none}
+  .status{margin-top:.7rem; font-size:.9rem; min-height:1.2em}
+  .status.err{color:var(--bad)} .status.ok{color:var(--ok)} .status.load{color:var(--warn)}
+  .empty{color:var(--muted); text-align:center; padding:2rem 1rem}
+
+  .score-row{display:flex; align-items:center; gap:1rem; flex-wrap:wrap; margin-bottom:.8rem}
+  .gauge{position:relative; width:clamp(90px,22vw,120px); height:clamp(90px,22vw,120px); flex:0 0 auto}
+  .gauge svg{transform:rotate(-90deg)}
+  .gauge .val{position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+    font-size:clamp(1rem,3vw,1.4rem); font-weight:700}
+  .score-meta{flex:1 1 180px; min-width:0}
+  .score-meta .big{font-size:clamp(1.1rem,3vw,1.5rem); font-weight:700}
+  .verdict{display:inline-block; padding:.15rem .6rem; border-radius:999px; font-size:.8rem; font-weight:600}
+  .v-ok{background:var(--good-bg); color:var(--ok)} .v-bad{background:var(--bad-bg); color:var(--bad)} .v-warn{background:rgba(245,158,11,.15); color:var(--warn)}
+
+  .card{background:var(--panel2); border:1px solid var(--border); border-radius:10px; padding:.8rem .9rem; margin-bottom:.7rem; min-width:0}
+  .card h3{margin:0 0 .4rem; font-size:.98rem; display:flex; justify-content:space-between; gap:.5rem; align-items:center; flex-wrap:wrap}
+  .sub{color:var(--muted); font-size:.82rem; margin:.2rem 0 .5rem}
+  table{width:100%; border-collapse:collapse; font-size:.82rem}
+  th,td{text-align:left; padding:.3rem .35rem; border-bottom:1px solid var(--border); white-space:nowrap}
+  th{color:var(--muted); font-weight:600}
+  .tbl-wrap{overflow-x:auto; min-width:0}
+  .probs{display:flex; gap:.4rem; flex-wrap:wrap; margin-top:.3rem}
+  .prob{flex:1 1 90px; min-width:0; background:#0b1220; border:1px solid var(--border); border-radius:6px; padding:.35rem .5rem; font-size:.78rem}
+  .prob .bar{height:5px; background:var(--border); border-radius:3px; margin-top:.25rem; overflow:hidden}
+  .prob .bar i{display:block; height:100%; background:var(--accent)}
+  .prob.win{border-color:var(--accent)} .prob.win .bar i{background:var(--ok)}
+
+  .summary{background:#0b1220; border-left:3px solid var(--accent); padding:.7rem .9rem; border-radius:6px; font-size:.9rem; margin-bottom:.8rem}
+  .topo-wrap{overflow-x:auto; min-width:0; padding-bottom:.3rem}
+  svg.topo{display:block; height:auto; background:#0b1220; border-radius:8px}
+  .legend{display:flex; flex-wrap:wrap; gap:.4rem .8rem; margin-top:.6rem; font-size:.78rem}
+  .legend span{display:inline-flex; align-items:center; gap:.3rem}
+  .legend i{width:11px; height:11px; border-radius:50%; display:inline-block}
+  /* Expand button in the topology card header */
+  .topo-expand{min-width:auto; padding:.25rem .55rem; font-size:.78rem; background:var(--panel2);
+    border:1px solid var(--border); color:var(--text); border-radius:6px; cursor:pointer; font-weight:600}
+  .topo-expand:hover{background:#34465f; border-color:#475569}
+  /* Fullscreen topology modal with pan/zoom */
+  .topo-modal{position:fixed; inset:0; z-index:1000; background:rgba(2,6,23,.94);
+    display:flex; flex-direction:column}
+  .topo-modal[hidden]{display:none}
+  .topo-modal-bar{display:flex; justify-content:space-between; align-items:center; gap:.5rem;
+    padding:.6rem .9rem; background:#0b1220; border-bottom:1px solid var(--border); flex-wrap:wrap}
+  .topo-modal-bar strong{font-size:.95rem}
+  .topo-modal-controls{display:flex; gap:.4rem; flex-wrap:wrap}
+  .topo-modal-controls button{min-width:auto; padding:.35rem .65rem; font-size:.82rem}
+  .topo-stage{position:relative; flex:1 1 auto; overflow:hidden; cursor:grab; background:#0b1220}
+  .topo-stage:active{cursor:grabbing}
+  .topo-modal-svg{display:block; transform-origin:0 0; max-width:none}
+  .topo-modal-hint{padding:.4rem .9rem; color:var(--muted); font-size:.78rem;
+    background:#0b1220; border-top:1px solid var(--border)}
+  code{background:#0b1220; padding:.1rem .3rem; border-radius:4px; font-size:.85em}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Linktelligence</h1>
+    <p>Экспертиза топологии ЛВС на базе обученного GNN. Передайте топологию в JSON — получите оценку качества, выявление «узких мест» и проблем безопасности.</p>
+  </header>
+
+  <div class="grid">
+    <!-- Left: input -->
+    <section class="panel">
+      <h2>Топология ЛВС (JSON)</h2>
+      <textarea id="json" spellcheck="false" placeholder='{
+  "nodes": [
+    {"id": 1, "type": "router"},
+    {"id": 2, "type": "switch"},
+    {"id": 3, "type": "host"}
+  ],
+  "edges": [
+    {"source": 1, "target": 2, "bandwidth": 1000, "throughput": 1200},
+    {"source": 2, "target": 3, "bandwidth": 1000, "throughput": 100}
+  ]
+}'></textarea>
+      <div class="btns">
+        <button class="primary" id="analyzeBtn" onclick="analyze()">Анализировать</button>
+        <button onclick="loadSample()">Загрузить пример</button>
+        <label class="file-label">
+          <button onclick="document.getElementById('fileInput').click()">Загрузить .json</button>
+          <input type="file" id="fileInput" accept=".json,application/json">
+        </label>
+      </div>
+      <p class="hint">
+        Типы узлов: router, switch, printer, host, firewall, ids_ips, l3_switch.
+        Ребро: {source, target, bandwidth, throughput}.
+      </p>
+      <div class="status" id="status"></div>
+    </section>
+
+    <!-- Right: results -->
+    <section class="panel">
+      <h2>Результат экспертизы</h2>
+      <div id="results"><div class="empty">Передайте топологию и нажмите «Анализировать».</div></div>
+    </section>
+  </div>
+</div>
+
+<!-- Fullscreen topology viewer (pan + zoom) -->
+<div id="topoModal" class="topo-modal" hidden>
+  <div class="topo-modal-bar">
+    <strong>Топология — полноэкранный просмотр</strong>
+    <div class="topo-modal-controls">
+      <button type="button" onclick="topoZoom(1.2)">＋ Увеличить</button>
+      <button type="button" onclick="topoZoom(1/1.2)">－ Уменьшить</button>
+      <button type="button" onclick="topoReset()">↺ Сброс</button>
+      <button type="button" onclick="closeTopoModal()">✕ Закрыть</button>
+    </div>
+  </div>
+  <div id="topoStage" class="topo-stage">
+    <svg id="topoModalSvg" class="topo-modal-svg"></svg>
+  </div>
+  <div class="topo-modal-hint">Колесо мыши — масштаб, перетаскивание — панорамирование, Esc — закрыть.</div>
+</div>
+
+<script>
+const TYPE_COLORS = {
+  router:"#ef4444", switch:"#3b82f6", printer:"#8b5cf6", host:"#10b981",
+  firewall:"#f59e0b", ids_ips:"#06b6d4", l3_switch:"#6366f1"
+};
+const $ = id => document.getElementById(id);
+const status = (msg, cls) => { const s=$("status"); s.textContent=msg; s.className="status "+(cls||""); };
+
+function setBusy(b){ $("analyzeBtn").disabled=b; }
+
+async function loadSample(){
+  status("Загрузка примера…","load");
+  try{
+    const r = await fetch("/api/sample");
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    const d = await r.json();
+    $("json").value = JSON.stringify({nodes:d.nodes, edges:d.edges}, null, 2);
+    status("Пример загружен"+(d.source_file?" ("+d.source_file+")":"")+".","ok");
+  }catch(e){ status("Ошибка загрузки примера: "+e.message,"err"); }
+}
+
+$("fileInput").addEventListener("change", ev=>{
+  const f = ev.target.files[0]; if(!f) return;
+  const rd = new FileReader();
+  rd.onload = ()=>{ $("json").value = rd.result; status("Файл загружен: "+f.name,"ok"); };
+  rd.onerror = ()=> status("Не удалось прочитать файл.","err");
+  rd.readAsText(f);
+});
+
+async function analyze(){
+  let parsed;
+  try{ parsed = JSON.parse($("json").value); }
+  catch(e){ status("Невалидный JSON: "+e.message,"err"); return; }
+  if(!parsed.nodes || !Array.isArray(parsed.nodes) || !parsed.nodes.length){
+    status("В JSON нет массива nodes.","err"); return;
+  }
+  if(!parsed.edges) parsed.edges = [];
+  setBusy(true); status("Анализ…","load");
+  try{
+    const r = await fetch("/api/analyze",{
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({nodes:parsed.nodes, edges:parsed.edges})
+    });
+    if(!r.ok){
+      const e = await r.json().catch(()=>({detail:"HTTP "+r.status}));
+      throw new Error(typeof e.detail==="string"?e.detail:JSON.stringify(e.detail));
+    }
+    const data = await r.json();
+    render(data);
+    status("Готово.","ok");
+  }catch(e){ status("Ошибка анализа: "+e.message,"err"); }
+  finally{ setBusy(false); }
+}
+
+function pct(p){ return Math.round(p*100)+"%"; }
+function scoreColor(s){ return s>=0.7?"var(--ok)": s>=0.4?"var(--warn)":"var(--bad)"; }
+
+function escapeHtml(s){
+  return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/\n/g,"<br>");
+}
+
+function render(d){
+  // GNN is the primary analysis engine: `model` holds its verdicts (score,
+  // bottleneck, security class). `diagnostics` is the rule-based explanation
+  // layer (WHICH node is overloaded, WHICH hosts are unprotected, WHICH
+  // printer<->router edges) PLUS a GNN-vs-rules `comparison`. The GNN only
+  // emits scalar verdicts, so per-node/per-edge detail comes from the rules --
+  // they explain the GNN's verdict, they do not replace it.
+  if(!d.model){
+    $("results").innerHTML = `<div class="empty" style="color:var(--bad)">Сервер вернул ответ без <code>model</code>. Ожидается структура: model, summary, diagnostics, topology.</div>`;
+    return;
+  }
+  const m = d.model;
+  const dg = d.diagnostics || {};
+  const issues = dg.issues || [], positives = dg.positive_results || [];
+  const cmp = dg.comparison || {};
+  const issueByCode = code => issues.find(i => i.code === code);
+  const secProbs = m.security.probabilities, secWin = m.security.predicted_class;
+
+  // score gauge -- GNN regression
+  const sc = m.score, circ = 2*Math.PI*42, off = circ*(1-sc);
+  let html = `
+    <div class="summary">${escapeHtml(d.summary)}</div>
+    <div class="score-row">
+      <div class="gauge">
+        <svg width="100%" height="100%" viewBox="0 0 100 100">
+          <circle cx="50" cy="50" r="42" fill="none" stroke="#334155" stroke-width="8"/>
+          <circle cx="50" cy="50" r="42" fill="none" stroke="${scoreColor(sc)}" stroke-width="8"
+            stroke-dasharray="${circ}" stroke-dashoffset="${off}" stroke-linecap="round"/>
+        </svg>
+        <div class="val" style="color:${scoreColor(sc)}">${sc.toFixed(2)}</div>
+      </div>
+      <div class="score-meta">
+        <div class="big">Оценка качества (GNN): ${sc.toFixed(2)} / 1.00</div>
+        <div class="sub">Прогноз GNN (регрессия). Вердикты модели — первичные; блоки «Правила» ниже — пояснение и кросс-чек.</div>
+      </div>
+    </div>`;
+
+  // bottleneck card -- GNN verdict primary, rules as explanation + cross-check
+  const bnGnn = m.bottleneck.predicted === 1, bnP = m.bottleneck.probability;
+  const bnCmp = cmp.bottleneck || {};
+  html += `<div class="card">
+    <h3>Узкое место (bottleneck) — GNN
+      <span><span class="verdict ${bnGnn?'v-bad':'v-ok'}">${bnGnn?'ОБНАРУЖЕНО':'НЕТ'}</span>
+      <span class="sub" style="display:inline"> P=${pct(bnP)}</span></span>
+    </h3>
+    <div class="sub">Вердикт GNN: ${bnGnn?'модель обнаружила признаки перегрузки критических узлов (router/firewall).':'признаков перегрузки не найдено.'}</div>
+    <div class="sub">Правила: ${bnCmp.rules?'обнаружено':'нет'} · ${bnCmp.matches?'совпадает с GNN ✓':'расходится с GNN ⚠'}</div>`;
+  const bnIssue = issueByCode("critical_node_overload");
+  if(bnIssue){
+    html += `<div class="sub" style="margin-top:.4rem"><strong>${escapeHtml(bnIssue.title)}</strong></div>
+      <div class="sub">${escapeHtml(bnIssue.description)}</div>`;
+    if(bnIssue.recommendation) html += `<div class="sub">Рекомендация: ${escapeHtml(bnIssue.recommendation)}</div>`;
+    if(bnIssue.affected_nodes && bnIssue.affected_nodes.length){
+      html += `<div class="tbl-wrap"><table><thead><tr><th>Узел</th><th>Тип</th></tr></thead><tbody>`;
+      bnIssue.affected_nodes.forEach(n=> html += `<tr><td>${n.id}</td><td>${n.type}</td></tr>`);
+      html += `</tbody></table></div>`;
+    }
+  }
+  html += `</div>`;
+
+  // security card -- GNN verdict primary
+  const secCls = secWin===0?"v-ok": secWin===1?"v-warn":"v-bad";
+  const secCmp = cmp.security_class || {};
+  html += `<div class="card">
+    <h3>Безопасность — GNN
+      <span><span class="verdict ${secCls}">класс ${secWin}</span>
+      <span class="sub" style="display:inline"> ${escapeHtml(m.security.label)}</span></span>
+    </h3>
+    <div class="sub">Распределение вероятностей GNN по классам {0,1,2}:</div>
+    <div class="probs">`;
+  secProbs.forEach((p,i)=>{
+    html += `<div class="prob ${i===secWin?'win':''}">
+      <div>класс ${i}: ${pct(p)}</div><div class="bar"><i style="width:${Math.round(p*100)}%"></i></div></div>`;
+  });
+  html += `</div>`;
+  html += `<div class="sub">Правила: класс ${secCmp.rules} · ${secCmp.matches?'совпадает с GNN ✓':'расходится с GNN ⚠'}</div>`;
+  // security findings from diagnostics (unprotected hosts, printer-router, ...)
+  issues.filter(i=>i.category==="security").forEach(i=>{
+    html += `<div style="margin-top:.5rem"><strong>⚠ ${escapeHtml(i.title)}</strong>
+      <div class="sub">${escapeHtml(i.description)}</div>`;
+    if(i.recommendation) html += `<div class="sub">Рекомендация: ${escapeHtml(i.recommendation)}</div>`;
+    if(i.affected_nodes && i.affected_nodes.length)
+      html += `<div class="sub">Затронутые узлы: <code>${i.affected_nodes.map(n=>n.id).join(", ")}</code></div>`;
+    if(i.affected_edges && i.affected_edges.length){
+      html += `<div class="tbl-wrap"><table><thead><tr><th>Из</th><th>В</th><th>Типы</th><th>BW</th><th>TP</th></tr></thead><tbody>`;
+      i.affected_edges.forEach(e=>{
+        html += `<tr><td>${e.source}</td><td>${e.target}</td><td>${e.source_type}–${e.target_type}</td>
+          <td>${e.bandwidth}</td><td>${e.throughput}</td></tr>`;
+      });
+      html += `</tbody></table></div>`;
+    }
+    html += `</div>`;
+  });
+  html += `</div>`;
+
+  // rule checks that passed + disclaimer
+  if(positives.length){
+    html += `<div class="card"><h3>Проверки правил без замечаний</h3>`;
+    positives.forEach(p=> html += `<div class="sub"><strong>✓ ${escapeHtml(p.title)}</strong> — ${escapeHtml(p.description)}</div>`);
+    html += `</div>`;
+  }
+  if(dg.disclaimer){
+    html += `<div class="card"><h3>О диагностике правил</h3><div class="sub">${escapeHtml(dg.disclaimer)}</div></div>`;
+  }
+
+  // topology viz (highlighting sourced from diagnostics issues)
+  html += `<div class="card"><h3>Топология <button class="topo-expand" type="button" onclick="openTopoModal()">↗ Развернуть</button></h3>`;
+  html += renderTopology(d.topology.nodes, d.topology.edges, dg);
+  html += `</div>`;
+
+  $("results").innerHTML = html;
+}
+
+function renderTopology(nodes, edges, dg){
+  if(!nodes.length) return "";
+  const idType = {}; const adj = {};
+  nodes.forEach(n=>{ idType[n.id]=n.type; adj[n.id]=[]; });
+  edges.forEach(e=>{ adj[e.source]?.push(e.target); adj[e.target]?.push(e.source); });
+
+  // Root = router with max degree (treat it as the gateway/uplink). If no
+  // router, fall back to the highest-degree node. A router root gives the
+  // natural LAN hierarchy: router -> switches/l3 -> hosts/printers.
+  let root = nodes[0].id, bestRouter = -1, bestAny = -1;
+  nodes.forEach(n=>{
+    const d = adj[n.id].length;
+    if(n.type==="router" && d>bestRouter) bestRouter = d;
+    if(d>bestAny){ bestAny = d; root = n.id; }
+  });
+  nodes.forEach(n=>{ if(n.type==="router" && adj[n.id].length===bestRouter) root = n.id; });
+
+  // BFS spanning forest: depth, parent, tree-children. Disconnected pieces
+  // each get their own root, laid out side by side.
+  const depth={}, parent={}, children={};
+  nodes.forEach(n=>{ depth[n.id]=-1; children[n.id]=[]; });
+  const roots=[];
+  function bfs(start){
+    depth[start]=0; const q=[start];
+    while(q.length){
+      const u=q.shift();
+      for(const v of adj[u]){
+        if(depth[v]===-1){ depth[v]=depth[u]+1; parent[v]=u; children[u].push(v); q.push(v); }
+      }
+    }
+  }
+  bfs(root); roots.push(root);
+  nodes.forEach(n=>{ if(depth[n.id]===-1){ bfs(n.id); roots.push(n.id); } });
+  const maxDepth = Math.max(...Object.values(depth));
+
+  // Subtree width (leaf=1, internal=sum of children) then assign x by an
+  // inorder walk so each parent sits centered over its children. Forests are
+  // placed sequentially with a 1-unit gap between them.
+  const w={};
+  function widthOf(u){
+    if(children[u].length===0){ w[u]=1; return 1; }
+    let s=0; children[u].forEach(c=> s+=widthOf(c)); w[u]=Math.max(1,s); return w[u];
+  }
+  roots.forEach(r=>widthOf(r));
+  const x={}; let cursor=0;
+  function assign(u){
+    // MUST return x[u]: each parent computes its own x from its children's
+    // returned x (first/last). Without the return, internal nodes get NaN and
+    // collapse to the left edge or vanish -- which is what cut the root/switches
+    // off (and truncated their labels) in the fullscreen topology modal.
+    if(children[u].length===0){ x[u]=cursor; cursor+=1; return x[u]; }
+    let first=null, last=null;
+    children[u].forEach(c=>{ const cxv=assign(c); if(first===null)first=cxv; last=cxv; });
+    x[u]=(first+last)/2;
+    return x[u];
+  }
+  roots.forEach(r=>{ assign(r); cursor+=1; });
+  const totalUnits = cursor;
+
+  const colW=66, levelH=94, padX=36, padY=28, r=13;
+  const W = Math.max(320, padX*2 + totalUnits*colW);
+  const H = padY*2 + (maxDepth+1)*levelH;
+  const cxOf = id => padX + x[id]*colW;
+  const cyOf = id => padY + depth[id]*levelH;
+
+  // Highlighting comes from diagnostics issues (rule-based explanation of the
+  // GNN's verdicts): bottleneck issue -> offending node ids get a red ring;
+  // printer_router_connection issue -> those edges are drawn red.
+  const offending = new Set();
+  const prPairs = [];
+  (dg.issues||[]).forEach(i=>{
+    if(i.category==="bottleneck") (i.affected_nodes||[]).forEach(n=>offending.add(n.id));
+    if(i.code==="printer_router_connection") (i.affected_edges||[]).forEach(e=>prPairs.push([e.source,e.target]));
+  });
+  const prSet = new Set(prPairs.map(([s,t])=>[s,t].sort().join("-")));
+  const isTreeEdge = (s,t)=> parent[t]===s || parent[s]===t;
+
+  let svg = `<div class="topo-wrap"><svg class="topo" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">`;
+
+  // Tree edges -> orthogonal elbow (parent above child). Non-tree edges
+  // (mesh/cross links) -> dashed, so the hierarchy reads cleanly and the
+  // extra links are still visible as "not part of the tree". Printer<->router
+  // edges are red regardless.
+  edges.forEach(e=>{
+    const ax=cxOf(e.source), ay=cyOf(e.source), bx=cxOf(e.target), by=cyOf(e.target);
+    const key=[e.source,e.target].sort().join("-");
+    const isPR=prSet.has(key), tree=isTreeEdge(e.source,e.target);
+    if(tree){
+      const top = ay<=by ? {x:ax,y:ay} : {x:bx,y:by};
+      const bot = ay<=by ? {x:bx,y:by} : {x:ax,y:ay};
+      const mid = top.y + (bot.y - top.y)/2;
+      const d = `M ${top.x} ${top.y} L ${top.x} ${mid} L ${bot.x} ${mid} L ${bot.x} ${bot.y}`;
+      svg += `<path d="${d}" fill="none" stroke="${isPR?'#ef4444':'#64748b'}" stroke-width="${isPR?2.6:1.6}" opacity="${isPR?1:0.75}"/>`;
+    } else {
+      svg += `<line x1="${ax}" y1="${ay}" x2="${bx}" y2="${by}" stroke="${isPR?'#ef4444':'#94a3b8'}" stroke-width="${isPR?2.2:1.2}" stroke-dasharray="${isPR?'none':'5 4'}" opacity="${isPR?0.95:0.5}"/>`;
+    }
+  });
+
+  // Nodes (with type label underneath). Offending bottleneck nodes get a
+  // red ring so the overloaded router is obvious.
+  nodes.forEach(nd=>{
+    const px=cxOf(nd.id), py=cyOf(nd.id); const c=TYPE_COLORS[nd.type]||"#64748b";
+    const isOff=offending.has(nd.id);
+    if(isOff) svg += `<circle cx="${px}" cy="${py}" r="${r+5}" fill="none" stroke="#ef4444" stroke-width="2"/>`;
+    svg += `<circle cx="${px}" cy="${py}" r="${r}" fill="${c}" stroke="#0b1220" stroke-width="2"/>`;
+    svg += `<text x="${px}" y="${py+3.5}" text-anchor="middle" font-size="10" fill="#fff" font-weight="700">${nd.id}</text>`;
+    svg += `<text x="${px}" y="${py+r+13}" text-anchor="middle" font-size="8.5" fill="#94a3b8">${idType[nd.id]}</text>`;
+  });
+  svg += `</svg></div>`;
+
+  // legend
+  const present = [...new Set(nodes.map(n=>n.type))];
+  svg += `<div class="legend">`;
+  present.forEach(t=>{ svg += `<span><i style="background:${TYPE_COLORS[t]||'#64748b'}"></i>${t}</span>`; });
+  svg += `<span><i style="background:transparent;border:2px solid #ef4444"></i>перегруз</span>`;
+  svg += `<span><i style="background:#ef4444"></i>printer↔router</span>`;
+  svg += `<span><i style="width:18px;height:0;border-top:2px dashed #94a3b8;background:transparent;border-radius:0;display:inline-block"></i>не-дерев. ребро</span>`;
+  svg += `</div>`;
+  return svg;
+}
+
+// --- Fullscreen topology viewer: clone the inline SVG into a modal and add pan/zoom ---
+let topoState = {tx:0, ty:0, scale:1};
+function applyTopoTransform(){
+  $("topoModalSvg").style.transform =
+    `translate(${topoState.tx}px, ${topoState.ty}px) scale(${topoState.scale})`;
+}
+function openTopoModal(){
+  const inline = document.querySelector("svg.topo");
+  if(!inline) return;  // nothing analyzed yet
+  const slot = $("topoModalSvg");
+  slot.innerHTML = inline.innerHTML;                      // clone content
+  const vb = inline.getAttribute("viewBox").split(/\s+/).map(Number);
+  const W = vb[2], H = vb[3];                             // natural pixel size
+  slot.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  slot.style.width = W + "px";
+  slot.style.height = H + "px";
+  $("topoModal").hidden = false;
+  // Fit the whole graph into the stage, centered.
+  requestAnimationFrame(()=>{
+    const stage = $("topoStage");
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    const fit = Math.max(0.05, Math.min(sw/W, sh/H));
+    topoState = {tx:(sw-W*fit)/2, ty:(sh-H*fit)/2, scale:fit};
+    applyTopoTransform();
+  });
+  document.addEventListener("keydown", onTopoEsc);
+}
+function closeTopoModal(){
+  $("topoModal").hidden = true;
+  document.removeEventListener("keydown", onTopoEsc);
+}
+function onTopoEsc(e){ if(e.key==="Escape") closeTopoModal(); }
+function topoZoom(f){
+  // zoom toward the stage center so the controls feel stable
+  const stage = $("topoStage");
+  const cx = stage.clientWidth/2, cy = stage.clientHeight/2;
+  const ns = Math.max(0.2, Math.min(8, topoState.scale*f));
+  topoState.tx = cx - (cx - topoState.tx)*(ns/topoState.scale);
+  topoState.ty = cy - (cy - topoState.ty)*(ns/topoState.scale);
+  topoState.scale = ns;
+  applyTopoTransform();
+}
+function topoReset(){ openTopoModal(); }  // re-clone + re-fit
+(function(){
+  const stage = $("topoStage");
+  // wheel zoom anchored to the cursor
+  stage.addEventListener("wheel", e=>{
+    e.preventDefault();
+    const rect = stage.getBoundingClientRect();
+    const px = e.clientX-rect.left, py = e.clientY-rect.top;
+    const f = e.deltaY<0 ? 1.12 : 1/1.12;
+    const ns = Math.max(0.2, Math.min(8, topoState.scale*f));
+    topoState.tx = px - (px - topoState.tx)*(ns/topoState.scale);
+    topoState.ty = py - (py - topoState.ty)*(ns/topoState.scale);
+    topoState.scale = ns;
+    applyTopoTransform();
+  }, {passive:false});
+  // drag to pan
+  let drag=false, sx=0, sy=0, otx=0, oty=0;
+  stage.addEventListener("mousedown", e=>{ drag=true; sx=e.clientX; sy=e.clientY;
+    otx=topoState.tx; oty=topoState.ty; e.preventDefault(); });
+  window.addEventListener("mousemove", e=>{ if(!drag) return;
+    topoState.tx=otx+(e.clientX-sx); topoState.ty=oty+(e.clientY-sy); applyTopoTransform(); });
+  window.addEventListener("mouseup", ()=>{ drag=false; });
+})();
+</script>
+</body>
+</html>

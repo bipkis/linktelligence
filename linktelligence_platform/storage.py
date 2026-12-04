@@ -1,0 +1,655 @@
+"""Shared SQLite store for assets, topology snapshots and vulnerability findings.
+
+CVE reports and platform data deliberately share one database file. Raw scan
+reports remain available through cve_researcher.storage; this module provides
+the correlated, dashboard-oriented projection.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def database_path() -> Path:
+    configured = (
+        os.getenv("LINKTELLIGENCE_DB_PATH")
+        or os.getenv("CVE_DB_PATH")
+        or str(Path.cwd() / "data" / "linktelligence.sqlite3")
+    )
+    return Path(configured).expanduser()
+
+
+def _connect() -> sqlite3.Connection:
+    path = database_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS assets (
+            asset_key TEXT PRIMARY KEY,
+            hostname TEXT,
+            primary_ip TEXT,
+            mac_address TEXT,
+            asset_type TEXT,
+            os_name TEXT,
+            os_version TEXT,
+            architecture TEXT,
+            agent_version TEXT,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            last_agent_seen TEXT,
+            last_network_seen TEXT,
+            metadata_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS asset_aliases (
+            alias_type TEXT NOT NULL,
+            alias_value TEXT NOT NULL,
+            asset_key TEXT NOT NULL REFERENCES assets(asset_key) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(alias_type, alias_value)
+        );
+
+        CREATE TABLE IF NOT EXISTS topology_snapshots (
+            snapshot_id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            source TEXT NOT NULL,
+            collector_id TEXT,
+            site TEXT,
+            nodes_count INTEGER NOT NULL,
+            edges_count INTEGER NOT NULL,
+            topology_json TEXT NOT NULL,
+            model_json TEXT NOT NULL,
+            diagnostics_json TEXT NOT NULL,
+            summary TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS topology_asset_links (
+            snapshot_id TEXT NOT NULL REFERENCES topology_snapshots(snapshot_id) ON DELETE CASCADE,
+            node_id INTEGER NOT NULL,
+            asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+            PRIMARY KEY(snapshot_id, node_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS platform_findings (
+            finding_key TEXT PRIMARY KEY,
+            asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+            source TEXT NOT NULL,
+            vulnerability_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            package TEXT NOT NULL DEFAULT '',
+            installed_version TEXT NOT NULL DEFAULT '',
+            fixed_versions_json TEXT NOT NULL DEFAULT '[]',
+            description TEXT NOT NULL DEFAULT '',
+            reference_url TEXT NOT NULL DEFAULT '',
+            matched_at TEXT NOT NULL DEFAULT '',
+            scan_report_id TEXT NOT NULL DEFAULT '',
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            raw_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_assets_primary_ip ON assets(primary_ip);
+        CREATE INDEX IF NOT EXISTS idx_assets_last_seen ON assets(last_seen);
+        CREATE INDEX IF NOT EXISTS idx_findings_asset ON platform_findings(asset_key);
+        CREATE INDEX IF NOT EXISTS idx_findings_severity ON platform_findings(severity);
+        CREATE INDEX IF NOT EXISTS idx_findings_status ON platform_findings(status);
+        CREATE INDEX IF NOT EXISTS idx_topology_created ON topology_snapshots(created_at);
+    """)
+    return conn
+
+
+def _clean(value: Any, limit: int = 1024) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _ip(value: str) -> str:
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except (ValueError, AttributeError):
+        return ""
+
+
+def _normal_mac(value: str) -> str:
+    value = value.strip().lower().replace("-", ":")
+    parts = value.split(":")
+    if len(parts) != 6:
+        return ""
+    try:
+        if any(len(part) != 2 or int(part, 16) < 0 for part in parts):
+            return ""
+    except ValueError:
+        return ""
+    return ":".join(parts)
+
+
+def _aliases(
+    hostname: str = "",
+    ip_addresses: Iterable[str] = (),
+    mac_addresses: Iterable[str] = (),
+    machine_id: str = "",
+) -> list[tuple[str, str]]:
+    result: list[tuple[str, str]] = []
+    machine_id = _clean(machine_id, 128).lower()
+    if machine_id:
+        result.append(("machine_id", machine_id))
+    for value in mac_addresses:
+        normalized = _normal_mac(_clean(value, 64))
+        if normalized:
+            result.append(("mac", normalized))
+    for value in ip_addresses:
+        normalized = _ip(_clean(value, 128))
+        if normalized and not normalized.startswith(("127.", "169.254.")):
+            result.append(("ip", normalized))
+    hostname = _clean(hostname, 255).lower().rstrip(".")
+    if hostname:
+        result.append(("hostname", hostname))
+    # Stable preference: machine-id -> MAC -> IP -> hostname.
+    return list(dict.fromkeys(result))
+
+
+def _upsert_asset(
+    conn: sqlite3.Connection,
+    *,
+    hostname: str = "",
+    ip_addresses: Iterable[str] = (),
+    mac_addresses: Iterable[str] = (),
+    machine_id: str = "",
+    asset_type: str = "",
+    os_name: str = "",
+    os_version: str = "",
+    architecture: str = "",
+    agent_version: str = "",
+    source: str = "unknown",
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    now = utc_now()
+    aliases = _aliases(hostname, ip_addresses, mac_addresses, machine_id)
+    asset_key = None
+    # Prefer the stable local machine identity if already known; then physical
+    # MAC and IP. This correlates an agent with a prior network discovery.
+    for alias_type, alias_value in aliases:
+        row = conn.execute(
+            "SELECT asset_key FROM asset_aliases WHERE alias_type=? AND alias_value=?",
+            (alias_type, alias_value),
+        ).fetchone()
+        if row:
+            asset_key = row["asset_key"]
+            break
+
+    if not asset_key:
+        if machine_id:
+            asset_key = f"machine:{_clean(machine_id, 128).lower()}"
+        elif aliases:
+            asset_key = f"{aliases[0][0]}:{aliases[0][1]}"
+        else:
+            asset_key = "observed:" + str(uuid.uuid4())
+
+    ips = [_ip(x) for x in ip_addresses]
+    ips = [x for x in ips if x]
+    macs = [_normal_mac(x) for x in mac_addresses]
+    macs = [x for x in macs if x]
+    metadata_text = json.dumps(metadata or {}, ensure_ascii=False, separators=(",", ":"), default=str)
+    conn.execute("""
+        INSERT INTO assets(
+            asset_key, hostname, primary_ip, mac_address, asset_type,
+            os_name, os_version, architecture, agent_version,
+            first_seen, last_seen, last_agent_seen, last_network_seen, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(asset_key) DO UPDATE SET
+            hostname=COALESCE(NULLIF(excluded.hostname,''), assets.hostname),
+            primary_ip=COALESCE(NULLIF(excluded.primary_ip,''), assets.primary_ip),
+            mac_address=COALESCE(NULLIF(excluded.mac_address,''), assets.mac_address),
+            asset_type=COALESCE(NULLIF(excluded.asset_type,''), assets.asset_type),
+            os_name=COALESCE(NULLIF(excluded.os_name,''), assets.os_name),
+            os_version=COALESCE(NULLIF(excluded.os_version,''), assets.os_version),
+            architecture=COALESCE(NULLIF(excluded.architecture,''), assets.architecture),
+            agent_version=COALESCE(NULLIF(excluded.agent_version,''), assets.agent_version),
+            last_seen=excluded.last_seen,
+            last_agent_seen=CASE WHEN ?='agent' THEN excluded.last_agent_seen ELSE assets.last_agent_seen END,
+            last_network_seen=CASE WHEN ? IN ('external','topology') THEN excluded.last_network_seen ELSE assets.last_network_seen END,
+            metadata_json=CASE WHEN excluded.metadata_json='{}' THEN assets.metadata_json ELSE excluded.metadata_json END
+    """, (
+        asset_key,
+        _clean(hostname, 255),
+        ips[0] if ips else "",
+        macs[0] if macs else "",
+        _clean(asset_type, 64),
+        _clean(os_name, 255),
+        _clean(os_version, 255),
+        _clean(architecture, 64),
+        _clean(agent_version, 32),
+        now, now,
+        now if source == "agent" else None,
+        now if source in {"external", "topology"} else None,
+        metadata_text,
+        source,
+        source,
+    ))
+
+    for alias_type, alias_value in aliases:
+        conn.execute(
+            "INSERT OR IGNORE INTO asset_aliases(alias_type, alias_value, asset_key, created_at) VALUES (?, ?, ?, ?)",
+            (alias_type, alias_value, asset_key, now),
+        )
+    return asset_key
+
+
+def save_topology(
+    *,
+    topology: dict[str, Any],
+    assets: list[dict[str, Any]],
+    model: dict[str, Any],
+    diagnostics: dict[str, Any],
+    summary: str,
+    source: str = "collector",
+    collector_id: str = "",
+    site: str = "",
+) -> str:
+    snapshot_id = str(uuid.uuid4())
+    now = utc_now()
+    nodes = topology.get("nodes", [])
+    edges = topology.get("edges", [])
+    metadata_by_node = {
+        int(item["node_id"]): item
+        for item in assets
+        if isinstance(item, dict) and str(item.get("node_id", "")).lstrip("-").isdigit()
+    }
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN")
+        conn.execute("""
+            INSERT INTO topology_snapshots(
+                snapshot_id, created_at, source, collector_id, site,
+                nodes_count, edges_count, topology_json, model_json,
+                diagnostics_json, summary
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            snapshot_id, now, _clean(source, 64), _clean(collector_id, 255),
+            _clean(site, 255), len(nodes), len(edges),
+            json.dumps(topology, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(model, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(diagnostics, ensure_ascii=False, separators=(",", ":")),
+            _clean(summary, 12000),
+        ))
+        for node in nodes:
+            node_id = int(node["id"])
+            meta = metadata_by_node.get(node_id)
+            if meta is None:
+                continue
+            ips = meta.get("ip_addresses") or ([meta["ip"]] if meta.get("ip") else [])
+            macs = meta.get("mac_addresses") or ([meta["mac_address"]] if meta.get("mac_address") else [])
+            key = _upsert_asset(
+                conn,
+                hostname=meta.get("hostname", ""),
+                ip_addresses=ips,
+                mac_addresses=macs,
+                machine_id=meta.get("machine_id", ""),
+                asset_type=meta.get("node_type") or node.get("type", ""),
+                os_name=meta.get("os_name", ""),
+                os_version=meta.get("os_version", ""),
+                source="topology",
+                metadata={"site": site, "topology_node_id": node_id},
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO topology_asset_links(snapshot_id,node_id,asset_key) VALUES (?,?,?)",
+                (snapshot_id, node_id, key),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return snapshot_id
+
+
+def record_external_report(report_id: str, report: dict[str, Any]) -> None:
+    conn = _connect()
+    try:
+        conn.execute("BEGIN")
+        ip_to_asset: dict[str, str] = {}
+        for host in report.get("hosts", []):
+            ip = _ip(_clean(host.get("address"), 128))
+            hostname = next(iter(host.get("hostnames") or []), "")
+            key = _upsert_asset(
+                conn,
+                hostname=hostname,
+                ip_addresses=[ip] if ip else [],
+                asset_type="host",
+                source="external",
+                metadata={"last_external_scan": report_id, "services": host.get("services", [])},
+            )
+            if ip:
+                ip_to_asset[ip] = key
+
+        for finding in report.get("findings", []):
+            host = _clean(finding.get("host"), 255)
+            normalized_ip = _ip(host)
+            if not normalized_ip:
+                matched = _clean(finding.get("matched_at"), 2048)
+                try:
+                    from urllib.parse import urlparse
+                    parsed_host = urlparse(matched).hostname or ""
+                except ValueError:
+                    parsed_host = ""
+                normalized_ip = _ip(parsed_host)
+            asset_key = ip_to_asset.get(normalized_ip)
+            if not asset_key and normalized_ip:
+                asset_key = _upsert_asset(
+                    conn, ip_addresses=[normalized_ip], asset_type="host", source="external"
+                )
+            if not asset_key:
+                continue
+            cve_ids = finding.get("cve_ids") or [finding.get("template_id") or "unknown"]
+            for vulnerability_id in cve_ids:
+                _upsert_finding(
+                    conn, asset_key=asset_key, source="nuclei",
+                    vulnerability_id=str(vulnerability_id),
+                    title=finding.get("title") or finding.get("template_id") or str(vulnerability_id),
+                    severity=finding.get("severity", "unknown"),
+                    description=finding.get("description", ""),
+                    reference_url=(finding.get("references") or [""])[0],
+                    matched_at=finding.get("matched_at", ""),
+                    scan_report_id=report_id,
+                    raw=finding,
+                )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _upsert_finding(
+    conn: sqlite3.Connection,
+    *,
+    asset_key: str,
+    source: str,
+    vulnerability_id: str,
+    title: str,
+    severity: str,
+    package: str = "",
+    installed_version: str = "",
+    fixed_versions: Iterable[str] = (),
+    description: str = "",
+    reference_url: str = "",
+    matched_at: str = "",
+    scan_report_id: str = "",
+    raw: dict[str, Any] | None = None,
+) -> None:
+    now = utc_now()
+    vuln = _clean(vulnerability_id, 128) or "unknown"
+    package_value = _clean(package, 512)
+    # Include package in Grype identity: one CVE can affect multiple packages.
+    identity = "|".join((asset_key, source, vuln, package_value))
+    finding_key = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+    conn.execute("""
+        INSERT INTO platform_findings(
+            finding_key, asset_key, source, vulnerability_id, title, severity,
+            package, installed_version, fixed_versions_json, description,
+            reference_url, matched_at, scan_report_id, first_seen, last_seen,
+            status, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+        ON CONFLICT(finding_key) DO UPDATE SET
+            title=excluded.title,
+            severity=excluded.severity,
+            installed_version=excluded.installed_version,
+            fixed_versions_json=excluded.fixed_versions_json,
+            description=excluded.description,
+            reference_url=excluded.reference_url,
+            matched_at=excluded.matched_at,
+            scan_report_id=excluded.scan_report_id,
+            last_seen=excluded.last_seen,
+            raw_json=excluded.raw_json
+    """, (
+        finding_key, asset_key, _clean(source, 32), vuln,
+        _clean(title, 512), _clean(severity, 32).lower(),
+        package_value, _clean(installed_version, 128),
+        json.dumps(list(fixed_versions), ensure_ascii=False),
+        _clean(description, 12000), _clean(reference_url, 2048),
+        _clean(matched_at, 2048), _clean(scan_report_id, 128),
+        now, now,
+        json.dumps(raw or {}, ensure_ascii=False, separators=(",", ":"), default=str),
+    ))
+
+
+def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
+    hostname = _clean(report.get("hostname"), 255)
+    ips = report.get("ip_addresses") or []
+    macs = report.get("mac_addresses") or []
+    conn = _connect()
+    try:
+        conn.execute("BEGIN")
+        asset_key = _upsert_asset(
+            conn,
+            hostname=hostname,
+            ip_addresses=ips,
+            mac_addresses=macs,
+            machine_id=report.get("machine_id", ""),
+            os_name=report.get("os_name", ""),
+            os_version=report.get("os_version", ""),
+            architecture=report.get("architecture", ""),
+            agent_version=report.get("agent_version", ""),
+            asset_type="host",
+            source="agent",
+            metadata={"grype_version": report.get("grype_version", "")},
+        )
+        for finding in report.get("findings", []):
+            _upsert_finding(
+                conn,
+                asset_key=asset_key,
+                source="grype",
+                vulnerability_id=finding.get("vulnerability_id", "unknown"),
+                title=finding.get("vulnerability_id", "unknown"),
+                severity=finding.get("severity", "unknown"),
+                package=finding.get("package", ""),
+                installed_version=finding.get("installed_version", ""),
+                fixed_versions=finding.get("fixed_versions", []),
+                description=finding.get("description", ""),
+                reference_url=finding.get("data_source", ""),
+                scan_report_id=report_id,
+                raw=finding,
+            )
+        conn.commit()
+        return asset_key
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def latest_topology() -> dict[str, Any] | None:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM topology_snapshots ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            return None
+        links = conn.execute("""
+            SELECT l.node_id, a.asset_key, a.hostname, a.primary_ip,
+                   a.asset_type, a.os_name, a.os_version,
+                   (SELECT COUNT(*) FROM platform_findings f
+                    WHERE f.asset_key=a.asset_key AND f.status='open') AS open_findings,
+                   (SELECT COUNT(*) FROM platform_findings f
+                    WHERE f.asset_key=a.asset_key AND f.status='open'
+                      AND lower(f.severity)='critical') AS critical_findings,
+                   (SELECT COUNT(*) FROM platform_findings f
+                    WHERE f.asset_key=a.asset_key AND f.status='open'
+                      AND lower(f.severity)='high') AS high_findings
+            FROM topology_asset_links l
+            JOIN assets a ON a.asset_key=l.asset_key
+            WHERE l.snapshot_id=?
+            ORDER BY l.node_id
+        """, (row["snapshot_id"],)).fetchall()
+        return {
+            "snapshot_id": row["snapshot_id"],
+            "created_at": row["created_at"],
+            "source": row["source"],
+            "site": row["site"],
+            "nodes_count": row["nodes_count"],
+            "edges_count": row["edges_count"],
+            "topology": json.loads(row["topology_json"]),
+            "model": json.loads(row["model_json"]),
+            "diagnostics": json.loads(row["diagnostics_json"]),
+            "asset_links": [dict(link) for link in links],
+            "summary": row["summary"],
+        }
+    finally:
+        conn.close()
+
+
+def list_assets(limit: int = 200) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 500))
+    conn = _connect()
+    try:
+        rows = conn.execute("""
+            SELECT a.*,
+              (SELECT COUNT(*) FROM platform_findings f
+               WHERE f.asset_key=a.asset_key AND f.status='open') AS open_findings,
+              (SELECT COUNT(*) FROM platform_findings f
+               WHERE f.asset_key=a.asset_key AND f.status='open' AND lower(f.severity)='critical') AS critical_findings
+            FROM assets a ORDER BY a.last_seen DESC LIMIT ?
+        """, (limit,)).fetchall()
+        return [{
+            **dict(row),
+            "metadata": json.loads(row["metadata_json"] or "{}"),
+        } for row in rows]
+    finally:
+        conn.close()
+
+
+def get_asset(asset_key: str) -> dict[str, Any] | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM assets WHERE asset_key=?", (asset_key,)).fetchone()
+        if not row:
+            return None
+        aliases = conn.execute(
+            "SELECT alias_type, alias_value FROM asset_aliases WHERE asset_key=? ORDER BY alias_type",
+            (asset_key,),
+        ).fetchall()
+        findings = conn.execute(
+            "SELECT * FROM platform_findings WHERE asset_key=? ORDER BY "
+            "CASE lower(severity) WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, last_seen DESC",
+            (asset_key,),
+        ).fetchall()
+        return {
+            **dict(row),
+            "metadata": json.loads(row["metadata_json"] or "{}"),
+            "aliases": [dict(x) for x in aliases],
+            "findings": [_finding_dict(x) for x in findings],
+        }
+    finally:
+        conn.close()
+
+
+def _finding_dict(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["fixed_versions"] = json.loads(item.pop("fixed_versions_json") or "[]")
+    item["raw"] = json.loads(item.pop("raw_json") or "{}")
+    return item
+
+
+def list_findings(
+    limit: int = 200,
+    severity: str = "",
+    source: str = "",
+    status: str = "open",
+) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 1000))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if severity:
+        clauses.append("lower(f.severity)=?")
+        params.append(severity.lower())
+    if source:
+        clauses.append("lower(f.source)=?")
+        params.append(source.lower())
+    if status:
+        clauses.append("lower(f.status)=?")
+        params.append(status.lower())
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    conn = _connect()
+    try:
+        rows = conn.execute(f"""
+            SELECT f.*, a.hostname, a.primary_ip, a.asset_type
+            FROM platform_findings f JOIN assets a ON a.asset_key=f.asset_key
+            {where}
+            ORDER BY CASE lower(f.severity)
+                WHEN 'critical' THEN 0 WHEN 'high' THEN 1
+                WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
+                f.last_seen DESC
+            LIMIT ?
+        """, (*params, limit)).fetchall()
+        return [{
+            **_finding_dict(row),
+            "asset": {
+                "asset_key": row["asset_key"],
+                "hostname": row["hostname"],
+                "primary_ip": row["primary_ip"],
+                "asset_type": row["asset_type"],
+            },
+        } for row in rows]
+    finally:
+        conn.close()
+
+
+def overview() -> dict[str, Any]:
+    topology = latest_topology()
+    conn = _connect()
+    try:
+        asset_count = conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+        agent_count = conn.execute(
+            "SELECT COUNT(*) FROM assets WHERE last_agent_seen IS NOT NULL"
+        ).fetchone()[0]
+        severity_rows = conn.execute("""
+            SELECT lower(severity) AS severity, COUNT(*) AS count
+            FROM platform_findings WHERE status='open' GROUP BY lower(severity)
+        """).fetchall()
+        source_rows = conn.execute("""
+            SELECT lower(source) AS source, COUNT(*) AS count
+            FROM platform_findings WHERE status='open' GROUP BY lower(source)
+        """).fetchall()
+        finding_count = conn.execute(
+            "SELECT COUNT(*) FROM platform_findings WHERE status='open'"
+        ).fetchone()[0]
+        scan_count = conn.execute("SELECT COUNT(*) FROM scan_reports").fetchone()[0]             if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_reports'"
+            ).fetchone() else 0
+    finally:
+        conn.close()
+
+    by_severity = {row["severity"]: row["count"] for row in severity_rows}
+    for key in ("critical", "high", "medium", "low", "unknown"):
+        by_severity.setdefault(key, 0)
+    return {
+        "generated_at": utc_now(),
+        "assets_total": asset_count,
+        "agents_reporting": agent_count,
+        "open_findings": finding_count,
+        "findings_by_severity": by_severity,
+        "findings_by_source": {row["source"]: row["count"] for row in source_rows},
+        "scan_reports_total": scan_count,
+        "latest_topology": topology,
+        "recent_findings": list_findings(limit=12),
+        "assets": list_assets(limit=12),
+    }

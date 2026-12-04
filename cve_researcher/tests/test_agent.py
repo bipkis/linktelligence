@@ -1,0 +1,24 @@
+from cve_researcher.agent import build_report
+
+
+def test_build_report_normalizes_grype_matches(monkeypatch):
+    monkeypatch.setattr("cve_researcher.agent._os_release", lambda: ("Debian GNU/Linux", "12"))
+    monkeypatch.setattr("cve_researcher.agent._listening_ports", lambda: [22, 443])
+    report = build_report({
+        "matches": [{
+            "vulnerability": {
+                "id": "CVE-2024-1234",
+                "severity": "High",
+                "description": "A test issue",
+                "dataSource": "https://nvd.nist.gov/",
+                "fix": {"versions": ["2.0.1"]},
+                "urls": ["https://example.test/advisory"],
+            },
+            "artifact": {"name": "openssl", "version": "1.1.1"},
+        }]
+    }, "grype 0.XX", "2026-01-01T00:00:00+00:00")
+    assert report["os_name"] == "Debian GNU/Linux"
+    assert report["vulnerable_package_count"] == 1
+    assert report["findings"][0]["vulnerability_id"] == "CVE-2024-1234"
+    assert report["findings"][0]["fixed_versions"] == ["2.0.1"]
+    assert report["listening_ports"] == [22, 443]

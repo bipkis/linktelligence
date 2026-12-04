@@ -1,0 +1,160 @@
+# Linktelligence — unified infrastructure security platform
+
+This file describes the integrated deployment on top of the existing GNN, LAN collector and CVE Researcher modules.
+
+## Services
+
+| Service | Container | Role |
+|---|---|---|
+| FastAPI + GNN | api | Existing GNN inference, deterministic topology diagnostics, unified ingestion and asset/finding API |
+| External network scanner | network-scanner | Nmap TCP inventory + Nuclei HTTP(S) CVE/misconfiguration templates |
+| Dashboard | dashboard | Single UI for GNN result, topology diagnostics, assets, agent status and vulnerability register |
+| LAN topology collector | lan-collector profile | Existing ARP/Nmap/SNMP/HTTP-fingerprint collector, scheduled upload |
+| Host vulnerability agent | host-agent profile | Grype filesystem/package scan and secure report upload |
+
+The api container stores all platform projections and original CVE reports in one persistent SQLite database volume. The scanner is separated from FastAPI so Nmap/Nuclei workloads do not consume API worker processes.
+
+## Data flow
+
+    LAN collector ──(topology + IP/MAC metadata)──┐
+                                                   v
+    External scanner ──(Nmap/Nuclei report)──> FastAPI + GNN ──> SQLite
+                                                   ^
+    Host agent ────────(Grype + machine-id/IP/MAC)─┘
+                                                   |
+                                                   v
+                                             Dashboard UI
+
+1. The LAN collector discovers devices and builds a graph. It sends GNN input (nodes, edges) plus a separate assets[] metadata envelope. The GNN feature pipeline only sees nodes and edges, preserving model compatibility.
+2. The unified topology endpoint runs the exact existing model/diagnostic flow and persists a snapshot with the model output and rule-based findings.
+3. Nmap/Nuclei reports are normalized and stored as external observations; the same results are projected into the common vulnerability register.
+4. The Grype agent sends a host report. The API correlates a host against prior observations using machine-id, MAC, IP and hostname aliases, then projects package/CVE findings into that host's asset record.
+5. The dashboard reads one overview, the latest topology, assets and findings. It never recalculates GNN predictions in the browser.
+
+## Asset identity and correlation
+
+The common asset key is stable once discovered. The preferred matching order is machine-id, MAC address, IP address, then hostname. The collector and agent expose identifiers as metadata, never as GNN node features. An IP address can be reassigned and hostnames can be duplicated; for higher assurance, add a per-agent enrolled identity/certificate and bind its machine identity to an owner-controlled inventory record.
+
+The current network collector has incomplete L2 visibility when SNMP LLDP/FDB mappings are unavailable and falls back to a collapsed-core heuristic. Its inferred edges must not be presented as confirmed physical links. Likewise, the agent's IP/MAC data reflect the host's network namespace at scan time.
+
+## API
+
+Existing routes remain available:
+
+- POST /api/analyze — backward-compatible GNN-only inference.
+- GET /api/sample — demo topology.
+- /api/v1/cve/* — external scan, host report ingestion and raw CVE reports.
+
+Unified platform routes:
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | /api/v1/platform/topology | Ingest topology, run GNN/diagnostics and persist a snapshot |
+| GET | /api/v1/platform/overview | KPI summary and latest analysis |
+| GET | /api/v1/platform/topology/latest | Latest topology/model/diagnostics |
+| GET | /api/v1/platform/assets | Asset inventory |
+| GET | /api/v1/platform/assets/{asset_key} | Asset details and findings |
+| GET | /api/v1/platform/findings | Unified vulnerability register |
+
+Admin reads and external scans require X-API-Key with CVE_ADMIN_API_KEY; agent ingestion requires CVE_AGENT_API_KEY; topology uploads accept PLATFORM_COLLECTOR_API_KEY (collector) or CVE_ADMIN_API_KEY (manual dashboard upload). The internal scanner service has its own CVE_SCANNER_API_KEY and is not published to the host.
+
+## Quick start
+
+1. Copy .env.example to .env.
+2. Replace all four API keys with independently generated high-entropy secrets.
+3. Validate Compose configuration:
+
+       docker compose --env-file .env config
+
+4. Build and start the core platform:
+
+       docker compose --env-file .env up --build -d
+
+Open http://127.0.0.1:8080, enter CVE_ADMIN_API_KEY, and connect. API is bound to 127.0.0.1:8000 by default; dashboard to 127.0.0.1:8080.
+
+Check deployment:
+
+       docker compose ps
+       docker compose logs -f api network-scanner dashboard
+       curl http://127.0.0.1:8000/api/health
+       curl http://127.0.0.1:8000/api/v1/cve/health
+
+### Update Nuclei templates
+
+After reviewing the template update process, update templates in the persistent scanner volume:
+
+       docker compose exec network-scanner nuclei -update-templates
+
+Review/pin the community templates before scanning production systems. Nuclei checks are active HTTP requests; excluding intrusive tags does not prove that every selected template is side-effect-free.
+
+### Enable the LAN collector
+
+Configure COLLECTOR_SUBNET in .env to an explicitly authorized local subnet, then:
+
+       docker compose --env-file .env --profile collector up --build -d lan-collector
+       docker compose logs -f lan-collector
+
+The collector uses host networking and NET_RAW/NET_ADMIN capabilities to see the physical host's LAN. Empty COLLECTOR_SUBNET only collects the local host's current ARP/neighbour observations and interfaces; set a CIDR explicitly to enable Nmap discovery. SNMP v2c community strings are sent as clear text on the network; use read-only communities, restricted management VLANs, or prefer SNMPv3 authPriv for production (the current collector CLI supports v2c only).
+
+For one-off collection outside Docker:
+
+       export PLATFORM_COLLECTOR_API_KEY='...'
+       python lan_collector/linktelligence_collector.py collect --subnet 10.10.0.0/24 -o topology.json
+       python lan_collector/linktelligence_collector.py send topology.json --url http://127.0.0.1:8000
+
+### Enable a local host agent
+
+For a single Linux host only:
+
+       docker compose --env-file .env --profile agent up --build -d host-agent
+       docker compose logs -f host-agent
+
+This optional profile mounts the host root filesystem read-only, uses host network/PID/UTS namespaces and runs as root to maximize package visibility. It is not a central multi-host agent. For multiple machines, deploy Dockerfile.agent/the Python package natively on each endpoint and configure:
+
+       export LINKTELLIGENCE_SERVER_URL="https://linktelligence.example"
+       export LINKTELLIGENCE_CVE_API_KEY="$CVE_AGENT_API_KEY"
+       python -m cve_researcher.agent --root /
+
+HTTPS is required for non-loopback agent uploads.
+
+### External vulnerability scan
+
+1. Set CVE_ALLOWED_CIDRS to specific owned/authorized CIDRs in .env.
+2. Recreate services so the scanner receives the configuration.
+3. Use the dashboard external scan form, or:
+
+       curl -X POST http://127.0.0.1:8000/api/v1/cve/network-scan \
+         -H "X-API-Key: $CVE_ADMIN_API_KEY" \
+         -H "Content-Type: application/json" \
+         -d '{"target":"10.10.0.15"}'
+
+The scanner defaults to TCP connect/service detection and a capped top-port set; Nuclei checks discovered HTTP(S) endpoints. CVE_MAX_TARGETS defaults to 256 addresses per request. No target is accepted unless every address is inside the explicit allowlist.
+
+## Tests
+
+Run the GNN tests from their package directory so the existing `server` imports resolve:
+
+       cd gnn_prototype
+       python -m pytest -q tests
+       cd ..
+
+The collector's legacy checks are executable test scripts (they call `sys.exit`), so run them directly rather than through pytest:
+
+       python lan_collector/test_collector.py
+       python lan_collector/test_http_fingerprint.py
+
+Run the CVE and platform pytest suites from the repository root:
+
+       python -m pytest -q cve_researcher/tests linktelligence_platform/tests
+
+These are unit and mock-based checks. Real Docker builds, Nmap/Nuclei scans, host-agent operation and LAN routing still require a controlled integration test in a staging environment.
+
+## Current limitations / next hardening stage
+
+- SQLite/WAL is suitable for a single-node prototype and low-volume deployment. Move to PostgreSQL before multi-worker/multi-node production, and add migrations instead of ad-hoc schema creation.
+- External CVE correlation is currently based on Nuclei template IDs and CVE identifiers; Nmap service/version/CPE inventory is retained in the raw scan report but is not yet a full CPE-to-NVD vulnerability matcher.
+- The collector's collapsed-core graph is inferred when LLDP/FDB relations are unavailable; graph lines may be hypotheses rather than verified links.
+- The agent does not yet have a per-host client certificate, enrollment lifecycle, signed reports, retry queue, or policy-driven schedules. The shared agent API key should be treated as a first deployment stage only.
+- Scan endpoints are synchronous. For enterprise scale, move scans to a job queue, persist job states, enforce per-tenant concurrency, and publish updates to the UI.
+- Add role-based access control, TLS termination, reverse-proxy authentication, audit logs, retention/backup controls and alert delivery before Internet-facing deployment.
+- GNN security class is trained on two topology-rule categories only; it is not an all-purpose CVE or cybersecurity risk classifier. Keep GNN, rule diagnostics, network scan findings and package findings separated in reports.
