@@ -562,8 +562,9 @@ def _mark_unobserved_nuclei(
     asset_keys = sorted(coverage_by_asset)
     placeholders = ",".join("?" for _ in asset_keys)
     rows = conn.execute(
-        f"SELECT finding_key, asset_key, matched_at, raw_json FROM platform_findings "
-        f"WHERE lower(source)='nuclei' AND status='open' AND asset_key IN ({placeholders})",
+        f"SELECT finding_key, asset_key, matched_at, raw_json, status FROM platform_findings "
+        f"WHERE lower(source)='nuclei' AND status IN ('open','not_observed') "
+        f"AND asset_key IN ({placeholders})",
         asset_keys,
     ).fetchall()
     now = utc_now()
@@ -586,13 +587,20 @@ def _mark_unobserved_nuclei(
             continue
         if row["finding_key"] in observed_keys:
             continue
-        conn.execute(
-            "UPDATE platform_findings SET status='not_observed', not_observed_at=?, "
-            "last_checked_at=?, last_checked_report_id=? "
-            "WHERE finding_key=? AND status='open'",
-            (now, now, report_id, row["finding_key"]),
-        )
-        changed += 1
+        if row["status"] == "open":
+            conn.execute(
+                "UPDATE platform_findings SET status='not_observed', not_observed_at=?, "
+                "last_checked_at=?, last_checked_report_id=? "
+                "WHERE finding_key=? AND status='open'",
+                (now, now, report_id, row["finding_key"]),
+            )
+            changed += 1
+        else:
+            conn.execute(
+                "UPDATE platform_findings SET last_checked_at=?, last_checked_report_id=? "
+                "WHERE finding_key=? AND status='not_observed'",
+                (now, report_id, row["finding_key"]),
+            )
     return changed
 
 
@@ -875,20 +883,28 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 ).fetchall()
             }
             previous = conn.execute(
-                "SELECT finding_key FROM platform_findings "
-                "WHERE asset_key=? AND lower(source)='grype' AND status='open'",
+                "SELECT finding_key, status FROM platform_findings "
+                "WHERE asset_key=? AND lower(source)='grype' "
+                "AND status IN ('open','not_observed')",
                 (asset_key,),
             ).fetchall()
             now = utc_now()
             for row in previous:
                 if row["finding_key"] in observed:
                     continue
-                conn.execute(
-                    "UPDATE platform_findings SET status='not_observed', "
-                    "not_observed_at=?, last_checked_at=?, last_checked_report_id=? "
-                    "WHERE finding_key=? AND status='open'",
-                    (now, now, report_id, row["finding_key"]),
-                )
+                if row["status"] == "open":
+                    conn.execute(
+                        "UPDATE platform_findings SET status='not_observed', "
+                        "not_observed_at=?, last_checked_at=?, last_checked_report_id=? "
+                        "WHERE finding_key=? AND status='open'",
+                        (now, now, report_id, row["finding_key"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE platform_findings SET last_checked_at=?, last_checked_report_id=? "
+                        "WHERE finding_key=? AND status='not_observed'",
+                        (now, report_id, row["finding_key"]),
+                    )
         conn.commit()
         return asset_key
     except Exception:
