@@ -10,6 +10,15 @@ from collections.abc import Iterable
 from typing import Any
 
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+FINDING_TYPES = frozenset({
+    "vulnerability",
+    "misconfiguration",
+    "exposure",
+    "service_detection",
+    "threat_detection",
+    "informational",
+    "unclassified",
+})
 
 THREAT_TAGS = {
     "c2", "malware", "botnet", "rat", "ransomware", "trojan", "backdoor", "implant",
