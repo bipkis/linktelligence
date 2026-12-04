@@ -42,6 +42,8 @@ The scanner uses TCP connect scanning with lightweight service detection (`-sT -
 
 Nuclei community templates change over time. Review and pin/update the template set according to your change-control process. A template-based match is an indication requiring validation, not proof that the vulnerable condition is exploitable.
 
+Each parsed Nuclei match receives a `finding_type`: `vulnerability` (an explicit CVE in the template ID or structured `classification.cve-id` metadata), `misconfiguration`, `exposure`, `service_detection`, `threat_detection`, `informational`, or `unclassified`. References are retained as supporting links but are **never** parsed as CVE evidence: detection templates may cite historical CVEs without claiming that the target is affected. Grype package matches are classified as `vulnerability`. These categories describe the observation and do not assert exploitability. The platform API persists and filters by `finding_type`; existing SQLite databases are migrated in place, including correction of legacy Nuclei CVE IDs that came only from references.
+
 ## 2. Configure server
 
 Example (Linux shell):
