@@ -1,4 +1,4 @@
-"""Non-exploitative network inventory and template-based vulnerability checks."""
+"""Non-exploitative network inventory and template-based security observations."""
 from __future__ import annotations
 
 import ipaddress
@@ -13,6 +13,8 @@ from typing import Any
 
 from .config import validate_scan_target
 from .finding_classification import classify_nuclei_finding, extract_explicit_cve_ids
+
+
 HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8443, 8888, 9443}
 
 
