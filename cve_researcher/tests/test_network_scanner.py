@@ -75,6 +75,51 @@ def test_parse_nuclei_jsonl_extracts_cve():
 
 
 
+def test_parse_nuclei_does_not_promote_reference_cves_to_target_findings():
+    line = json.dumps({
+        "template-id": "openssh-detect",
+        "info": {
+            "name": "OpenSSH Service - Detect",
+            "severity": "info",
+            "tags": ["network", "ssh", "detect", "detection", "discovery"],
+            "reference": [
+                "https://nvd.nist.gov/vuln/detail/CVE-2016-6210",
+                "https://nvd.nist.gov/vuln/detail/CVE-2018-15473",
+            ],
+            "classification": {"cve-id": None},
+        },
+        "host": "192.0.2.10",
+        "port": "22",
+        "type": "tcp",
+        "matched-at": "192.0.2.10:22",
+    })
+
+    finding = parse_nuclei_jsonl(line)[0]
+
+    assert finding["cve_ids"] == []
+    assert finding["finding_type"] == "service_detection"
+    assert finding["template_tags"] == ["network", "ssh", "detect", "detection", "discovery"]
+
+
+def test_parse_nuclei_extracts_only_structured_cve_metadata():
+    line = json.dumps({
+        "template-id": "web-check",
+        "info": {
+            "name": "Example vulnerability",
+            "severity": "high",
+            "tags": ["cve", "http"],
+            "reference": ["https://example.test/CVE-2020-1111"],
+            "classification": {"cve-id": "CVE-2025-12345"},
+        },
+        "host": "192.0.2.11",
+    })
+
+    finding = parse_nuclei_jsonl(line)[0]
+
+    assert finding["cve_ids"] == ["CVE-2025-12345"]
+    assert finding["finding_type"] == "vulnerability"
+
+
 def test_tcp_targets_uses_only_open_tcp_services_and_formats_ipv6():
     hosts = [
         {
