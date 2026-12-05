@@ -234,9 +234,12 @@ def _service_profile(service: dict[str, Any]) -> str | None:
         return "redis"
     if port == 27017 or "mongodb" in description or "mongo db" in description:
         return "mongodb"
-    if port in {139, 445} or any(value in description for value in ("smb", "microsoft-ds", "netbios-ssn")):
+    # The reviewed SMB templates connect to TCP/445 explicitly. Do not map
+    # NetBIOS session service on TCP/139 to this profile: that would run the
+    # TCP/445 probes under a misleading 139 endpoint and could duplicate results.
+    if port == 445:
         return "smb"
-    if port == 3389 or any(value in description for value in ("ms-wbt-server", "rdp")):
+    if port == 3389:
         return "rdp"
     if 5900 <= port <= 5999 or "vnc" in description:
         return "vnc"
