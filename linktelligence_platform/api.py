@@ -7,7 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ValidationError
 
 from cve_researcher.api import require_admin, require_collector
-from .api_models import PlatformTopologyRequest
+from .api_models import PlatformTopologyRequest, RemediationPlanRequest
+from .remediation import (
+    create_draft_plan,
+    get_remediation_plan,
+    list_remediation_plans,
+)
 from .storage import (
     get_asset,
     latest_topology,
@@ -163,3 +168,35 @@ def findings(
         "sort_by": sort_by,
         "sort_order": sort_order,
     }
+
+
+@router.post("/remediation/plans", status_code=201, dependencies=[Depends(require_admin)])
+def remediation_plan_create(payload: RemediationPlanRequest) -> dict[str, Any]:
+    """Create a persisted, non-executable remediation proposal for selected Grype findings."""
+    if len(set(payload.finding_keys)) != len(payload.finding_keys):
+        raise HTTPException(status_code=422, detail="finding_keys must not contain duplicates")
+    try:
+        return create_draft_plan(payload.asset_key, payload.finding_keys)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc.args[0])) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/remediation/plans", dependencies=[Depends(require_admin)])
+def remediation_plans_list(
+    limit: int = Query(default=50, ge=1, le=100),
+    asset_key: str = Query(default="", max_length=255),
+) -> dict[str, Any]:
+    """List saved remediation proposals."""
+    items = list_remediation_plans(limit=limit, asset_key=asset_key)
+    return {"items": items, "count": len(items)}
+
+
+@router.get("/remediation/plans/{plan_id}", dependencies=[Depends(require_admin)])
+def remediation_plan_detail(plan_id: str) -> dict[str, Any]:
+    """Return one saved remediation proposal."""
+    plan = get_remediation_plan(plan_id)
+    if plan is None:
+        raise HTTPException(status_code=404, detail="Remediation plan not found")
+    return plan

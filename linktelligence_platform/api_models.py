@@ -26,3 +26,12 @@ class PlatformTopologyRequest(BaseModel):
     collector_id: str = Field(default="", max_length=255)
     site: str = Field(default="", max_length=255)
     source: str = Field(default="collector", max_length=64)
+
+
+
+class RemediationPlanRequest(BaseModel):
+    """Select open Grype findings on one asset for a draft remediation plan."""
+
+    model_config = ConfigDict(extra="forbid")
+    asset_key: str = Field(min_length=1, max_length=255)
+    finding_keys: list[str] = Field(min_length=1, max_length=100)
