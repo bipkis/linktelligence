@@ -256,7 +256,7 @@ def _service_profile(service: dict[str, Any]) -> str | None:
 
 
 def _load_service_template_profiles(
-        env_name: str = "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
+    env_name: str = "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
     ) -> tuple[bool, dict[str, list[str]], list[str]]:
     """Load exact YAML allowlists keyed by service profile.
 
@@ -273,7 +273,7 @@ def _load_service_template_profiles(
     except json.JSONDecodeError as exc:
         raise ValueError(
             f"{env_name} must be a valid JSON object"
-        )
+        ) from exc
     if not isinstance(document, dict):
         raise ValueError(
             f"{env_name} must be a valid JSON object"
@@ -737,53 +737,56 @@ def run_network_scan(target: str) -> dict[str, Any]:
     http_severity = "medium,high,critical"
 
     if http_service_mode:
-        if not discovered_http_targets:
-            http_status = "skipped_no_http_targets"
+        http_template_tags = []
+        http_severity = os.getenv(
+            "CVE_NUCLEI_HTTP_SERVICE_SEVERITY",
+            "info,low,medium,high,critical,unknown",
+        )
 
-        elif http_groups:
-            group_statuses: list[str] = []
+        try:
+            http_target_limit = int(
+                os.getenv("CVE_NUCLEI_HTTP_MAX_TARGETS", "128")
+            )
+            if http_target_limit < 1:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError(
+                "CVE_NUCLEI_HTTP_MAX_TARGETS must be a positive integer"
+            ) from exc
 
-            for template_key, grouped_targets in sorted(http_groups.items()):
-                findings, status, warning = _run_nuclei_phase(
-                    nuclei_bin,
-                    grouped_targets,
-                    phase="http",
-                    timeout=nuclei_timeout,
-                    http_template_paths=list(template_key),
-                    http_severity=http_severity,
-                )
+        (
+            http_groups,
+            http_target_profiles,
+            skipped_http_targets,
+            truncated_http_targets,
+        ) = _build_http_scan_plan(
+            hosts,
+            http_service_template_profiles,
+            http_target_limit,
+        )
 
-                http_findings.extend(findings)
-                group_statuses.append(status)
+        http_targets = sorted(http_target_profiles)
+        http_template_paths = sorted({
+            path
+            for profile in http_service_template_profiles.values()
+            for path in profile
+        })
 
-                if warning:
-                    warnings.append(warning)
+        for profile in http_target_profiles.values():
+            profile["severity"] = http_severity
 
-            http_status = _combine_nuclei_phase_statuses(group_statuses)
-
-        else:
-            http_status = "skipped_no_templates"
+        if skipped_http_targets:
             warnings.append(
-                "No discovered HTTP endpoint has a configured, existing "
-                "Nuclei HTTP service profile"
+                f"Skipped {len(skipped_http_targets)} HTTP targets without "
+                "a configured service profile"
             )
 
-    elif http_targets:
-        http_findings, http_status, warning = _run_nuclei_phase(
-            nuclei_bin,
-            http_targets,
-            phase="http",
-            timeout=nuclei_timeout,
-        )
+        if truncated_http_targets:
+            warnings.append(
+                f"HTTP Nuclei target limit reached: scanning {len(http_targets)} of "
+                f"{len(http_targets) + truncated_http_targets} eligible targets"
+            )
 
-        if warning:
-            warnings.append(warning)
-
-    else:
-        http_status = "skipped_no_http_targets"
-        warnings.append(
-            "No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped"
-        )
     discovered_tcp_targets = _tcp_targets(hosts)
 
     try:
@@ -925,11 +928,6 @@ def run_network_scan(target: str) -> dict[str, Any]:
             warnings.append(
                 "No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped"
             )
-            if warning:
-                warnings.append(warning)
-            else:
-                http_status = "skipped_no_http_targets"
-                warnings.append("No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped")
 
         if service_mode:
             if network_groups:
