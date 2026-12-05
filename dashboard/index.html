@@ -24,6 +24,14 @@ table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;p
 .pager{justify-content:space-between;margin-top:12px}
 
 .issue{border-left:3px solid var(--amber);background:#0d1829;border-radius:4px;padding:9px 11px;margin:8px 0}.issue strong{display:block}.empty{padding:18px;text-align:center;color:var(--muted)}
+.remediation-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+.remediation-plan{border:1px solid var(--border);border-radius:9px;background:#0d1829;padding:12px;margin:10px 0}
+.remediation-plan h3{margin-bottom:5px}
+.remediation-items{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:10px}
+.remediation-item{border:1px solid var(--border);border-radius:7px;padding:9px}
+.remediation-item p{margin:4px 0}
+.finding-select{width:16px;height:16px;accent-color:var(--blue)}
+
 .status{min-height:20px;color:var(--muted);margin:7px 0}.status.error{color:var(--red)}.status.success{color:var(--green)}
 .topobar{height:8px;background:#22334c;border-radius:20px;overflow:hidden;margin-top:8px}.topobar i{display:block;height:100%;background:var(--blue)}
 footer{padding:18px 0;color:var(--muted);font-size:12px}
@@ -162,12 +170,23 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   <button class="primary" onclick="applyFindingFilters()">Применить фильтры</button>
   <button onclick="resetFindingFilters()">Сбросить</button>
  </div>
- <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Severity</th><th>Тип</th><th>Состояние / повторы</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="9" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>В план</th><th>Severity</th><th>Тип</th><th>Состояние / повторы</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="10" class="empty">Нет данных.</td></tr></tbody></table></div>
  <div class="pager">
   <span id="findingsPageInfo" class="muted">Нет данных</span>
   <div><button id="findingsPrev" onclick="changeFindingsPage(-1)" disabled>Назад</button>
   <button id="findingsNext" onclick="changeFindingsPage(1)" disabled>Далее</button></div>
  </div>
+</section>
+<section class="panel" style="margin-top:14px">
+ <h2>Планирование исправлений</h2>
+ <p class="muted">Выберите открытые Grype-находки в реестре выше. Planner сгруппирует их по пакетам и сформирует черновик. На этом этапе никаких команд на хостах не выполняется.</p>
+ <div class="remediation-toolbar">
+  <span id="remediationSelectionCount" class="muted">Выбрано находок: 0</span>
+  <button class="primary" id="createRemediationPlanBtn" onclick="createRemediationPlans()" disabled>Сформировать план</button>
+ </div>
+ <div id="remediationStatus" class="status"></div>
+ <h3 style="margin-top:16px">Сохранённые планы</h3>
+ <div id="remediationPlans"><div class="empty">Планы ещё не создавались.</div></div>
 </section>
 <footer>GNN — модельная оценка графа; topology diagnostics — правила; Nmap/Nuclei — внешние сетевые наблюдения; Grype — локальный анализ пакетов. Совпадение источников не означает автоматически подтверждённую эксплуатацию уязвимости.</footer>
 </main>
@@ -176,6 +195,7 @@ let adminKey = "";
 let findingsTotal = 0;
 let findingsOffset = 0;
 let findingsRequestId = 0;
+const selectedFindingAssets = new Map();
 const $ = id => document.getElementById(id);
 function esc(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function status(message,kind=""){ $("status").textContent=message; $("status").className="status "+kind; }
@@ -213,13 +233,15 @@ async function connect(){
 }
 async function refreshAll(){
  if(!adminKey) throw new Error("Сначала подключитесь по API-ключу");
- const [overview,assets,reports]=await Promise.all([
+ const [overview,assets,reports,plans]=await Promise.all([
   api("/api/v1/platform/overview"),
   api("/api/v1/platform/assets?limit=500"),
-  api("/api/v1/cve/reports?limit=30")
+  api("/api/v1/cve/reports?limit=30"),
+  api("/api/v1/platform/remediation/plans?limit=30")
  ]);
  const assetItems=assets.items||[];
  renderOverview(overview);renderAssets(assetItems);populateFindingHosts(assetItems);renderReports(reports.items||[]);
+ renderRemediationPlans(plans.items||[]);
  await loadFindings();
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
@@ -425,7 +447,101 @@ function changeFindingsPage(direction){
  loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
 }
 function renderFindings(items){
- $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><span class="pill">'+esc(findingStatusLabel(f.status))+'</span><br><small>Наблюдений: '+Number(f.seen_count||1)+' · Возобновлений: '+Number(f.reopen_count||0)+'<br>Проверено: '+fmtDate(f.last_checked_at)+'</small></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="9" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
+ $("findingsRows").innerHTML=items.length?items.map(f=>{
+  const eligible=String(f.source||"").toLowerCase()==="grype"
+   && String(f.finding_type||"").toLowerCase()==="vulnerability"
+   && String(f.status||"").toLowerCase()==="open"
+   && Boolean(f.finding_key)&&Boolean(f.asset_key);
+  const checked=selectedFindingAssets.has(f.finding_key);
+  return '<tr><td><input class="finding-select" type="checkbox" data-finding-key="'+esc(f.finding_key)+'" data-asset-key="'+esc(f.asset_key)+'" '+(eligible?'':'disabled')+' '+(checked?'checked':'')+' title="'+(eligible?'Добавить в план':'Для Planner доступны только открытые Grype-уязвимости')+'"></td><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><span class="pill">'+esc(findingStatusLabel(f.status))+'</span><br><small>Наблюдений: '+Number(f.seen_count||1)+' · Возобновлений: '+Number(f.reopen_count||0)+'<br>Проверено: '+fmtDate(f.last_checked_at)+'</small></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>';
+ }).join(""):'<tr><td colspan="10" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
+ $("findingsRows").querySelectorAll(".finding-select").forEach(input=>{
+  input.addEventListener("change",()=>{
+   const findingKey=input.dataset.findingKey;
+   const assetKey=input.dataset.assetKey;
+   if(!findingKey||!assetKey)return;
+   if(input.checked)selectedFindingAssets.set(findingKey,assetKey);
+   else selectedFindingAssets.delete(findingKey);
+   updateRemediationSelectionCount();
+  });
+ });
+ updateRemediationSelectionCount();
+}
+
+function updateRemediationSelectionCount(){
+ const count=selectedFindingAssets.size;
+ $("remediationSelectionCount").textContent="Выбрано находок: "+count;
+ $("createRemediationPlanBtn").disabled=count===0;
+}
+
+function renderRemediationPlans(items){
+ const root=$("remediationPlans");
+ if(!items.length){
+  root.innerHTML='<div class="empty">Планы ещё не создавались.</div>';
+  return;
+ }
+ root.innerHTML=items.map(plan=>{
+  const asset=plan.asset||{};
+  const summary=plan.summary||{};
+  const itemHtml=(plan.items||[]).map(item=>
+   '<div class="remediation-item"><strong>'+esc(item.package)+'</strong>'+
+   '<p class="muted">Версия: '+esc(item.installed_version)+' · '+esc(item.severity)+'</p>'+
+   '<p>'+esc(item.proposed_operation==='apt_package_upgrade'?'Кандидат на обновление через APT':'Требуется ручная проверка')+'</p>'+
+   '<p class="muted">CVE: '+esc((item.vulnerability_ids||[]).join(", "))+'</p>'+
+   '<p class="muted">Возможные исправленные версии: '+esc((item.fixed_versions||[]).join(", ")||"Не указаны")+'</p>'+
+   '<small>'+esc(item.reason||"")+'</small></div>'
+  ).join("");
+  return '<article class="remediation-plan"><h3>'+esc(asset.hostname||asset.primary_ip||asset.asset_key||"Актив")+
+   ' · '+esc(plan.status)+'</h3><div class="muted">'+esc(asset.os_name||"OS неизвестна")+
+   ' '+esc(asset.os_version||"")+' · '+fmtDate(plan.created_at)+'</div>'+
+   '<p>Находок: '+Number(summary.selected_findings||0)+' · Пакетов: '+Number(summary.packages||0)+
+   ' · APT-кандидатов: '+Number(summary.apt_upgrade_candidates||0)+
+   ' · Ручная проверка: '+Number(summary.manual_review||0)+'</p>'+
+   '<div class="remediation-items">'+itemHtml+'</div>'+
+   '<p class="muted">Выполнение отключено. План требует проверки и подтверждения.</p>'+
+   '<small>Plan ID: '+esc(plan.plan_id)+'</small></article>';
+ }).join("");
+}
+
+async function createRemediationPlans(){
+ if(!adminKey){$("remediationStatus").textContent="Сначала подключитесь по API-ключу.";return;}
+ if(!selectedFindingAssets.size)return;
+ const groups=new Map();
+ for(const [findingKey,assetKey] of selectedFindingAssets){
+  if(!groups.has(assetKey))groups.set(assetKey,[]);
+  groups.get(assetKey).push(findingKey);
+ }
+ const createdKeys=[];
+ const failures=[];
+ $("createRemediationPlanBtn").disabled=true;
+ $("remediationStatus").textContent="Формируются черновики планов...";
+ try{
+  for(const [assetKey,findingKeys] of groups){
+   try{
+    await api("/api/v1/platform/remediation/plans",{
+     method:"POST",
+     headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({asset_key:assetKey,finding_keys:findingKeys})
+    });
+    createdKeys.push(...findingKeys);
+   }catch(error){
+    failures.push(assetKey+": "+error.message);
+   }
+  }
+  for(const key of createdKeys)selectedFindingAssets.delete(key);
+  const data=await api("/api/v1/platform/remediation/plans?limit=30");
+  renderRemediationPlans(data.items||[]);
+  await loadFindings();
+  $("remediationStatus").textContent=failures.length
+   ?"Созданы не все планы. "+failures.join(" | ")
+   :"Планы сохранены. Никакие изменения на хостах не выполнялись.";
+  $("remediationStatus").className="status "+(failures.length?"error":"success");
+ }catch(error){
+  $("remediationStatus").textContent="Ошибка Planner: "+error.message;
+  $("remediationStatus").className="status error";
+ }finally{
+  updateRemediationSelectionCount();
+ }
 }
 async function loadTopologySample(){
  try{const response=await fetch("/api/sample");if(!response.ok)throw new Error("Не удалось загрузить пример");const data=await response.json();$("topologyJson").value=JSON.stringify(data,null,2);$("topologyUploadStatus").textContent="Демо-топология загружена.";}
