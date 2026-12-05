@@ -29,6 +29,9 @@ class AgentReport(StrictModel):
     architecture: str = Field(default="unknown", max_length=64)
     agent_version: str = Field(default="0.1.0", max_length=32)
     grype_version: str = Field(default="unknown", max_length=128)
+    # Older agents default to false so their reports cannot close findings outside known scope.
+    scan_root: str = Field(default="unknown", max_length=1024)
+    scan_is_full_host: bool = Field(default=False)
     scan_started_at: str = Field(min_length=10, max_length=64)
     scan_finished_at: str = Field(min_length=10, max_length=64)
     vulnerable_package_count: int = Field(default=0, ge=0)

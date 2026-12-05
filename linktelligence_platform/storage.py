@@ -1,4 +1,4 @@
-"""Shared SQLite store for assets, topology snapshots and vulnerability findings.
+"""Shared SQLite store for assets, topology snapshots and security findings.
 
 CVE reports and platform data deliberately share one database file. Raw scan
 reports remain available through cve_researcher.storage; this module provides
@@ -14,6 +14,12 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+from cve_researcher.finding_classification import (
+    FINDING_TYPES,
+    classify_nuclei_finding,
+    extract_explicit_cve_ids,
+)
 
 
 def utc_now() -> str:
@@ -90,6 +96,7 @@ def _connect() -> sqlite3.Connection:
             vulnerability_id TEXT NOT NULL,
             title TEXT NOT NULL,
             severity TEXT NOT NULL,
+            finding_type TEXT NOT NULL DEFAULT 'unclassified',
             package TEXT NOT NULL DEFAULT '',
             installed_version TEXT NOT NULL DEFAULT '',
             fixed_versions_json TEXT NOT NULL DEFAULT '[]',
@@ -100,6 +107,11 @@ def _connect() -> sqlite3.Connection:
             first_seen TEXT NOT NULL,
             last_seen TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'open',
+            seen_count INTEGER NOT NULL DEFAULT 1,
+            reopen_count INTEGER NOT NULL DEFAULT 0,
+            last_checked_at TEXT,
+            last_checked_report_id TEXT NOT NULL DEFAULT '',
+            not_observed_at TEXT,
             raw_json TEXT NOT NULL DEFAULT '{}'
         );
 
@@ -108,8 +120,139 @@ def _connect() -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_findings_asset ON platform_findings(asset_key);
         CREATE INDEX IF NOT EXISTS idx_findings_severity ON platform_findings(severity);
         CREATE INDEX IF NOT EXISTS idx_findings_status ON platform_findings(status);
+        CREATE INDEX IF NOT EXISTS idx_findings_source_status ON platform_findings(source, status);
+        CREATE INDEX IF NOT EXISTS idx_findings_severity_lower ON platform_findings(lower(severity));
+        CREATE INDEX IF NOT EXISTS idx_findings_last_seen ON platform_findings(last_seen);
+
         CREATE INDEX IF NOT EXISTS idx_topology_created ON topology_snapshots(created_at);
     """)
+
+    # Existing installations predate finding_type. Run the backfill only once,
+    # when the column is first introduced.
+    finding_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(platform_findings)")
+    }
+    needs_finding_type_migration = "finding_type" not in finding_columns
+    if needs_finding_type_migration:
+        conn.execute(
+            "ALTER TABLE platform_findings "
+            "ADD COLUMN finding_type TEXT NOT NULL DEFAULT 'unclassified'"
+        )
+        conn.execute(
+            "UPDATE platform_findings SET finding_type='vulnerability' "
+            "WHERE lower(source)='grype'"
+        )
+
+        # Reclassify legacy Nuclei rows. Older parser versions incorrectly extracted
+        # CVE strings from reference URLs; those rows must retain the template ID,
+        # not keep presenting a reference-only CVE as a target vulnerability.
+        legacy_rows = conn.execute(
+            "SELECT * FROM platform_findings WHERE lower(source)='nuclei'"
+        ).fetchall()
+        for row in legacy_rows:
+            try:
+                raw_finding = json.loads(row["raw_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                raw_finding = {}
+            if not isinstance(raw_finding, dict):
+                raw_finding = {}
+            template_id = str(raw_finding.get("template_id") or row["vulnerability_id"])
+            tags = raw_finding.get("template_tags") or []
+            if isinstance(tags, str):
+                tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
+            template_classification = raw_finding.get("template_classification") or {}
+            explicit_cves = extract_explicit_cve_ids(template_id, template_classification)
+            finding_type = classify_nuclei_finding(
+                template_id,
+                tags=tags if isinstance(tags, list) else [],
+                severity=row["severity"],
+                cve_ids=explicit_cves,
+            )
+            raw_finding["cve_ids"] = explicit_cves
+            raw_finding["finding_type"] = finding_type
+            normalized_raw_json = json.dumps(
+                raw_finding, ensure_ascii=False, separators=(",", ":"), default=str
+            )
+
+            old_id = str(row["vulnerability_id"] or "")
+            has_reference_only_cve = (
+                old_id.upper().startswith("CVE-")
+                and old_id.upper() not in explicit_cves
+                and template_id not in {"", "unknown"}
+            )
+            if has_reference_only_cve:
+                # Match _upsert_finding's current identity so several old rows that
+                # came from reference URLs collapse into one template-level finding.
+                protocol = str(
+                    raw_finding.get("protocol") or raw_finding.get("type") or ""
+                ).lower()
+                endpoint_scope = ""
+                if protocol in {"tcp", "ssl"}:
+                    endpoint_scope = str(
+                        row["matched_at"]
+                        or f"{raw_finding.get('ip', '')}:{raw_finding.get('port', '')}"
+                    ).strip()
+                identity_parts = (
+                    str(row["asset_key"]),
+                    str(row["source"]),
+                    template_id,
+                    str(row["package"] or ""),
+                )
+                if endpoint_scope:
+                    identity_parts += (endpoint_scope,)
+                new_key = str(uuid.uuid5(uuid.NAMESPACE_URL, "|".join(identity_parts)))
+                existing = conn.execute(
+                    "SELECT first_seen, last_seen FROM platform_findings WHERE finding_key=?",
+                    (new_key,),
+                ).fetchone()
+                if existing and new_key != row["finding_key"]:
+                    first_seen = min(str(existing["first_seen"]), str(row["first_seen"]))
+                    last_seen = max(str(existing["last_seen"]), str(row["last_seen"]))
+                    conn.execute(
+                        "UPDATE platform_findings SET first_seen=?, last_seen=?, "
+                        "finding_type=?, raw_json=? WHERE finding_key=?",
+                        (first_seen, last_seen, finding_type, normalized_raw_json, new_key),
+                    )
+                    conn.execute(
+                        "DELETE FROM platform_findings WHERE finding_key=?",
+                        (row["finding_key"],),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE platform_findings SET finding_key=?, vulnerability_id=?, "
+                        "finding_type=?, raw_json=? WHERE finding_key=?",
+                        (new_key, template_id, finding_type, normalized_raw_json, row["finding_key"]),
+                    )
+            elif finding_type != "unclassified":
+                conn.execute(
+                    "UPDATE platform_findings SET finding_type=?, raw_json=? WHERE finding_key=?",
+                    (finding_type, normalized_raw_json, row["finding_key"]),
+                )
+
+    lifecycle_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(platform_findings)")
+    }
+    lifecycle_migrations = {
+        "seen_count": "INTEGER NOT NULL DEFAULT 1",
+        "reopen_count": "INTEGER NOT NULL DEFAULT 0",
+        "last_checked_at": "TEXT",
+        "last_checked_report_id": "TEXT NOT NULL DEFAULT ''",
+        "not_observed_at": "TEXT",
+    }
+    for column, definition in lifecycle_migrations.items():
+        if column not in lifecycle_columns:
+            conn.execute(
+                f"ALTER TABLE platform_findings ADD COLUMN {column} {definition}"
+            )
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_findings_type ON platform_findings(finding_type)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_findings_status_checked "
+        "ON platform_findings(status, last_checked_at)"
+    )
+    conn.commit()
     return conn
 
 
@@ -319,7 +462,149 @@ def save_topology(
     return snapshot_id
 
 
-def record_external_report(report_id: str, report: dict[str, Any]) -> None:
+def _scan_target_endpoint(target: str, phase: str) -> tuple[str, int] | None:
+    """Return normalized (IP, port) for an endpoint explicitly scanned by Nuclei."""
+    from urllib.parse import urlparse
+
+    value = str(target or "").strip()
+    if not value:
+        return None
+    if phase == "http":
+        try:
+            parsed = urlparse(value)
+            host = parsed.hostname or ""
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        except ValueError:
+            return None
+    else:
+        if value.startswith("[") and "]" in value:
+            close = value.index("]")
+            host = value[1:close]
+            suffix = value[close + 1:]
+            if not suffix.startswith(":"):
+                return None
+            port_text = suffix[1:]
+        else:
+            host, separator, port_text = value.rpartition(":")
+            if not separator:
+                return None
+        if not port_text.isdigit():
+            return None
+        port = int(port_text)
+    normalized_ip = _ip(host)
+    if not normalized_ip or not 1 <= int(port) <= 65535:
+        return None
+    return normalized_ip, int(port)
+
+
+def _finding_endpoint(raw: dict[str, Any], matched_at: str) -> tuple[str, str, int] | None:
+    """Return (phase, IP, port) for a stored Nuclei finding with reliable endpoint data."""
+    from urllib.parse import urlparse
+
+    protocol = str(raw.get("protocol") or raw.get("type") or "").strip().lower()
+    phase = "http" if protocol in {"http", "https"} else (
+        "network" if protocol in {"tcp", "ssl"} else ""
+    )
+    if not phase:
+        candidate = str(matched_at or "")
+        if candidate.startswith(("http://", "https://")):
+            phase = "http"
+        else:
+            return None
+
+    matched_endpoint = _scan_target_endpoint(matched_at, phase)
+    ip = _ip(str(raw.get("ip") or ""))
+    if not ip:
+        ip = _ip(str(raw.get("host") or ""))
+    if not ip and matched_endpoint:
+        ip = matched_endpoint[0]
+
+    port_value = raw.get("port")
+    try:
+        port = int(port_value) if str(port_value or "").isdigit() else 0
+    except (TypeError, ValueError):
+        port = 0
+    if not port and matched_endpoint:
+        port = matched_endpoint[1]
+    if not port and phase == "http":
+        try:
+            parsed = urlparse(matched_at)
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        except ValueError:
+            port = 0
+    if not ip or not 1 <= port <= 65535:
+        return None
+    return phase, ip, port
+
+
+def _scan_scope_signature(phase: str, coverage: dict[str, Any]) -> str:
+    """Fingerprint the template selector so changed scan profiles do not resolve findings."""
+    fields = {
+        "phase": phase,
+        "tags": sorted(str(x).strip().lower() for x in coverage.get("tags", []) if str(x).strip()),
+        "template_paths": sorted(str(x).strip() for x in coverage.get("template_paths", []) if str(x).strip()),
+        "types": sorted(str(x).strip().lower() for x in coverage.get("types", []) if str(x).strip()),
+        "severity": str(coverage.get("severity") or "").strip().lower(),
+    }
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"))
+
+
+def _mark_unobserved_nuclei(
+    conn: sqlite3.Connection,
+    *,
+    coverage_by_asset: dict[str, dict[str, dict[tuple[str, int], str]]],
+    observed_keys: set[str],
+    report_id: str,
+) -> int:
+    """Mark findings absent from a successful scan of the same endpoint and profile."""
+    if not coverage_by_asset:
+        return 0
+    asset_keys = sorted(coverage_by_asset)
+    placeholders = ",".join("?" for _ in asset_keys)
+    rows = conn.execute(
+        f"SELECT finding_key, asset_key, matched_at, raw_json, status FROM platform_findings "
+        f"WHERE lower(source)='nuclei' AND status IN ('open','not_observed') "
+        f"AND asset_key IN ({placeholders})",
+        asset_keys,
+    ).fetchall()
+    now = utc_now()
+    changed = 0
+    for row in rows:
+        try:
+            raw = json.loads(row["raw_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        endpoint = _finding_endpoint(raw, row["matched_at"])
+        if endpoint is None:
+            continue
+        phase, ip, port = endpoint
+        expected_scope = coverage_by_asset.get(row["asset_key"], {}).get(phase, {}).get((ip, port))
+        # Historical findings without an explicit scope fingerprint are retained:
+        # their exact template-selection profile cannot be proven retrospectively.
+        if not expected_scope or raw.get("scan_scope") != expected_scope:
+            continue
+        if row["finding_key"] in observed_keys:
+            continue
+        if row["status"] == "open":
+            conn.execute(
+                "UPDATE platform_findings SET status='not_observed', not_observed_at=?, "
+                "last_checked_at=?, last_checked_report_id=? "
+                "WHERE finding_key=? AND status='open'",
+                (now, now, report_id, row["finding_key"]),
+            )
+            changed += 1
+        else:
+            conn.execute(
+                "UPDATE platform_findings SET last_checked_at=?, last_checked_report_id=? "
+                "WHERE finding_key=? AND status='not_observed'",
+                (now, report_id, row["finding_key"]),
+            )
+    return changed
+
+
+def record_external_report(report_id: str, report: dict[str, Any]) -> dict[str, int]:
     conn = _connect()
     try:
         conn.execute("BEGIN")
@@ -338,17 +623,42 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> None:
             if ip:
                 ip_to_asset[ip] = key
 
+        # A phase only contributes coverage when it completed successfully.
+        # Coverage is endpoint- and template-profile-specific; absent matches from
+        # failed, skipped, changed-profile, or unscanned endpoints are not resolved.
+        coverage_by_asset: dict[str, dict[str, dict[tuple[str, int], str]]] = {}
+        scan_coverage = report.get("scan_coverage") or {}
+        for phase in ("http", "network"):
+            phase_coverage = scan_coverage.get(phase) or {}
+            if phase_coverage.get("status") != "completed":
+                continue
+            target_profiles = phase_coverage.get("target_profiles") or {}
+            for target in phase_coverage.get("targets", []):
+                endpoint = _scan_target_endpoint(str(target), phase)
+                if endpoint is None:
+                    continue
+                ip, port = endpoint
+                asset_key = ip_to_asset.get(ip)
+                if not asset_key:
+                    continue
+                target_profile = target_profiles.get(str(target))
+                scope_config = (
+                    target_profile
+                    if isinstance(target_profile, dict)
+                    else phase_coverage
+                )
+                scope_signature = _scan_scope_signature(phase, scope_config)
+                coverage_by_asset.setdefault(asset_key, {}).setdefault(phase, {})[(ip, port)] = scope_signature
+
+        observed_keys: set[str] = set()
+        reopened_keys: set[str] = set()
         for finding in report.get("findings", []):
-            host = _clean(finding.get("host"), 255)
+            host = _clean(finding.get("ip") or finding.get("host"), 255)
             normalized_ip = _ip(host)
             if not normalized_ip:
                 matched = _clean(finding.get("matched_at"), 2048)
-                try:
-                    from urllib.parse import urlparse
-                    parsed_host = urlparse(matched).hostname or ""
-                except ValueError:
-                    parsed_host = ""
-                normalized_ip = _ip(parsed_host)
+                endpoint = _finding_endpoint(finding, matched)
+                normalized_ip = endpoint[1] if endpoint else ""
             asset_key = ip_to_asset.get(normalized_ip)
             if not asset_key and normalized_ip:
                 asset_key = _upsert_asset(
@@ -356,25 +666,89 @@ def record_external_report(report_id: str, report: dict[str, Any]) -> None:
                 )
             if not asset_key:
                 continue
+
+            raw_finding = dict(finding)
+            endpoint = _finding_endpoint(raw_finding, str(raw_finding.get("matched_at") or ""))
+            if endpoint:
+                phase, ip, port = endpoint
+                scope_signature = coverage_by_asset.get(asset_key, {}).get(phase, {}).get((ip, port))
+                if scope_signature:
+                    raw_finding["scan_scope"] = scope_signature
+
             cve_ids = finding.get("cve_ids") or [finding.get("template_id") or "unknown"]
             for vulnerability_id in cve_ids:
-                _upsert_finding(
+                expected_key = _finding_key_for(
+                    asset_key=asset_key,
+                    source="nuclei",
+                    vulnerability_id=str(vulnerability_id),
+                    matched_at=str(finding.get("matched_at") or ""),
+                    raw=raw_finding,
+                )
+                previous = conn.execute(
+                    "SELECT status FROM platform_findings WHERE finding_key=?",
+                    (expected_key,),
+                ).fetchone()
+                if previous and previous["status"] != "open":
+                    reopened_keys.add(expected_key)
+                finding_key = _upsert_finding(
                     conn, asset_key=asset_key, source="nuclei",
                     vulnerability_id=str(vulnerability_id),
                     title=finding.get("title") or finding.get("template_id") or str(vulnerability_id),
                     severity=finding.get("severity", "unknown"),
+                    finding_type=finding.get("finding_type", "unclassified"),
                     description=finding.get("description", ""),
                     reference_url=(finding.get("references") or [""])[0],
                     matched_at=finding.get("matched_at", ""),
                     scan_report_id=report_id,
-                    raw=finding,
+                    raw=raw_finding,
                 )
+                observed_keys.add(finding_key)
+
+        not_observed = _mark_unobserved_nuclei(
+            conn,
+            coverage_by_asset=coverage_by_asset,
+            observed_keys=observed_keys,
+            report_id=report_id,
+        )
         conn.commit()
+        return {
+            "reopened": len(reopened_keys),
+            "marked_not_observed": not_observed,
+        }
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+
+def _finding_key_for(
+    *,
+    asset_key: str,
+    source: str,
+    vulnerability_id: str,
+    package: str = "",
+    matched_at: str = "",
+    raw: dict[str, Any] | None = None,
+) -> str:
+    """Return the stable identity used by _upsert_finding."""
+    raw_data = raw or {}
+    endpoint_scope = ""
+    if source == "nuclei" and str(
+        raw_data.get("protocol") or raw_data.get("type") or ""
+    ).lower() in {"tcp", "ssl"}:
+        endpoint_scope = _clean(matched_at, 2048) or _clean(
+            f"{raw_data.get('ip', '')}:{raw_data.get('port', '')}", 255
+        )
+    identity_parts = (
+        asset_key,
+        source,
+        _clean(vulnerability_id, 128) or "unknown",
+        _clean(package, 512),
+    )
+    if endpoint_scope:
+        identity_parts += (endpoint_scope,)
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "|".join(identity_parts)))
 
 
 def _upsert_finding(
@@ -385,6 +759,7 @@ def _upsert_finding(
     vulnerability_id: str,
     title: str,
     severity: str,
+    finding_type: str = "unclassified",
     package: str = "",
     installed_version: str = "",
     fixed_versions: Iterable[str] = (),
@@ -393,23 +768,42 @@ def _upsert_finding(
     matched_at: str = "",
     scan_report_id: str = "",
     raw: dict[str, Any] | None = None,
-) -> None:
+) -> str:
     now = utc_now()
     vuln = _clean(vulnerability_id, 128) or "unknown"
     package_value = _clean(package, 512)
     # Include package in Grype identity: one CVE can affect multiple packages.
-    identity = "|".join((asset_key, source, vuln, package_value))
-    finding_key = str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+    # TCP/SSL Nuclei checks may match the same template on multiple ports of one
+    # host; include the endpoint so those distinct exposures remain separate.
+    raw_data = raw or {}
+    if source == "grype":
+        finding_type_value = "vulnerability"
+    else:
+        candidate_type = raw_data.get("finding_type") or finding_type
+        finding_type_value = _clean(candidate_type, 32).lower()
+        if finding_type_value not in FINDING_TYPES:
+            finding_type_value = "unclassified"
+    finding_key = _finding_key_for(
+        asset_key=asset_key,
+        source=source,
+        vulnerability_id=vuln,
+        package=package_value,
+        matched_at=matched_at,
+        raw=raw_data,
+    )
     conn.execute("""
         INSERT INTO platform_findings(
             finding_key, asset_key, source, vulnerability_id, title, severity,
-            package, installed_version, fixed_versions_json, description,
+            finding_type, package, installed_version, fixed_versions_json, description,
             reference_url, matched_at, scan_report_id, first_seen, last_seen,
-            status, raw_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)
+            status, seen_count, reopen_count, last_checked_at,
+            last_checked_report_id, not_observed_at, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                  'open', 1, 0, ?, ?, NULL, ?)
         ON CONFLICT(finding_key) DO UPDATE SET
             title=excluded.title,
             severity=excluded.severity,
+            finding_type=excluded.finding_type,
             installed_version=excluded.installed_version,
             fixed_versions_json=excluded.fixed_versions_json,
             description=excluded.description,
@@ -417,17 +811,30 @@ def _upsert_finding(
             matched_at=excluded.matched_at,
             scan_report_id=excluded.scan_report_id,
             last_seen=excluded.last_seen,
+            status='open',
+            seen_count=platform_findings.seen_count + CASE
+                WHEN excluded.scan_report_id <> platform_findings.scan_report_id THEN 1
+                ELSE 0 END,
+            reopen_count=platform_findings.reopen_count + CASE
+                WHEN platform_findings.status <> 'open'
+                 AND excluded.scan_report_id <> platform_findings.scan_report_id THEN 1
+                ELSE 0 END,
+            last_checked_at=excluded.last_checked_at,
+            last_checked_report_id=excluded.last_checked_report_id,
+            not_observed_at=NULL,
             raw_json=excluded.raw_json
     """, (
         finding_key, asset_key, _clean(source, 32), vuln,
         _clean(title, 512), _clean(severity, 32).lower(),
-        package_value, _clean(installed_version, 128),
+        finding_type_value, package_value, _clean(installed_version, 128),
         json.dumps(list(fixed_versions), ensure_ascii=False),
         _clean(description, 12000), _clean(reference_url, 2048),
         _clean(matched_at, 2048), _clean(scan_report_id, 128),
         now, now,
-        json.dumps(raw or {}, ensure_ascii=False, separators=(",", ":"), default=str),
+        now, _clean(scan_report_id, 128),
+        json.dumps(raw_data, ensure_ascii=False, separators=(",", ":"), default=str),
     ))
+    return finding_key
 
 
 def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
@@ -459,6 +866,7 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 vulnerability_id=finding.get("vulnerability_id", "unknown"),
                 title=finding.get("vulnerability_id", "unknown"),
                 severity=finding.get("severity", "unknown"),
+                finding_type="vulnerability",
                 package=finding.get("package", ""),
                 installed_version=finding.get("installed_version", ""),
                 fixed_versions=finding.get("fixed_versions", []),
@@ -467,6 +875,44 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 scan_report_id=report_id,
                 raw=finding,
             )
+
+        # Only an explicitly declared full-host Grype scan can prove that a
+        # previously reported package finding was absent. This also supports a
+        # whole-host bind mount (for example /host == host_root in Docker).
+        # Scoped/legacy reports never reconcile findings outside their scope.
+        if report.get("scan_is_full_host") is True:
+            observed = {
+                row["finding_key"]
+                for row in conn.execute(
+                    "SELECT finding_key FROM platform_findings "
+                    "WHERE asset_key=? AND lower(source)='grype' "
+                    "AND scan_report_id=?",
+                    (asset_key, report_id),
+                ).fetchall()
+            }
+            previous = conn.execute(
+                "SELECT finding_key, status FROM platform_findings "
+                "WHERE asset_key=? AND lower(source)='grype' "
+                "AND status IN ('open','not_observed')",
+                (asset_key,),
+            ).fetchall()
+            now = utc_now()
+            for row in previous:
+                if row["finding_key"] in observed:
+                    continue
+                if row["status"] == "open":
+                    conn.execute(
+                        "UPDATE platform_findings SET status='not_observed', "
+                        "not_observed_at=?, last_checked_at=?, last_checked_report_id=? "
+                        "WHERE finding_key=? AND status='open'",
+                        (now, now, report_id, row["finding_key"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE platform_findings SET last_checked_at=?, last_checked_report_id=? "
+                        "WHERE finding_key=? AND status='not_observed'",
+                        (now, report_id, row["finding_key"]),
+                    )
         conn.commit()
         return asset_key
     except Exception:
@@ -491,10 +937,12 @@ def latest_topology() -> dict[str, Any] | None:
                     WHERE f.asset_key=a.asset_key AND f.status='open') AS open_findings,
                    (SELECT COUNT(*) FROM platform_findings f
                     WHERE f.asset_key=a.asset_key AND f.status='open'
-                      AND lower(f.severity)='critical') AS critical_findings,
+                      AND lower(f.severity)='critical'
+                      AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS critical_findings,
                    (SELECT COUNT(*) FROM platform_findings f
                     WHERE f.asset_key=a.asset_key AND f.status='open'
-                      AND lower(f.severity)='high') AS high_findings
+                      AND lower(f.severity)='high'
+                      AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS high_findings
             FROM topology_asset_links l
             JOIN assets a ON a.asset_key=l.asset_key
             WHERE l.snapshot_id=?
@@ -526,7 +974,11 @@ def list_assets(limit: int = 200) -> list[dict[str, Any]]:
               (SELECT COUNT(*) FROM platform_findings f
                WHERE f.asset_key=a.asset_key AND f.status='open') AS open_findings,
               (SELECT COUNT(*) FROM platform_findings f
-               WHERE f.asset_key=a.asset_key AND f.status='open' AND lower(f.severity)='critical') AS critical_findings
+               WHERE f.asset_key=a.asset_key AND f.status='open'
+                 AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS open_security_findings,
+              (SELECT COUNT(*) FROM platform_findings f
+               WHERE f.asset_key=a.asset_key AND f.status='open' AND lower(f.severity)='critical'
+                 AND lower(f.finding_type) NOT IN ('service_detection','informational')) AS critical_findings
             FROM assets a ORDER BY a.last_seen DESC LIMIT ?
         """, (limit,)).fetchall()
         return [{
@@ -569,38 +1021,114 @@ def _finding_dict(row: sqlite3.Row) -> dict[str, Any]:
     return item
 
 
-def list_findings(
-    limit: int = 200,
+
+def list_findings_page(
+    limit: int = 50,
+    offset: int = 0,
     severity: str = "",
     source: str = "",
     status: str = "open",
-) -> list[dict[str, Any]]:
+    finding_type: str = "",
+    asset_key: str = "",
+    search: str = "",
+    sort_by: str = "severity",
+    sort_order: str = "asc",
+) -> tuple[list[dict[str, Any]], int]:
+    """Return one filtered findings page and the total number of matching rows."""
     limit = max(1, min(int(limit), 1000))
+    offset = max(0, min(int(offset), 1_000_000))
+
+    # SQL identifiers are selected only from this whitelist. User-provided
+    # values are always bound as query parameters below.
+    sort_expressions = {
+        "severity": (
+            "CASE lower(f.severity) "
+            "WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
+            "WHEN 'medium' THEN 2 WHEN 'low' THEN 3 "
+            "WHEN 'negligible' THEN 4 ELSE 5 END"
+        ),
+        "last_seen": "f.last_seen",
+        "first_seen": "f.first_seen",
+        "hostname": "lower(COALESCE(a.hostname, ''))",
+        "primary_ip": "lower(COALESCE(a.primary_ip, ''))",
+        "vulnerability_id": "lower(f.vulnerability_id)",
+        "source": "lower(f.source)",
+        "finding_type": "lower(f.finding_type)",
+        "package": "lower(f.package)",
+    }
+    sort_by = str(sort_by or "severity").strip().lower()
+    if sort_by not in sort_expressions:
+        raise ValueError(f"Unsupported findings sort field: {sort_by}")
+    sort_order = str(sort_order or "asc").strip().lower()
+    if sort_order not in {"asc", "desc"}:
+        raise ValueError(f"Unsupported findings sort order: {sort_order}")
+
     clauses: list[str] = []
     params: list[Any] = []
     if severity:
         clauses.append("lower(f.severity)=?")
-        params.append(severity.lower())
+        params.append(str(severity).strip().lower())
     if source:
         clauses.append("lower(f.source)=?")
-        params.append(source.lower())
-    if status:
+        params.append(str(source).strip().lower())
+    if finding_type:
+        clauses.append("lower(f.finding_type)=?")
+        params.append(str(finding_type).strip().lower())
+    if status and str(status).strip().lower() not in {"all", "*"}:
         clauses.append("lower(f.status)=?")
-        params.append(status.lower())
+        params.append(str(status).strip().lower())
+    if asset_key:
+        clauses.append("f.asset_key=?")
+        params.append(str(asset_key).strip())
+
+    search_value = str(search or "").strip()
+    if search_value:
+        # Escape LIKE metacharacters so search input is treated literally.
+        escaped = "".join(
+            "\\" + char if char in "\\%_" else char
+            for char in search_value
+        )
+        clauses.append("""(
+            f.vulnerability_id LIKE ? ESCAPE '\\'
+            OR f.title LIKE ? ESCAPE '\\'
+            OR f.package LIKE ? ESCAPE '\\'
+            OR f.matched_at LIKE ? ESCAPE '\\'
+            OR f.description LIKE ? ESCAPE '\\'
+            OR a.hostname LIKE ? ESCAPE '\\'
+            OR a.primary_ip LIKE ? ESCAPE '\\'
+        )""")
+        pattern = f"%{escaped}%"
+        params.extend([pattern] * 7)
+
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    severity_rank = sort_expressions["severity"]
+    order_expression = sort_expressions[sort_by]
+    order_sql = (
+        f"{order_expression} {sort_order.upper()}, "
+        f"{severity_rank} ASC, f.last_seen DESC, f.finding_key ASC"
+    )
+
     conn = _connect()
     try:
+        # Count and page are read under one SQLite snapshot.
+        conn.execute("BEGIN")
+        total = conn.execute(f"""
+            SELECT COUNT(*)
+            FROM platform_findings f
+            JOIN assets a ON a.asset_key=f.asset_key
+            {where}
+        """, params).fetchone()[0]
+
         rows = conn.execute(f"""
             SELECT f.*, a.hostname, a.primary_ip, a.asset_type
-            FROM platform_findings f JOIN assets a ON a.asset_key=f.asset_key
+            FROM platform_findings f
+            JOIN assets a ON a.asset_key=f.asset_key
             {where}
-            ORDER BY CASE lower(f.severity)
-                WHEN 'critical' THEN 0 WHEN 'high' THEN 1
-                WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-                f.last_seen DESC
-            LIMIT ?
-        """, (*params, limit)).fetchall()
-        return [{
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+        """, (*params, limit, offset)).fetchall()
+
+        items = [{
             **_finding_dict(row),
             "asset": {
                 "asset_key": row["asset_key"],
@@ -609,9 +1137,28 @@ def list_findings(
                 "asset_type": row["asset_type"],
             },
         } for row in rows]
+        conn.commit()
+        return items, int(total)
     finally:
         conn.close()
 
+
+def list_findings(
+    limit: int = 200,
+    severity: str = "",
+    source: str = "",
+    status: str = "open",
+) -> list[dict[str, Any]]:
+    """Backward-compatible list API used by overview and existing callers."""
+    items, _ = list_findings_page(
+        limit=limit,
+        severity=severity,
+        source=source,
+        status=status,
+        sort_by="severity",
+        sort_order="asc",
+    )
+    return items
 
 def overview() -> dict[str, Any]:
     topology = latest_topology()
@@ -623,14 +1170,27 @@ def overview() -> dict[str, Any]:
         ).fetchone()[0]
         severity_rows = conn.execute("""
             SELECT lower(severity) AS severity, COUNT(*) AS count
-            FROM platform_findings WHERE status='open' GROUP BY lower(severity)
+            FROM platform_findings WHERE status='open'
+              AND lower(finding_type) NOT IN ('service_detection','informational')
+            GROUP BY lower(severity)
         """).fetchall()
         source_rows = conn.execute("""
             SELECT lower(source) AS source, COUNT(*) AS count
             FROM platform_findings WHERE status='open' GROUP BY lower(source)
         """).fetchall()
+        finding_type_rows = conn.execute("""
+            SELECT lower(finding_type) AS finding_type, COUNT(*) AS count
+            FROM platform_findings WHERE status='open' GROUP BY lower(finding_type)
+        """).fetchall()
         finding_count = conn.execute(
             "SELECT COUNT(*) FROM platform_findings WHERE status='open'"
+        ).fetchone()[0]
+        security_finding_count = conn.execute(
+            "SELECT COUNT(*) FROM platform_findings WHERE status='open' "
+            "AND lower(finding_type) NOT IN ('service_detection','informational')"
+        ).fetchone()[0]
+        not_observed_count = conn.execute(
+            "SELECT COUNT(*) FROM platform_findings WHERE status='not_observed'"
         ).fetchone()[0]
         scan_count = conn.execute("SELECT COUNT(*) FROM scan_reports").fetchone()[0]             if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_reports'"
@@ -646,8 +1206,13 @@ def overview() -> dict[str, Any]:
         "assets_total": asset_count,
         "agents_reporting": agent_count,
         "open_findings": finding_count,
+        "open_security_findings": security_finding_count,
+        "not_observed_findings": not_observed_count,
         "findings_by_severity": by_severity,
         "findings_by_source": {row["source"]: row["count"] for row in source_rows},
+        "findings_by_type": {
+            row["finding_type"]: row["count"] for row in finding_type_rows
+        },
         "scan_reports_total": scan_count,
         "latest_topology": topology,
         "recent_findings": list_findings(limit=12),

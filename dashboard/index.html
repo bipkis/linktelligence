@@ -13,15 +13,21 @@ h1{font-size:25px;margin:0}h2{font-size:16px;margin:0 0 14px}h3{font-size:14px;m
 button{border:1px solid var(--border);background:#22334c;color:var(--text);border-radius:8px;padding:9px 13px;font-weight:650;cursor:pointer}button.primary{background:#2563eb;border-color:#3b82f6}button:disabled{opacity:.5;cursor:wait}
 .grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px}.two{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;margin-bottom:14px}.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;min-width:0}
 .kpi{font-size:30px;font-weight:750;line-height:1.2;margin:5px 0}.kpi-label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em}
-.severity{display:flex;gap:8px;flex-wrap:wrap}.sev{padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:#0d1829;min-width:85px}.sev strong{font-size:19px;display:block}.critical{color:var(--red)}.high{color:#fb923c}.medium{color:var(--amber)}.low{color:var(--green)}
+.severity{display:flex;gap:8px;flex-wrap:wrap}.sev{padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:#0d1829;min-width:85px}.sev strong{font-size:19px;display:block}.critical{color:var(--red)}.high{color:#fb923c}.medium{color:var(--amber)}.low{color:var(--green)}.info{color:var(--muted)}
 table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}td{overflow-wrap:anywhere}.tablewrap{overflow:auto;max-height:430px}
 .pill{display:inline-block;border:1px solid var(--border);border-radius:20px;padding:2px 8px;font-size:11px}.ok{color:var(--green)}.warn{color:var(--amber)}.bad{color:var(--red)}
 .scan{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}.scan input{flex:1}
+.filters{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));gap:9px;margin:12px 0}
+.filters label{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}
+.filters input,.filters select{width:100%;min-width:0;background:#0b1424;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px}
+.filter-actions,.pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pager{justify-content:space-between;margin-top:12px}
+
 .issue{border-left:3px solid var(--amber);background:#0d1829;border-radius:4px;padding:9px 11px;margin:8px 0}.issue strong{display:block}.empty{padding:18px;text-align:center;color:var(--muted)}
 .status{min-height:20px;color:var(--muted);margin:7px 0}.status.error{color:var(--red)}.status.success{color:var(--green)}
 .topobar{height:8px;background:#22334c;border-radius:20px;overflow:hidden;margin-top:8px}.topobar i{display:block;height:100%;background:var(--blue)}
 footer{padding:18px 0;color:var(--muted);font-size:12px}
-@media(max-width:950px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:1fr}}
+@media(max-width:950px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:1fr}.filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){main{padding:12px}.grid{grid-template-columns:1fr 1fr}.kpi{font-size:24px}header{align-items:flex-start}}
 </style>
 </head>
@@ -37,13 +43,13 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
 <div id="status" class="status">Введите административный API-ключ для загрузки инвентаризации и отчётов.</div>
 <section class="grid">
  <div class="panel"><div class="kpi-label">Активы</div><div class="kpi" id="assetsTotal">—</div><small id="assetsHint">Обнаруженные устройства</small></div>
- <div class="panel"><div class="kpi-label">Открытые находки</div><div class="kpi" id="findingsTotal">—</div><small>Подтверждения требуют проверки</small></div>
+ <div class="panel"><div class="kpi-label">Открытые находки</div><div class="kpi" id="findingsTotal">—</div><small>Наблюдения сканеров требуют триажа</small></div>
  <div class="panel"><div class="kpi-label">Агенты на связи</div><div class="kpi" id="agentsTotal">—</div><small>Уникальные хосты, присылавшие отчёт</small></div>
  <div class="panel"><div class="kpi-label">Оценка топологии GNN</div><div class="kpi" id="gnnScore">—</div><small id="topologyMeta">Ожидание снимка топологии</small></div>
 </section>
 <section class="two">
  <div class="panel">
-  <h2>Профиль уязвимостей</h2>
+  <h2>Профиль критичности находок</h2>
   <div class="severity">
    <div class="sev"><strong class="critical" id="criticalCount">0</strong><small>Critical</small></div>
    <div class="sev"><strong class="high" id="highCount">0</strong><small>High</small></div>
@@ -52,7 +58,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   </div>
   <div id="sources" class="muted" style="margin-top:16px">Источники: Nuclei, Grype</div>
   <div class="topobar"><i id="severityBar" style="width:0%"></i></div>
-  <small>Доля Critical/High среди открытых находок</small>
+  <small>Доля Critical/High среди security findings; обнаружения сервисов не учитываются</small>
  </div>
  <div class="panel">
   <h2>Последняя экспертиза топологии</h2>
@@ -85,20 +91,91 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
 </section>
 <section class="panel" style="margin-bottom:14px">
  <h2>История сканирований</h2>
- <div class="tablewrap"><table><thead><tr><th>Тип</th><th>Объект</th><th>Report ID</th><th>Дата</th></tr></thead><tbody id="scanRows"><tr><td colspan="4" class="empty">Нет отчётов.</td></tr></tbody></table></div>
+ <div class="muted" style="margin-bottom:10px">Выберите отчёт, чтобы посмотреть инвентаризацию Nmap, состояние Nuclei и найденные уязвимости.</div>
+ <div class="tablewrap"><table><thead><tr><th>Тип</th><th>Объект / цель</th><th>Report ID</th><th>Дата</th><th>Детали</th></tr></thead><tbody id="scanRows"><tr><td colspan="5" class="empty">Нет отчётов.</td></tr></tbody></table></div>
+ <div id="reportDetail" style="display:none;margin-top:14px;padding:14px;background:#0d1829;border:1px solid var(--border);border-radius:8px">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+   <h3 id="reportDetailTitle">Отчёт сканирования</h3>
+   <button onclick="closeReportDetail()">Закрыть</button>
+  </div>
+  <div id="reportDetailContent" style="margin-top:10px"></div>
+ </div>
 </section>
 <section class="panel" style="margin-bottom:14px">
  <h2>Активы и инвентаризация</h2>
  <div class="tablewrap"><table><thead><tr><th>Hostname / Asset key</th><th>IP</th><th>Тип</th><th>ОС</th><th>Находки</th><th>Последнее наблюдение</th><th>Агент</th></tr></thead><tbody id="assetsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
 </section>
 <section class="panel">
- <h2>Реестр уязвимостей</h2>
- <div class="tablewrap"><table><thead><tr><th>Severity</th><th>CVE / ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <h2>Реестр находок безопасности</h2>
+ <div class="filters">
+  <label>Поиск по CVE, шаблону, сервису, хосту или IP
+   <input id="findingSearch" type="search" placeholder="Например, CVE-2025-1234, openssh-detect или web-01">
+  </label>
+  <label>Хост
+   <select id="findingHost"><option value="">Все хосты</option></select>
+  </label>
+  <label>Критичность
+   <select id="findingSeverity">
+    <option value="">Все уровни</option><option value="critical">Critical</option>
+    <option value="high">High</option><option value="medium">Medium</option>
+    <option value="low">Low</option><option value="info">Info</option><option value="negligible">Negligible</option>
+    <option value="unknown">Unknown</option>
+   </select>
+  </label>
+  <label>Тип находки
+   <select id="findingType">
+    <option value="">Все типы</option>
+    <option value="vulnerability">Уязвимость</option>
+    <option value="misconfiguration">Некорректная конфигурация</option>
+    <option value="exposure">Экспозиция / доступ</option>
+    <option value="service_detection">Обнаружение сервиса</option>
+    <option value="threat_detection">Обнаружение угрозы</option>
+    <option value="informational">Информационное событие</option>
+    <option value="unclassified">Не классифицировано</option>
+   </select>
+  </label>
+  <label>Источник
+   <select id="findingSource">
+    <option value="">Все источники</option><option value="nuclei">Nuclei</option>
+    <option value="grype">Grype</option>
+   </select>
+  </label>
+  <label>Статус
+   <select id="findingStatus"><option value="open">Наблюдаются</option><option value="not_observed">Не наблюдаются</option><option value="all">Все</option></select>
+  </label>
+  <label>Сортировать по
+   <select id="findingSort">
+    <option value="severity">Критичности</option><option value="last_seen">Последнему обнаружению</option>
+    <option value="first_seen">Первому обнаружению</option><option value="hostname">Имени хоста</option>
+    <option value="primary_ip">IP-адресу</option><option value="vulnerability_id">CVE / ID</option>
+    <option value="source">Источнику</option><option value="finding_type">Типу находки</option><option value="package">Пакету</option>
+   </select>
+  </label>
+  <label>Порядок
+   <select id="findingSortOrder"><option value="asc">По возрастанию</option><option value="desc">По убыванию</option></select>
+  </label>
+  <label>На странице
+   <select id="findingLimit"><option value="50">50</option><option value="100">100</option><option value="200">200</option></select>
+  </label>
+ </div>
+ <div class="filter-actions">
+  <button class="primary" onclick="applyFindingFilters()">Применить фильтры</button>
+  <button onclick="resetFindingFilters()">Сбросить</button>
+ </div>
+ <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Severity</th><th>Тип</th><th>Состояние / повторы</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="9" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <div class="pager">
+  <span id="findingsPageInfo" class="muted">Нет данных</span>
+  <div><button id="findingsPrev" onclick="changeFindingsPage(-1)" disabled>Назад</button>
+  <button id="findingsNext" onclick="changeFindingsPage(1)" disabled>Далее</button></div>
+ </div>
 </section>
 <footer>GNN — модельная оценка графа; topology diagnostics — правила; Nmap/Nuclei — внешние сетевые наблюдения; Grype — локальный анализ пакетов. Совпадение источников не означает автоматически подтверждённую эксплуатацию уязвимости.</footer>
 </main>
 <script>
 let adminKey = "";
+let findingsTotal = 0;
+let findingsOffset = 0;
+let findingsRequestId = 0;
 const $ = id => document.getElementById(id);
 function esc(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function status(message,kind=""){ $("status").textContent=message; $("status").className="status "+kind; }
@@ -109,7 +186,25 @@ async function api(path,options={}){
  return data;
 }
 function fmtDate(value){if(!value)return "—";const d=new Date(value);return Number.isNaN(d.getTime())?esc(value):d.toLocaleString();}
-function severityClass(value){const s=String(value||"unknown").toLowerCase();return ["critical","high","medium","low"].includes(s)?s:"";}
+function severityClass(value){const s=String(value||"unknown").toLowerCase();return ["critical","high","medium","low","info"].includes(s)?s:"";}
+function findingTypeLabel(value){
+ const labels={
+  vulnerability:"Уязвимость",
+  misconfiguration:"Некорректная конфигурация",
+  exposure:"Экспозиция / доступ",
+  service_detection:"Обнаружение сервиса",
+  threat_detection:"Обнаружение угрозы",
+  informational:"Информационное событие",
+  unclassified:"Не классифицировано"
+ };
+ const key=String(value||"unclassified").toLowerCase();
+ return labels[key]||"Не классифицировано";
+}
+function findingStatusLabel(value){
+ const labels={open:"Наблюдается",not_observed:"Не наблюдается"};
+ const key=String(value||"open").toLowerCase();
+ return labels[key]||key;
+}
 async function connect(){
  adminKey=$("apiKey").value.trim();
  if(!adminKey){status("Необходимо указать административный ключ.","error");return;}
@@ -118,13 +213,14 @@ async function connect(){
 }
 async function refreshAll(){
  if(!adminKey) throw new Error("Сначала подключитесь по API-ключу");
- const [overview,assets,findings,reports]=await Promise.all([
+ const [overview,assets,reports]=await Promise.all([
   api("/api/v1/platform/overview"),
-  api("/api/v1/platform/assets?limit=250"),
-  api("/api/v1/platform/findings?limit=500&status=open"),
+  api("/api/v1/platform/assets?limit=500"),
   api("/api/v1/cve/reports?limit=30")
  ]);
- renderOverview(overview);renderAssets(assets.items||[]);renderFindings(findings.items||[]);renderReports(reports.items||[]);
+ const assetItems=assets.items||[];
+ renderOverview(overview);renderAssets(assetItems);populateFindingHosts(assetItems);renderReports(reports.items||[]);
+ await loadFindings();
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
 function renderOverview(d){
@@ -147,10 +243,17 @@ function renderOverview(d){
  }
  const counts=d.findings_by_severity||{};
  for(const name of ["critical","high","medium","low"]) $(name+"Count").textContent=counts[name]||0;
- const total=d.open_findings||0;const top=(counts.critical||0)+(counts.high||0);
+ const total=d.open_security_findings??d.open_findings??0;const top=(counts.critical||0)+(counts.high||0);
  $("severityBar").style.width=(total?Math.round(top/total*100):0)+"%";
  const sources=d.findings_by_source||{};
- $("sources").textContent="Nuclei: "+(sources.nuclei||0)+" · Grype: "+(sources.grype||0);
+ const types=d.findings_by_type||{};
+ $("sources").textContent="Nuclei: "+(sources.nuclei||0)+" · Grype: "+(sources.grype||0)
+  +" · Уязвимости: "+(types.vulnerability||0)
+  +" · Сервисы: "+(types.service_detection||0)
+  +" · Экспозиции: "+(types.exposure||0)
+  +" · Конфигурации: "+(types.misconfiguration||0)
+  +" · Индикаторы угроз: "+(types.threat_detection||0)
+  +" · Не наблюдаются: "+(d.not_observed_findings||0);
 }
 function renderTopologyGraph(topology,assetLinks=[]){
  const svg=$("topologyGraph"),nodes=topology.nodes||[],edges=topology.edges||[];
@@ -171,16 +274,158 @@ function renderTopologyGraph(topology,assetLinks=[]){
  svg.innerHTML=markup;
 }
 function renderAssets(items){
- $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":a.open_findings?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
+ $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":(a.open_security_findings??a.open_findings)?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
 }
 function renderReports(items){
  $("scanRows").innerHTML=items.length?items.map(report=>{
-  const label=report.scan_type==="external"?"External network":"Host agent";
-  return '<tr><td>'+esc(label)+'</td><td>'+esc(report.asset||"—")+'</td><td><code>'+esc(report.id)+'</code></td><td>'+fmtDate(report.created_at)+'</td></tr>';
- }).join(""):'<tr><td colspan="4" class="empty">Отчёты сканирования ещё не поступали.</td></tr>';
+  const label=report.scan_type==="external"?"Nmap + Nuclei (HTTP/TCP/SSL)":"Grype agent";
+  return '<tr><td>'+esc(label)+'</td><td>'+esc(report.asset||"—")+'</td><td><code>'+esc(report.id)+'</code></td><td>'+fmtDate(report.created_at)+'</td><td><button onclick="viewReport(\''+esc(report.id)+'\')">Открыть</button></td></tr>';
+ }).join(""):'<tr><td colspan="5" class="empty">Отчёты сканирования ещё не поступали.</td></tr>';
+}
+function closeReportDetail(){
+ $("reportDetail").style.display="none";
+ $("reportDetailContent").innerHTML="";
+}
+function renderExternalReportDetail(item){
+ const report=item.report||{};
+ const summary=report.summary||{};
+ const scanner=report.scanner||{};
+ const hosts=Array.isArray(report.hosts)?report.hosts:[];
+ const findings=Array.isArray(report.findings)?report.findings:[];
+ const warnings=Array.isArray(report.warnings)?report.warnings:[];
+ const nucleiStatus=scanner.nuclei_status||(!scanner.nuclei?"unavailable":(findings.length?"completed":"unknown"));
+ const httpStatus=scanner.nuclei_http_status||nucleiStatus;
+ const networkStatus=scanner.nuclei_network_status||"unknown";
+ const statusLabels={
+  completed:"Завершено",
+  partial:"Частично завершено",
+  skipped_no_targets:"Цели не обнаружены",
+  skipped_no_http_targets:"HTTP(S)-цели не обнаружены",
+  skipped_no_tcp_targets:"Открытые TCP-цели не обнаружены",
+  skipped_no_templates:"Сетевые шаблоны отключены",
+  unavailable:"Nuclei недоступен",
+  failed:"Ошибка запуска",
+  timeout:"Превышено время ожидания",
+  pending:"Выполняется"
+ };
+ let markup='<div class="grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin:10px 0">';
+ markup+='<div class="sev"><small>Цель</small><strong style="font-size:15px">'+esc(report.target||item.asset||"—")+'</strong></div>';
+ markup+='<div class="sev"><small>Обнаружено хостов</small><strong>'+Number(summary.hosts_discovered||hosts.length||0)+'</strong></div>';
+ markup+='<div class="sev"><small>Открытых TCP-сервисов</small><strong>'+Number(summary.open_services||0)+'</strong></div>';
+ markup+='<div class="sev"><small>HTTP(S)-целей Nuclei</small><strong>'+Number(summary.nuclei_http_targets??summary.nuclei_targets??scanner.nuclei_http_target_count??scanner.nuclei_target_count??0)+'</strong></div>';
+ markup+='<div class="sev"><small>TCP/SSL-целей Nuclei</small><strong>'+Number(summary.nuclei_network_targets??summary.nuclei_tcp_targets??scanner.nuclei_network_target_count??scanner.nuclei_tcp_target_count??0)+'</strong></div>';
+ markup+='<div class="sev"><small>Находок Nuclei</small><strong>'+Number(summary.nuclei_findings??findings.length)+'</strong></div></div>';
+ markup+='<p><strong>HTTP(S):</strong> '+esc(statusLabels[httpStatus]||httpStatus)+' · <strong>TCP/SSL:</strong> '+esc(statusLabels[networkStatus]||networkStatus)+' · <strong>Общий статус:</strong> '+esc(statusLabels[nucleiStatus]||nucleiStatus)+'</p>';
+ markup+='<p class="muted">HTTP(S)-находок: '+Number(summary.nuclei_http_findings||0)+' · TCP/SSL-находок: '+Number(summary.nuclei_network_findings??summary.nuclei_tcp_findings??0)+' · Начало: '+fmtDate(report.started_at)+' · Завершение: '+fmtDate(report.finished_at)+'</p>';
+ if(warnings.length){
+  markup+='<h3>Предупреждения</h3>'+warnings.map(w=>'<div class="issue">'+esc(w)+'</div>').join("");
+ }
+ markup+='<h3 style="margin-top:14px">Находки Nuclei</h3>';
+ if(findings.length){
+  markup+='<div class="tablewrap"><table><thead><tr><th>Severity</th><th>Тип</th><th>Template / CVE</th><th>Название</th><th>Протокол / порт</th><th>Узел / URL</th><th>Описание</th></tr></thead><tbody>';
+  markup+=findings.slice(0,200).map(f=>{
+   const ids=f.finding_type==="vulnerability"&&Array.isArray(f.cve_ids)?f.cve_ids.join(", "):"";
+   const protocol=String(f.protocol||f.type||"—").toUpperCase();
+   const protocolPort=protocol+(f.port?"/"+String(f.port):"");
+   return '<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity||"unknown")+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td>'+esc(f.template_id||"—")+(ids?'<br><small>'+esc(ids)+'</small>':"")+'</td><td>'+esc(f.title||"—")+'</td><td>'+esc(protocolPort)+'</td><td>'+esc(f.matched_at||f.host||"—")+'</td><td>'+esc(f.description||"—")+'</td></tr>';
+  }).join("");
+  markup+='</tbody></table></div>';
+  if(findings.length>200)markup+='<small>Показаны первые 200 из '+findings.length+' записей. Полный JSON доступен через API.</small>';
+ }else{
+  markup+='<div class="empty">Nuclei не зарегистрировал совпадений. Проверьте статусы HTTP(S) и TCP/SSL, число целей и предупреждения выше.</div>';
+ }
+ markup+='<h3 style="margin-top:14px">Инвентаризация Nmap</h3>';
+ if(hosts.length){
+  markup+='<div class="tablewrap"><table><thead><tr><th>IP</th><th>Имя хоста</th><th>Открытые сервисы</th></tr></thead><tbody>';
+  markup+=hosts.map(h=>{
+   const services=Array.isArray(h.services)?h.services:[];
+   const serviceText=services.map(s=>String(s.port||"")+"/"+String(s.protocol||"tcp")+" · "+String(s.name||"unknown")+(s.product?" · "+s.product:"")+(s.version?" "+s.version:"")).join("<br>");
+   return '<tr><td>'+esc(h.address||"—")+'</td><td>'+esc((h.hostnames||[]).join(", ")||"—")+'</td><td>'+ (serviceText?serviceText.split("<br>").map(esc).join("<br>"):"—")+'</td></tr>';
+  }).join("");
+  markup+='</tbody></table></div>';
+ }else{
+  markup+='<div class="empty">Nmap не обнаружил хостов для этой цели.</div>';
+ }
+ $("reportDetailContent").innerHTML=markup;
+}
+async function viewReport(reportId){
+ const panel=$("reportDetail");
+ panel.style.display="block";
+ $("reportDetailTitle").textContent="Загрузка отчёта "+reportId+"…";
+ $("reportDetailContent").textContent="Получение подробностей из API…";
+ panel.scrollIntoView({behavior:"smooth",block:"start"});
+ try{
+  const item=await api("/api/v1/cve/reports/"+encodeURIComponent(reportId));
+  $("reportDetailTitle").textContent=(item.scan_type==="external"?"Внешнее сканирование":"Отчёт Grype")+" · "+(item.asset||"—");
+  if(item.scan_type==="external"){
+   renderExternalReportDetail(item);
+  }else{
+   const report=item.report||{};
+   $("reportDetailContent").innerHTML='<p><strong>Хост:</strong> '+esc(report.hostname||item.asset||"—")+'</p><p><strong>ОС:</strong> '+esc([report.os_name,report.os_version].filter(Boolean).join(" ")||"—")+'</p><p><strong>Уязвимых пакетов:</strong> '+Number(report.vulnerable_package_count||0)+'</p><p><strong>Получено findings:</strong> '+(Array.isArray(report.findings)?report.findings.length:0)+'</p><p><strong>Начало:</strong> '+fmtDate(report.scan_started_at)+' · <strong>Завершение:</strong> '+fmtDate(report.scan_finished_at)+'</p>';
+  }
+ }catch(e){
+  $("reportDetailContent").innerHTML='<div class="issue">'+esc(e.message)+'</div>';
+ }
+}
+function populateFindingHosts(items){
+ const select=$("findingHost"),selected=select.value;
+ const options=items.map(a=>{
+  const label=(a.hostname||a.primary_ip||a.asset_key)+(a.primary_ip?" · "+a.primary_ip:"");
+  return '<option value="'+esc(a.asset_key)+'">'+esc(label)+'</option>';
+ }).join("");
+ select.innerHTML='<option value="">Все хосты</option>'+options;
+ if(selected&&items.some(a=>a.asset_key===selected))select.value=selected;
+}
+async function loadFindings(){
+ if(!adminKey)return;
+ const requestId=++findingsRequestId;
+ const limit=Number($("findingLimit").value)||50;
+ const params=new URLSearchParams({
+  limit:String(limit),
+  offset:String(findingsOffset),
+  severity:$("findingSeverity").value,
+  source:$("findingSource").value,
+  finding_type:$("findingType").value,
+  status:$("findingStatus").value,
+  asset_key:$("findingHost").value,
+  search:$("findingSearch").value.trim(),
+  sort_by:$("findingSort").value,
+  sort_order:$("findingSortOrder").value
+ });
+ const data=await api("/api/v1/platform/findings?"+params.toString());
+ if(requestId!==findingsRequestId)return;
+ findingsTotal=data.total??data.count??0;
+ renderFindings(data.items||[]);
+ const start=findingsTotal?findingsOffset+1:0;
+ const end=Math.min(findingsOffset+(data.items||[]).length,findingsTotal);
+ $("findingsPageInfo").textContent="Показано "+start+"–"+end+" из "+findingsTotal;
+ $("findingsPrev").disabled=findingsOffset<=0;
+ $("findingsNext").disabled=findingsOffset+limit>=findingsTotal;
+}
+function applyFindingFilters(){
+ findingsOffset=0;
+ loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
+}
+function resetFindingFilters(){
+ $("findingSearch").value="";
+ $("findingHost").value="";
+ $("findingSeverity").value="";
+ $("findingType").value="";
+ $("findingSource").value="";
+ $("findingStatus").value="open";
+ $("findingSort").value="severity";
+ $("findingSortOrder").value="asc";
+ $("findingLimit").value="50";
+ findingsOffset=0;
+ loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
+}
+function changeFindingsPage(direction){
+ const limit=Number($("findingLimit").value)||50;
+ findingsOffset=Math.max(0,findingsOffset+(direction*limit));
+ loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
 }
 function renderFindings(items){
- $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Открытые уязвимости не зарегистрированы.</td></tr>';
+ $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><span class="pill">'+esc(findingStatusLabel(f.status))+'</span><br><small>Наблюдений: '+Number(f.seen_count||1)+' · Возобновлений: '+Number(f.reopen_count||0)+'<br>Проверено: '+fmtDate(f.last_checked_at)+'</small></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="9" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
 }
 async function loadTopologySample(){
  try{const response=await fetch("/api/sample");if(!response.ok)throw new Error("Не удалось загрузить пример");const data=await response.json();$("topologyJson").value=JSON.stringify(data,null,2);$("topologyUploadStatus").textContent="Демо-топология загружена.";}
@@ -209,12 +454,15 @@ async function startScan(){
  const button=$("scanBtn");button.disabled=true;$("scanStatus").textContent="Сканирование выполняется. Длительность зависит от сети и количества сервисов.";
  try{
   const result=await api("/api/v1/cve/network-scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target})});
-  $("scanStatus").textContent="Готово: "+(result.summary?.hosts_discovered||0)+" хостов, "+(result.summary?.nuclei_findings||0)+" находок. Report ID: "+result.report_id;
+  const summary=result.summary||{};const lifecycle=result.lifecycle||{};const httpFindings=summary.nuclei_http_findings??summary.nuclei_findings??0;const networkFindings=summary.nuclei_network_findings??summary.nuclei_tcp_findings??0;$("scanStatus").textContent="Готово: "+(summary.hosts_discovered||0)+" хостов, "+(summary.nuclei_findings||0)+" находок (HTTP(S): "+httpFindings+", TCP/SSL: "+networkFindings+"). Возобновлено: "+(lifecycle.reopened||0)+", больше не наблюдаются: "+(lifecycle.marked_not_observed||0)+". Report ID: "+result.report_id;
   await refreshAll();
  }catch(e){$("scanStatus").textContent="Ошибка: "+e.message;}
  finally{button.disabled=false;}
 }
 $("apiKey").addEventListener("keydown",e=>{if(e.key==="Enter")connect();});
+$("findingSearch").addEventListener("keydown",e=>{if(e.key==="Enter")applyFindingFilters();});
+$("findingLimit").addEventListener("change",()=>{findingsOffset=0;loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));});
+
 </script>
 </body>
 </html>

@@ -2,10 +2,10 @@
 
 CVE Researcher adds two complementary vulnerability-assessment paths to Linktelligence:
 
-1. **External/network scan:** Nmap inventories TCP services and performs lightweight version detection. Nuclei runs a constrained set of community templates against discovered HTTP(S) services.
+1. **External/network scan:** Nmap inventories open TCP services and performs lightweight version detection. Nuclei runs the existing constrained HTTP(S) checks plus service-aware TCP/SSL checks. Each discovered endpoint is matched to a service profile and only the exact YAML templates allowlisted for that profile are run.
 2. **Internal/host scan:** a small Python agent runs Grype on the local filesystem, normalizes package vulnerability matches and sends the report to the Linktelligence API.
 
-The module is an assessment/inventory tool; it does not contain a standalone exploit engine, credential guessing, or remediation/deployment logic. However, Nuclei community templates are active checks and send HTTP requests; a template can still cause application-side effects even when intrusive/DoS tags are excluded. Review and pin the template set, test it against staging first, and run production scans only in an approved maintenance window.
+The module is an assessment/inventory tool; it does not contain a standalone exploit engine, credential guessing, or remediation/deployment logic. Nuclei HTTP templates send HTTP requests, while TCP/SSL templates establish connections and may send protocol-specific payloads. A template can still cause application-side effects even when intrusive/DoS tags are excluded. Review and pin the template set, test it against staging first, and run production scans only in an approved maintenance window.
 
 ## Components and data flow
 
@@ -13,7 +13,7 @@ The module is an assessment/inventory tool; it does not contain a standalone exp
 Operator
   | POST /api/v1/cve/network-scan (admin X-API-Key)
   v
-FastAPI -> target allowlist -> Nmap -> HTTP(S) endpoints -> Nuclei templates
+FastAPI -> target allowlist -> Nmap -> HTTP(S) endpoints + open TCP IP:PORT endpoints -> Nuclei HTTP + allowlisted TCP/SSL detection templates
   |                                                |
   +---------------------- SQLite <----------------+
                          ^
@@ -38,9 +38,20 @@ Install/update Nuclei community templates as an administrator before enabling sc
 nuclei -update-templates
 ```
 
-The scanner uses TCP connect scanning with lightweight service detection (`-sT -sV --version-light`), a bounded top-port list, and a moderate timing profile. Nuclei is restricted to `cve,misconfig` tags and medium/high/critical severity; templates tagged `dos,intrusive,bruteforce,fuzz,headless` are excluded. This filtering is a risk reduction, not a guarantee that every remaining template is side-effect-free: inspect the selected templates and test them against staging before production use. Raw request/response bodies are not stored. Template updates are deliberately not performed inside an API request.
+The scanner uses TCP connect scanning with lightweight service detection (`-sT -sV --version-light`), a bounded top-port list, and a moderate timing profile. HTTP(S) Nuclei checks retain the `cve,misconfig` tag filter and medium/high/critical severity. The TCP/SSL phase is service-aware: Nmap's service name/product and port are mapped to a profile such as `ssh`, `postgresql`, `redis`, `mysql`, `smb`, or `rdp`. Only exact `.yaml`/`.yml` files configured for that profile are executed; template directories are rejected. The default example enables only `ssh` with `network/detection/openssh-detect.yaml`. Other profiles remain unscanned until their reviewed template files are explicitly added to `CVE_NUCLEI_SERVICE_TEMPLATES_JSON`. The value is a JSON object whose keys are profile names and whose values are template paths relative to `CVE_NUCLEI_TEMPLATES_DIR`, for example `{"ssh":["network/detection/openssh-detect.yaml"]}`. Set it to `{}` to disable service-aware TCP/SSL checks. The legacy `CVE_NUCLEI_NETWORK_TAGS` and `CVE_NUCLEI_NETWORK_TEMPLATES` selectors remain available only when the service-profile variable is unset; broad `detect,discovery` tags should not be used because they load unrelated protocol probes. The phase uses INFO and higher severities and is bounded by `CVE_NUCLEI_NETWORK_MAX_TARGETS` (default 2048). Both phases also exclude templates tagged `dos,intrusive,bruteforce,fuzz,headless`; that exclusion is defense in depth, not the primary scope control. Templates can still send protocol-specific probes, so review the selected files and test them against staging before production use. Raw request/response bodies are not stored. Template updates are deliberately not performed inside an API request.
 
 Nuclei community templates change over time. Review and pin/update the template set according to your change-control process. A template-based match is an indication requiring validation, not proof that the vulnerable condition is exploitable.
+
+Each parsed Nuclei match receives a `finding_type`: `vulnerability` (an explicit CVE in the template ID or structured `classification.cve-id` metadata), `misconfiguration`, `exposure`, `service_detection`, `threat_detection`, `informational`, or `unclassified`. References are retained as supporting links but are **never** parsed as CVE evidence: detection templates may cite historical CVEs without claiming that the target is affected. Grype package matches are classified as `vulnerability`. These categories describe the observation and do not assert exploitability. The platform API persists and filters by `finding_type`; existing SQLite databases are migrated in place, including correction of legacy Nuclei CVE IDs that came only from references.
+
+
+## Finding lifecycle
+
+The platform distinguishes **open** from **not observed**. A finding becomes `not_observed` only when a later successful scan explicitly covered the same asset IP/port and the same Nuclei template-selection profile, but did not return that finding. Failed/skipped phases, endpoints that were not scanned, legacy observations without a stored scope, and scans using a changed template profile do not change its status. This state is not a remediation claim: it means only that the finding did not recur in the matching completed scan.
+
+Each row tracks `first_seen`, `last_seen`, `seen_count`, `reopen_count`, `last_checked_at`, `last_checked_report_id`, and `not_observed_at`. A later match returns the row to `open`, increments its observation and reopen counters, and clears `not_observed_at`. External scan reports store the exact HTTP and TCP/SSL targets and selector settings used. For service-aware scans, each TCP endpoint also stores its own profile/template fingerprint, so scanning SSH cannot change the lifecycle state of findings on an unscanned PostgreSQL or Redis endpoint.
+
+Grype findings are marked `not_observed` only after the agent explicitly declares `scan_is_full_host: true`. The agent sets this when the scan root is the entire host root, including the Docker bind-mount arrangement where both `scan_root` and `host_root` resolve to `/host`. Older agents and scoped directory scans default to incomplete coverage and never close findings outside their declared scope. Existing databases receive additive SQLite migrations; no finding history is deleted.
 
 ## 2. Configure server
 
@@ -135,7 +146,7 @@ Auth header: `X-API-Key`. Set `CVE_ADMIN_API_KEY` and `CVE_AGENT_API_KEY` to dif
 ## Limitations and production hardening
 
 - Nmap service banners can be incomplete or misleading; Nuclei findings and version observations should be verified before remediation.
-- Nuclei checks only discovered HTTP(S) services in this integration. It is not a replacement for a full authenticated network vulnerability-management platform.
+- Nuclei checks discovered HTTP(S) services and only those TCP services with an explicitly configured service profile. Profiles without reviewed template files are reported as skipped. UDP discovery, file/code scans, and authenticated service audits are not included. It is not a replacement for a full authenticated network vulnerability-management platform.
 - Grype coverage depends on package metadata and its current vulnerability database. It does not establish whether a runtime process is reachable or exploitable.
 - The API currently executes one external scan synchronously in a FastAPI worker. For larger environments, move scans to a background job queue and isolate scanner workers.
 - Before multi-tenant production use, add per-agent credentials/identity binding, report retention controls, database backups, audit logging, TLS termination, and rate limiting at the reverse proxy.

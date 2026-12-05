@@ -8,7 +8,7 @@ This file describes the integrated deployment on top of the existing GNN, LAN co
 |---|---|---|
 | FastAPI + GNN | api | Existing GNN inference, deterministic topology diagnostics, unified ingestion and asset/finding API |
 | External network scanner | network-scanner | Nmap TCP inventory + Nuclei HTTP(S) CVE/misconfiguration templates |
-| Dashboard | dashboard | Single UI for GNN result, topology diagnostics, assets, agent status and vulnerability register |
+| Dashboard | dashboard | Single UI for GNN result, topology diagnostics, assets, agent status, vulnerability register and detailed scan reports |
 | LAN topology collector | lan-collector profile | Existing ARP/Nmap/SNMP/HTTP-fingerprint collector, scheduled upload |
 | Host vulnerability agent | host-agent profile | Grype filesystem/package scan and secure report upload |
 
@@ -116,6 +116,67 @@ This optional profile mounts the host root filesystem read-only, uses host netwo
        python -m cve_researcher.agent --root /
 
 HTTPS is required for non-loopback agent uploads.
+
+# Scheduled scans
+
+All schedule values are expressed in seconds. Set a job interval to `0` to
+disable it, except Grype: its host-agent profile requires an interval of at
+least 60 seconds.
+
+| Variable | Job | Default |
+| --- | --- | ---: |
+| `NUCLEI_SCAN_INTERVAL_SECONDS` | Scheduled Nmap discovery + Nuclei checks | `0` (disabled) |
+| `GRYPE_SCAN_INTERVAL_SECONDS` | Local host package scan via Grype | `3600` |
+| `COLLECTOR_INTERVAL_SECONDS` | LAN host/topology discovery and upload | `900` |
+
+For example, to scan an authorized /24 network daily, scan the host hourly,
+and collect the LAN every 15 minutes:
+
+```dotenv
+CVE_ALLOWED_CIDRS=10.10.0.0/24
+NUCLEI_SCAN_INTERVAL_SECONDS=86400
+NUCLEI_SCAN_TARGET=10.10.0.0/24
+GRYPE_SCAN_INTERVAL_SECONDS=3600
+COLLECTOR_INTERVAL_SECONDS=900
+COLLECTOR_SUBNET=10.10.0.0/24
+```
+
+The Nuclei scheduler runs once immediately after startup, then follows the
+configured interval. It calls the existing authenticated
+`POST /api/v1/cve/network-scan` endpoint, so reports and findings are stored
+through the same path as manual scans. That endpoint performs Nmap host/service
+discovery first and then Nuclei checks on discovered HTTP(S) services; it is
+not a Nuclei-only run. The target must be within `CVE_ALLOWED_CIDRS`.
+Scheduled scans are disabled by default.
+
+Enable the optional LAN collector and host agent profiles:
+
+```bash
+docker compose --env-file .env up --build -d
+docker compose --env-file .env --profile collector up --build -d lan-collector
+docker compose --env-file .env --profile agent up --build -d host-agent
+```
+
+The Dashboard's **История сканирований** table has an **Открыть** action for each report. External scan details include Nuclei execution state, HTTP(S) target count, findings, warnings and Nmap-discovered services.\n\nCheck scheduler and worker logs:
+
+```bash
+docker compose logs -f scan-scheduler
+docker compose logs -f lan-collector
+docker compose logs -f host-agent
+```
+
+Changing intervals in `.env` requires recreating the corresponding containers.
+For example:
+
+```bash
+docker compose --env-file .env up -d --force-recreate scan-scheduler
+docker compose --env-file .env --profile collector up -d --force-recreate lan-collector
+docker compose --env-file .env --profile agent up -d --force-recreate host-agent
+```
+
+The Grype agent is currently a single-host profile; deploy one agent on each
+machine to inventory multiple hosts. The LAN collector is a separate process
+from the Grype agent.
 
 ### External vulnerability scan
 
