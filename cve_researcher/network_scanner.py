@@ -104,7 +104,110 @@ def _tcp_targets(hosts: list[dict[str, Any]]) -> list[str]:
             targets.add(f"{target_host}:{port}")
     return sorted(targets)
 
+def _build_http_scan_plan(
+    hosts: list[dict[str, Any]],
+    service_templates: dict[str, list[str]],
+    target_limit: int,
+) -> tuple[
+    dict[tuple[str, ...], list[str]],
+    dict[str, dict[str, Any]],
+    list[dict[str, str]],
+    int,
+]:
+    """Group HTTP endpoints by exact, reviewed template allowlists."""
+    candidates: dict[str, dict[str, Any]] = {}
+    skipped: dict[str, dict[str, str]] = {}
 
+    for host in hosts:
+        address = str(host.get("address") or "").strip()
+        if not address:
+            continue
+
+        url_host = f"[{address}]" if ":" in address else address
+
+        for service in host.get("services", []):
+            if str(service.get("protocol") or "tcp").lower() != "tcp":
+                continue
+
+            try:
+                port = int(service.get("port", 0))
+            except (TypeError, ValueError):
+                continue
+
+            name = str(service.get("name") or "").lower()
+
+            if "http" not in name and port not in HTTP_PORTS:
+                continue
+
+            if not 1 <= port <= 65535:
+                continue
+
+            scheme = (
+                "https"
+                if service.get("tunnel") == "ssl"
+                or port in {443, 8443, 9443}
+                else "http"
+            )
+
+            target = f"{scheme}://{url_host}:{port}"
+            profile = _http_service_profile(service)
+            template_paths = service_templates.get(profile, [])
+
+            if not template_paths:
+                skipped[target] = {
+                    "target": target,
+                    "service": str(service.get("name") or "unknown"),
+                    "profile": profile,
+                    "reason": "profile_not_configured",
+                }
+                continue
+
+            candidates[target] = {
+                "service_profile": profile,
+                "template_paths": list(template_paths),
+                "product": str(service.get("product") or ""),
+                "version": str(service.get("version") or ""),
+            }
+            skipped.pop(target, None)
+
+    ordered_targets = sorted(candidates)
+    selected_targets = ordered_targets[:target_limit]
+    truncated_count = max(0, len(ordered_targets) - len(selected_targets))
+
+    groups: dict[tuple[str, ...], list[str]] = {}
+    target_profiles: dict[str, dict[str, Any]] = {}
+
+    for target in selected_targets:
+        profile = candidates[target]
+        template_key = tuple(profile["template_paths"])
+
+        groups.setdefault(template_key, []).append(target)
+        target_profiles[target] = profile
+
+    return groups, target_profiles, list(skipped.values()), truncated_count
+
+def _http_service_profile(service: dict[str, Any]) -> str:
+    """Map Nmap HTTP fingerprint to a narrow HTTP Nuclei profile."""
+    name = str(service.get("name") or "").lower()
+    product = str(service.get("product") or "").lower()
+    extra = str(service.get("extra_info") or "").lower()
+    cpes = " ".join(service.get("cpes") or []).lower()
+
+    fingerprint = f"{name} {product} {extra} {cpes}"
+
+    if "nginx" in fingerprint:
+        return "nginx"
+
+    if "caddy" in fingerprint:
+        return "caddy"
+
+    if "microsoft httpapi" in fingerprint:
+        return "windows_httpapi"
+
+    if "lg smart tv" in fingerprint:
+        return "lg_smart_tv"
+
+    return "unknown_web"
 
 def _service_profile(service: dict[str, Any]) -> str | None:
     """Map Nmap's service fingerprint to a narrow, reviewed Nuclei profile."""
@@ -152,14 +255,16 @@ def _service_profile(service: dict[str, Any]) -> str | None:
     return None
 
 
-def _load_service_template_profiles() -> tuple[bool, dict[str, list[str]], list[str]]:
+def _load_service_template_profiles(
+        env_name: str = "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
+    ) -> tuple[bool, dict[str, list[str]], list[str]]:
     """Load exact YAML allowlists keyed by service profile.
 
     Paths may be absolute or relative to CVE_NUCLEI_TEMPLATES_DIR, but must
     resolve to files inside that templates directory. Directories are rejected
     so a profile can never silently expand to the full community template tree.
     """
-    raw = os.getenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", "").strip()
+    raw = os.getenv(env_name, "").strip()
     if not raw:
         return False, {}, []
 
@@ -167,10 +272,12 @@ def _load_service_template_profiles() -> tuple[bool, dict[str, list[str]], list[
         document = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError(
-            "CVE_NUCLEI_SERVICE_TEMPLATES_JSON must be a valid JSON object"
-        ) from exc
+            f"{env_name} must be a valid JSON object"
+        )
     if not isinstance(document, dict):
-        raise ValueError("CVE_NUCLEI_SERVICE_TEMPLATES_JSON must be a JSON object")
+        raise ValueError(
+            f"{env_name} must be a valid JSON object"
+        )
 
     templates_root = Path(os.path.expanduser(os.getenv(
         "CVE_NUCLEI_TEMPLATES_DIR",
@@ -412,6 +519,8 @@ def _run_nuclei_phase(
     timeout: int,
     network_template_paths: list[str] | None = None,
     network_template_tags: list[str] | None = None,
+    http_template_paths: list[str] | None = None,
+    http_severity: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, str | None]:
     """Run one isolated Nuclei phase and return findings, status and warning."""
     if not targets:
@@ -437,19 +546,32 @@ def _run_nuclei_phase(
             "-exclude-tags", "dos,intrusive,bruteforce,fuzz,headless",
         ]
         if phase == "http":
-            # Keep the existing conservative HTTP template selection unchanged.
-            command.extend([
-                "-severity", "medium,high,critical",
-                "-tags", "cve,misconfig",
-            ])
+            if http_template_paths is None:
+                # Legacy broad HTTP scan.
+                command.extend([
+                    "-severity", "medium,high,critical",
+                    "-tags", "cve,misconfig",
+                ])
+            else:
+                # Service-aware HTTP scan.
+                command.extend(["-type", "http"])
+
+                for template_path in http_template_paths:
+                    command.extend(["-t", template_path])
+
+                command.extend([
+                    "-severity",
+                    http_severity
+                    or "info,low,medium,high,critical,unknown",
+                ])
+
         else:
-            # Fail closed on network templates: protocol types alone select a very
-            # broad set. Use an explicit tag allowlist, optionally narrowed further by
-            # exact reviewed template files/directories.
             if network_template_tags:
                 command.extend(["-tags", ",".join(network_template_tags)])
+
             for template_path in network_template_paths or []:
                 command.extend(["-t", template_path])
+
             command.extend([
                 "-type", os.getenv("CVE_NUCLEI_NETWORK_TYPES", "tcp,ssl"),
                 "-severity", os.getenv(
@@ -489,32 +611,179 @@ def run_network_scan(target: str) -> dict[str, Any]:
         raise FileNotFoundError("nmap is not installed or CVE_NMAP_BIN is invalid")
 
     started_at = utc_now()
-    nmap_cmd = [
+
+    # Phase 1: discover responsive hosts before scanning their ports.
+    discovery_ports = os.getenv(
+        "CVE_NMAP_DISCOVERY_TCP_PORTS",
+        "22,80,443,445,5432,8000,8080",
+    ).strip()
+
+    if discovery_ports:
+        ports = [item.strip() for item in discovery_ports.split(",") if item.strip()]
+        if any(not item.isdigit() or not 1 <= int(item) <= 65535 for item in ports):
+            raise ValueError("CVE_NMAP_DISCOVERY_TCP_PORTS contains invalid TCP ports")
+        discovery_ports = ",".join(sorted(set(ports), key=int))
+
+    discovery_cmd = [
         nmap_bin,
         "-n",
-        "-Pn",
-        "-sT",
-        "-sV",
-        "--version-light",
+        "-sn",
+        "-PE",
         "-T3",
-        "--top-ports", os.getenv("CVE_NMAP_TOP_PORTS", "100"),
         "--max-retries", "1",
-        "--host-timeout", "5m",
-        "-oX", "-",
-        target_text,
     ]
-    nmap_result = _run(nmap_cmd, timeout=int(os.getenv("CVE_NMAP_TIMEOUT", "900")))
-    if nmap_result.returncode not in (0, 1):
-        message = (nmap_result.stderr or nmap_result.stdout or "Nmap failed")[-2000:]
-        raise RuntimeError(f"Nmap failed ({nmap_result.returncode}): {message}")
+    if discovery_ports:
+        discovery_cmd.extend([
+            f"-PS{discovery_ports}",
+            f"-PA{discovery_ports}",
+        ])
+    discovery_cmd.extend(["-oX", "-", target_text])
+
+    discovery_result = _run(
+        discovery_cmd,
+        timeout=int(os.getenv("CVE_NMAP_DISCOVERY_TIMEOUT", "120")),
+    )
+    if discovery_result.returncode not in (0, 1):
+        message = (
+            discovery_result.stderr or discovery_result.stdout or "Nmap discovery failed"
+        )[-2000:]
+        raise RuntimeError(
+            f"Nmap discovery failed ({discovery_result.returncode}): {message}"
+        )
+
     try:
-        hosts = parse_nmap_xml(nmap_result.stdout)
+        discovery_hosts = parse_nmap_xml(discovery_result.stdout)
     except ET.ParseError as exc:
-        raise RuntimeError("Nmap returned invalid XML output") from exc
+        raise RuntimeError("Nmap discovery returned invalid XML output") from exc
+
+    discovered_addresses: set[str] = set()
+    for host in discovery_hosts:
+        if str(host.get("status") or "").lower() != "up":
+            continue
+        try:
+            address = str(ipaddress.ip_address(host["address"]))
+        except (KeyError, ValueError):
+            continue
+        discovered_addresses.add(address)
+
+    discovered_addresses_list = sorted(discovered_addresses)
+    discovery_status = (
+        "completed" if discovered_addresses_list else "completed_no_hosts"
+    )
 
     warnings: list[str] = []
+
+    # Phase 2: scan services only on hosts confirmed by discovery.
+    hosts: list[dict[str, Any]] = []
+
+    if discovered_addresses_list:
+        nmap_cmd = [
+            nmap_bin,
+            "-n",
+            "-Pn",
+            "-sT",
+            "-sV",
+            "--version-light",
+            "-T3",
+            "--top-ports", os.getenv("CVE_NMAP_TOP_PORTS", "100"),
+            "--max-retries", "1",
+            "--host-timeout", "5m",
+            "-oX", "-",
+            *discovered_addresses_list,
+        ]
+
+        nmap_result = _run(
+            nmap_cmd,
+            timeout=int(os.getenv("CVE_NMAP_TIMEOUT", "900")),
+        )
+        if nmap_result.returncode not in (0, 1):
+            message = (nmap_result.stderr or nmap_result.stdout or "Nmap failed")[-2000:]
+            raise RuntimeError(f"Nmap failed ({nmap_result.returncode}): {message}")
+
+        try:
+            hosts = parse_nmap_xml(nmap_result.stdout)
+        except ET.ParseError as exc:
+            raise RuntimeError("Nmap returned invalid XML output") from exc
+
+        service_scan_status = "completed"
+    else:
+        service_scan_status = "skipped_no_hosts"
+        warnings.append(
+            "Nmap discovery found no active hosts; service and Nuclei scans were skipped"
+        )
+
     nuclei_bin = shutil.which(os.getenv("CVE_NUCLEI_BIN", "nuclei"))
-    http_targets = _http_targets(hosts)
+    discovered_http_targets = _http_targets(hosts)
+    http_targets = list(discovered_http_targets)
+
+    http_service_mode, http_service_template_profiles, missing_http_templates = (
+        _load_service_template_profiles(
+            "CVE_NUCLEI_HTTP_SERVICE_TEMPLATES_JSON"
+        )
+    )
+
+    for missing in missing_http_templates:
+        warnings.append(
+            f"Configured HTTP Nuclei service template is missing: {missing}"
+        )
+
+    http_groups: dict[tuple[str, ...], list[str]] = {}
+    http_target_profiles: dict[str, dict[str, Any]] = {}
+    skipped_http_targets: list[dict[str, str]] = []
+    truncated_http_targets = 0
+
+    http_template_paths: list[str] = []
+    http_template_tags = ["cve", "misconfig"]
+    http_severity = "medium,high,critical"
+
+    if http_service_mode:
+        if not discovered_http_targets:
+            http_status = "skipped_no_http_targets"
+
+        elif http_groups:
+            group_statuses: list[str] = []
+
+            for template_key, grouped_targets in sorted(http_groups.items()):
+                findings, status, warning = _run_nuclei_phase(
+                    nuclei_bin,
+                    grouped_targets,
+                    phase="http",
+                    timeout=nuclei_timeout,
+                    http_template_paths=list(template_key),
+                    http_severity=http_severity,
+                )
+
+                http_findings.extend(findings)
+                group_statuses.append(status)
+
+                if warning:
+                    warnings.append(warning)
+
+            http_status = _combine_nuclei_phase_statuses(group_statuses)
+
+        else:
+            http_status = "skipped_no_templates"
+            warnings.append(
+                "No discovered HTTP endpoint has a configured, existing "
+                "Nuclei HTTP service profile"
+            )
+
+    elif http_targets:
+        http_findings, http_status, warning = _run_nuclei_phase(
+            nuclei_bin,
+            http_targets,
+            phase="http",
+            timeout=nuclei_timeout,
+        )
+
+        if warning:
+            warnings.append(warning)
+
+    else:
+        http_status = "skipped_no_http_targets"
+        warnings.append(
+            "No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped"
+        )
     discovered_tcp_targets = _tcp_targets(hosts)
 
     try:
@@ -611,15 +880,56 @@ def run_network_scan(target: str) -> dict[str, Any]:
             "Nuclei executable is unavailable; HTTP and TCP/SSL template checks were skipped"
         )
     else:
-        if http_targets:
+        if http_service_mode:
+            if not discovered_http_targets:
+                http_status = "skipped_no_http_targets"
+            elif http_groups:
+                group_statuses: list[str] = []
+
+                for template_key, grouped_targets in sorted(http_groups.items()):
+                    findings, status, warning = _run_nuclei_phase(
+                        nuclei_bin,
+                        grouped_targets,
+                        phase="http",
+                        timeout=nuclei_timeout,
+                        http_template_paths=list(template_key),
+                        http_severity=http_severity,
+                    )
+
+                    http_findings.extend(findings)
+                    group_statuses.append(status)
+
+                    if warning:
+                        warnings.append(warning)
+
+                http_status = _combine_nuclei_phase_statuses(group_statuses)
+            else:
+                http_status = "skipped_no_templates"
+                warnings.append(
+                    "No discovered HTTP endpoint has a configured, existing "
+                    "Nuclei HTTP service profile"
+                )
+
+        elif http_targets:
             http_findings, http_status, warning = _run_nuclei_phase(
-                nuclei_bin, http_targets, phase="http", timeout=nuclei_timeout
+                nuclei_bin,
+                http_targets,
+                phase="http",
+                timeout=nuclei_timeout,
             )
             if warning:
                 warnings.append(warning)
+
         else:
             http_status = "skipped_no_http_targets"
-            warnings.append("No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped")
+            warnings.append(
+                "No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped"
+            )
+            if warning:
+                warnings.append(warning)
+            else:
+                http_status = "skipped_no_http_targets"
+                warnings.append("No HTTP(S) endpoints were discovered; HTTP Nuclei phase was skipped")
 
         if service_mode:
             if network_groups:
@@ -717,10 +1027,22 @@ def run_network_scan(target: str) -> dict[str, Any]:
             "nuclei_network_template_tags": network_template_tags,
             "nuclei_network_severity": network_severity,
             "nuclei_network_max_targets": network_target_limit,
+            "nuclei_http_service_mode": http_service_mode,
+            "nuclei_http_service_profiles": sorted({
+                str(profile.get("service_profile") or "")
+                for profile in http_target_profiles.values()
+                if profile.get("service_profile")
+            }),
+            "nuclei_http_template_paths": http_template_paths,
+            "nuclei_http_discovered_target_count": len(discovered_http_targets),
+            "nuclei_http_skipped_target_count": len(skipped_http_targets),
             "intrusive_templates_excluded": True,
+            "nmap_discovery_status": discovery_status,
+            "nmap_discovery_host_count": len(discovered_addresses_list),
+            "nmap_service_scan_status": service_scan_status,
         },
         "summary": {
-            "hosts_discovered": len(hosts),
+            "hosts_discovered": len(discovered_addresses_list),
             "open_services": sum(len(host["services"]) for host in hosts),
             "nuclei_targets": len(http_targets),
             "nuclei_http_targets": len(http_targets),
@@ -732,6 +1054,8 @@ def run_network_scan(target: str) -> dict[str, Any]:
             "nuclei_http_findings": len(http_findings),
             "nuclei_network_findings": len(network_findings),
             "nuclei_tcp_findings": len(network_findings),
+            "nuclei_http_discovered_targets": len(discovered_http_targets),
+            "nuclei_http_skipped_targets": len(skipped_http_targets),
         },
         "hosts": hosts,
         "findings": nuclei_findings,
@@ -739,8 +1063,19 @@ def run_network_scan(target: str) -> dict[str, Any]:
             "http": {
                 "status": http_status,
                 "targets": http_targets,
-                "tags": ["cve", "misconfig"],
-                "severity": "medium,high,critical",
+                "discovered_targets": discovered_http_targets,
+                "tags": http_template_tags,
+                "severity": http_severity,
+                "template_paths": http_template_paths,
+                "target_profiles": http_target_profiles,
+                "service_mode": http_service_mode,
+                "skipped_targets": skipped_http_targets,
+            },
+            "discovery": {
+                "status": discovery_status,
+                "target": target_text,
+                "targets": discovered_addresses_list,
+                "tcp_probe_ports": discovery_ports.split(",") if discovery_ports else [],
             },
             "network": {
                 "status": network_status,
