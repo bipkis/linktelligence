@@ -86,7 +86,8 @@ def classify_nuclei_finding(
     normalized_severity = str(severity or "unknown").strip().lower()
 
     if (
-        any(CVE_RE.fullmatch(str(value).strip()) for value in cve_ids)
+        CVE_RE.fullmatch(template)
+        or any(CVE_RE.fullmatch(str(value).strip()) for value in cve_ids)
         or normalized_tags & VULNERABILITY_TAGS
     ):
         return "vulnerability"

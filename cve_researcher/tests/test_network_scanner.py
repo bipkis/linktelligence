@@ -37,6 +37,260 @@ def test_target_cidr_allowlist(monkeypatch):
     network = validate_scan_target("10.20.0.12")
     assert str(network) == "10.20.0.12/32"
 
+def test_http_service_profile_maps_known_products():
+    from cve_researcher.network_scanner import _http_service_profile
+
+    assert _http_service_profile({
+        "name": "http",
+        "product": "nginx",
+        "cpes": ["cpe:/a:igor_sysoev:nginx"],
+    }) == "nginx"
+
+    assert _http_service_profile({
+        "name": "http",
+        "product": "Caddy httpd",
+    }) == "caddy"
+
+    assert _http_service_profile({
+        "name": "http",
+        "product": "Microsoft HTTPAPI httpd",
+        "cpes": ["cpe:/o:microsoft:windows"],
+    }) == "windows_httpapi"
+
+    assert _http_service_profile({
+        "name": "http",
+        "product": "LG smart TV http service",
+    }) == "lg_smart_tv"
+
+    assert _http_service_profile({
+        "name": "http",
+        "product": "",
+    }) == "unknown_web"
+
+def test_http_scan_plan_groups_targets_by_exact_templates():
+    from cve_researcher.network_scanner import _build_http_scan_plan
+
+    hosts = [
+        {
+            "address": "192.0.2.10",
+            "services": [
+                {
+                    "port": 80,
+                    "protocol": "tcp",
+                    "name": "http",
+                    "product": "nginx",
+                    "tunnel": "",
+                }
+            ],
+        },
+        {
+            "address": "192.0.2.11",
+            "services": [
+                {
+                    "port": 443,
+                    "protocol": "tcp",
+                    "name": "http",
+                    "product": "Caddy httpd",
+                    "tunnel": "ssl",
+                }
+            ],
+        },
+    ]
+
+    templates = {
+        "nginx": ["/templates/tech-detect.yaml", "/templates/nginx-version.yaml"],
+        "caddy": ["/templates/tech-detect.yaml"],
+    }
+
+    groups, profiles, skipped, truncated = _build_http_scan_plan(
+        hosts, templates, 128
+    )
+
+    assert set(profiles) == {
+        "http://192.0.2.10:80",
+        "https://192.0.2.11:443",
+    }
+    assert len(groups) == 2
+    assert skipped == []
+    assert truncated == 0
+    assert profiles["http://192.0.2.10:80"]["service_profile"] == "nginx"
+    assert profiles["https://192.0.2.11:443"]["service_profile"] == "caddy"
+
+
+def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    monkeypatch.setenv("CVE_ALLOWED_CIDRS", "192.0.2.0/24")
+    monkeypatch.setenv("CVE_NUCLEI_TEMPLATES_DIR", str(tmp_path))
+    monkeypatch.setenv("CVE_NUCLEI_HTTP_MAX_TARGETS", "128")
+    monkeypatch.setenv(
+        "CVE_NUCLEI_HTTP_SERVICE_TEMPLATES_JSON",
+        json.dumps({
+            "nginx": [
+                "http/technologies/tech-detect.yaml",
+                "http/technologies/nginx/nginx-version.yaml",
+                "http/misconfiguration/nginx/nginx-status.yaml",
+            ],
+            "caddy": ["http/technologies/tech-detect.yaml"],
+        }),
+    )
+    monkeypatch.setenv(
+        "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
+        json.dumps({
+            "ssh": ["network/detection/openssh-detect.yaml"],
+        }),
+    )
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TAGS", "")
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TEMPLATES", "")
+    monkeypatch.setattr(
+        "cve_researcher.network_scanner.shutil.which",
+        lambda name: f"/usr/bin/{name}",
+    )
+
+    template_paths = [
+        "http/technologies/tech-detect.yaml",
+        "http/technologies/nginx/nginx-version.yaml",
+        "http/misconfiguration/nginx/nginx-status.yaml",
+        "network/detection/openssh-detect.yaml",
+    ]
+    for relative_path in template_paths:
+        template = tmp_path / relative_path
+        template.parent.mkdir(parents=True, exist_ok=True)
+        template.write_text("id: test-template\\n", encoding="utf-8")
+
+    nmap_xml = """<?xml version="1.0"?>
+    <nmaprun>
+      <host>
+        <status state="up"/>
+        <address addr="192.0.2.10" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="22"><state state="open"/>
+            <service name="ssh" product="OpenSSH"/>
+          </port>
+          <port protocol="tcp" portid="80"><state state="open"/>
+            <service name="http" product="nginx"/>
+          </port>
+        </ports>
+      </host>
+      <host>
+        <status state="up"/>
+        <address addr="192.0.2.11" addrtype="ipv4"/>
+        <ports>
+          <port protocol="tcp" portid="443"><state state="open"/>
+            <service name="https" product="Caddy httpd" tunnel="ssl"/>
+          </port>
+        </ports>
+      </host>
+    </nmaprun>"""
+
+    commands = []
+    nuclei_runs = []
+
+    def fake_run(command, timeout):
+        commands.append(command)
+        if command[0].endswith("nmap"):
+            return subprocess.CompletedProcess(command, 0, nmap_xml, "")
+
+        target_file = command[command.index("-list") + 1]
+        targets = Path(target_file).read_text(encoding="utf-8").splitlines()
+        nuclei_runs.append((command, targets))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
+
+    report = run_network_scan("192.0.2.0/24")
+
+    http_runs = [
+        (command, targets)
+        for command, targets in nuclei_runs
+        if command[command.index("-type") + 1] == "http"
+    ]
+    tcp_runs = [
+        (command, targets)
+        for command, targets in nuclei_runs
+        if command[command.index("-type") + 1] == "tcp,ssl"
+    ]
+
+    assert len(http_runs) == 2
+    assert len(tcp_runs) == 1
+    assert {
+        target
+        for _, targets in http_runs
+        for target in targets
+    } == {
+        "http://192.0.2.10:80",
+        "https://192.0.2.11:443",
+    }
+
+    nginx_command = next(
+        command for command, targets in http_runs
+        if "http://192.0.2.10:80" in targets
+    )
+    nginx_templates = {
+        nginx_command[index + 1]
+        for index, value in enumerate(nginx_command[:-1])
+        if value == "-t"
+    }
+    assert nginx_templates == {
+        str(tmp_path / "http/technologies/tech-detect.yaml"),
+        str(tmp_path / "http/technologies/nginx/nginx-version.yaml"),
+        str(tmp_path / "http/misconfiguration/nginx/nginx-status.yaml"),
+    }
+
+    tcp_command, tcp_targets = tcp_runs[0]
+    assert tcp_targets == ["192.0.2.10:22"]
+    assert tcp_command[tcp_command.index("-t") + 1] == str(
+        tmp_path / "network/detection/openssh-detect.yaml"
+    )
+
+    assert report["scanner"]["nuclei_http_service_mode"] is True
+    assert report["scanner"]["nuclei_http_service_profiles"] == ["caddy", "nginx"]
+    assert report["scanner"]["nuclei_http_target_count"] == 2
+    assert report["scanner"]["nuclei_http_status"] == "completed"
+    assert report["scanner"]["nuclei_network_service_mode"] is True
+    assert report["scanner"]["nuclei_network_status"] == "completed"
+    assert report["scanner"]["nuclei_network_target_count"] == 1
+    assert report["scan_coverage"]["http"]["target_profiles"][
+        "http://192.0.2.10:80"
+    ]["service_profile"] == "nginx"
+    assert report["scan_coverage"]["http"]["target_profiles"][
+        "https://192.0.2.11:443"
+    ]["service_profile"] == "caddy"
+    assert report["scan_coverage"]["http"]["discovered_targets"] == [
+        "http://192.0.2.10:80",
+        "https://192.0.2.11:443",
+    ]
+
+
+def test_network_scan_skips_service_scan_when_discovery_finds_no_hosts(monkeypatch):
+    monkeypatch.delenv("CVE_NUCLEI_HTTP_SERVICE_TEMPLATES_JSON", raising=False)
+    monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
+    monkeypatch.setenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", "{}")
+    monkeypatch.setattr(
+        "cve_researcher.network_scanner.shutil.which",
+        lambda name: f"/usr/bin/{name}",
+    )
+
+    commands = []
+
+    def fake_run(command, timeout):
+        commands.append(command)
+        return subprocess.CompletedProcess(
+            command, 0, "<nmaprun></nmaprun>", ""
+        )
+
+    monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
+
+    report = run_network_scan("10.20.0.15")
+
+    assert len(commands) == 1
+    assert "-sn" in commands[0]
+    assert report["scanner"]["nmap_discovery_status"] == "completed_no_hosts"
+    assert report["scanner"]["nmap_service_scan_status"] == "skipped_no_hosts"
+    assert report["summary"]["hosts_discovered"] == 0
+    assert report["hosts"] == []
 
 def test_parse_nmap_xml_only_open_services():
     xml = """<?xml version="1.0"?>
@@ -191,6 +445,10 @@ def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
         "CVE_NUCLEI_NETWORK_TEMPLATES",
         "/approved/extra-template.yaml",
     )
+    monkeypatch.delenv(
+        "CVE_NUCLEI_HTTP_SERVICE_TEMPLATES_JSON",
+        raising=False,
+    )
     monkeypatch.setattr(
         "cve_researcher.network_scanner.shutil.which",
         lambda name: f"/usr/bin/{name}",
@@ -266,6 +524,7 @@ def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
 
 
 def test_network_nuclei_is_skipped_when_template_allowlist_is_empty(monkeypatch):
+    monkeypatch.delenv("CVE_NUCLEI_HTTP_SERVICE_TEMPLATES_JSON", raising=False)
     monkeypatch.delenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", raising=False)
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_TEMPLATES", "")
@@ -369,11 +628,16 @@ def test_service_profile_maps_known_nmap_services():
     assert _service_profile({"name": "ssh", "port": 22}) == "ssh"
     assert _service_profile({"name": "postgresql", "port": 5432}) == "postgresql"
     assert _service_profile({"name": "redis", "port": 6379}) == "redis"
+    assert _service_profile({"name": "microsoft-ds", "port": 445}) == "smb"
+    assert _service_profile({"name": "netbios-ssn", "port": 139}) is None
+    assert _service_profile({"name": "ms-wbt-server", "port": 3389}) == "rdp"
+    assert _service_profile({"name": "telnet", "port": 23}) == "telnet"
     assert _service_profile({"name": "http", "port": 8080}) is None
     assert _service_profile({"name": "unknown", "port": 49152}) is None
 
 
 def test_network_scan_uses_only_service_matched_template_profiles(tmp_path, monkeypatch):
+    monkeypatch.delenv("CVE_NUCLEI_HTTP_SERVICE_TEMPLATES_JSON", raising=False)
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "192.0.2.10/32")
     monkeypatch.setenv("CVE_NUCLEI_TEMPLATES_DIR", str(tmp_path))
     monkeypatch.setenv(
@@ -477,3 +741,40 @@ def test_service_template_profiles_reject_paths_outside_templates_root(tmp_path,
 
     with pytest.raises(ValueError, match="must stay inside"):
         _load_service_template_profiles()
+
+
+def test_network_nuclei_phase_supports_javascript_protocol(monkeypatch):
+    from cve_researcher.network_scanner import _run_nuclei_phase
+
+    monkeypatch.setenv(
+        "CVE_NUCLEI_NETWORK_TYPES",
+        "tcp,ssl,javascript",
+    )
+    captured = {}
+
+    def fake_run(command, timeout):
+        captured["command"] = command
+        captured["timeout"] = timeout
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
+
+    findings, status, warning = _run_nuclei_phase(
+        "/usr/bin/nuclei",
+        ["192.0.2.10:445"],
+        phase="network",
+        timeout=30,
+        network_template_paths=[
+            "/templates/smb-version-detect.yaml",
+            "/templates/smb-v1-supported.yaml",
+        ],
+        network_template_tags=[],
+    )
+
+    command = captured["command"]
+    assert command[command.index("-type") + 1] == "tcp,ssl,javascript"
+    assert command.count("-t") == 2
+    assert status == "completed"
+    assert findings == []
+    assert warning is None
+
