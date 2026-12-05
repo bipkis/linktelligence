@@ -628,6 +628,10 @@ def test_service_profile_maps_known_nmap_services():
     assert _service_profile({"name": "ssh", "port": 22}) == "ssh"
     assert _service_profile({"name": "postgresql", "port": 5432}) == "postgresql"
     assert _service_profile({"name": "redis", "port": 6379}) == "redis"
+    assert _service_profile({"name": "microsoft-ds", "port": 445}) == "smb"
+    assert _service_profile({"name": "netbios-ssn", "port": 139}) is None
+    assert _service_profile({"name": "ms-wbt-server", "port": 3389}) == "rdp"
+    assert _service_profile({"name": "telnet", "port": 23}) == "telnet"
     assert _service_profile({"name": "http", "port": 8080}) is None
     assert _service_profile({"name": "unknown", "port": 49152}) is None
 
@@ -737,3 +741,40 @@ def test_service_template_profiles_reject_paths_outside_templates_root(tmp_path,
 
     with pytest.raises(ValueError, match="must stay inside"):
         _load_service_template_profiles()
+
+
+def test_network_nuclei_phase_supports_javascript_protocol(monkeypatch):
+    from cve_researcher.network_scanner import _run_nuclei_phase
+
+    monkeypatch.setenv(
+        "CVE_NUCLEI_NETWORK_TYPES",
+        "tcp,ssl,javascript",
+    )
+    captured = {}
+
+    def fake_run(command, timeout):
+        captured["command"] = command
+        captured["timeout"] = timeout
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
+
+    findings, status, warning = _run_nuclei_phase(
+        "/usr/bin/nuclei",
+        ["192.0.2.10:445"],
+        phase="network",
+        timeout=30,
+        network_template_paths=[
+            "/templates/smb-version-detect.yaml",
+            "/templates/smb-v1-supported.yaml",
+        ],
+        network_template_tags=[],
+    )
+
+    command = captured["command"]
+    assert command[command.index("-type") + 1] == "tcp,ssl,javascript"
+    assert command.count("-t") == 2
+    assert status == "completed"
+    assert findings == []
+    assert warning is None
+
