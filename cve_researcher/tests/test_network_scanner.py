@@ -122,7 +122,7 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
 ):
     from pathlib import Path
 
-    monkeypatch.setenv("CVE_ALLOWED_CIDRS", "192.0.2.10/32")
+    monkeypatch.setenv("CVE_ALLOWED_CIDRS", "192.0.2.0/24")
     monkeypatch.setenv("CVE_NUCLEI_TEMPLATES_DIR", str(tmp_path))
     monkeypatch.setenv("CVE_NUCLEI_HTTP_MAX_TARGETS", "128")
     monkeypatch.setenv(
@@ -136,9 +136,14 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
             "caddy": ["http/technologies/tech-detect.yaml"],
         }),
     )
+    monkeypatch.setenv(
+        "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
+        json.dumps({
+            "ssh": ["network/detection/openssh-detect.yaml"],
+        }),
+    )
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_TAGS", "")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_TEMPLATES", "")
-    monkeypatch.delenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", raising=False)
     monkeypatch.setattr(
         "cve_researcher.network_scanner.shutil.which",
         lambda name: f"/usr/bin/{name}",
@@ -148,6 +153,7 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
         "http/technologies/tech-detect.yaml",
         "http/technologies/nginx/nginx-version.yaml",
         "http/misconfiguration/nginx/nginx-status.yaml",
+        "network/detection/openssh-detect.yaml",
     ]
     for relative_path in template_paths:
         template = tmp_path / relative_path
@@ -160,6 +166,9 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
         <status state="up"/>
         <address addr="192.0.2.10" addrtype="ipv4"/>
         <ports>
+          <port protocol="tcp" portid="22"><state state="open"/>
+            <service name="ssh" product="OpenSSH"/>
+          </port>
           <port protocol="tcp" portid="80"><state state="open"/>
             <service name="http" product="nginx"/>
           </port>
@@ -191,16 +200,24 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
 
     monkeypatch.setattr("cve_researcher.network_scanner._run", fake_run)
 
-    report = run_network_scan("192.0.2.10")
+    report = run_network_scan("192.0.2.0/24")
 
-    assert len(nuclei_runs) == 2
-    assert all(
-        command[command.index("-type") + 1] == "http"
-        for command, _ in nuclei_runs
-    )
+    http_runs = [
+        (command, targets)
+        for command, targets in nuclei_runs
+        if command[command.index("-type") + 1] == "http"
+    ]
+    tcp_runs = [
+        (command, targets)
+        for command, targets in nuclei_runs
+        if command[command.index("-type") + 1] == "tcp,ssl"
+    ]
+
+    assert len(http_runs) == 2
+    assert len(tcp_runs) == 1
     assert {
         target
-        for _, targets in nuclei_runs
+        for _, targets in http_runs
         for target in targets
     } == {
         "http://192.0.2.10:80",
@@ -208,12 +225,12 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
     }
 
     nginx_command = next(
-        command for command, targets in nuclei_runs
+        command for command, targets in http_runs
         if "http://192.0.2.10:80" in targets
     )
     nginx_templates = {
         command[index + 1]
-        for index, value in enumerate(command[:-1])
+        for index, value in enumerate(nginx_command[:-1])
         if value == "-t"
     }
     assert nginx_templates == {
@@ -222,11 +239,19 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
         str(tmp_path / "http/misconfiguration/nginx/nginx-status.yaml"),
     }
 
+    tcp_command, tcp_targets = tcp_runs[0]
+    assert tcp_targets == ["192.0.2.10:22"]
+    assert tcp_command[tcp_command.index("-t") + 1] == str(
+        tmp_path / "network/detection/openssh-detect.yaml"
+    )
+
     assert report["scanner"]["nuclei_http_service_mode"] is True
     assert report["scanner"]["nuclei_http_service_profiles"] == ["caddy", "nginx"]
     assert report["scanner"]["nuclei_http_target_count"] == 2
     assert report["scanner"]["nuclei_http_status"] == "completed"
-    assert report["scanner"]["nuclei_network_status"] == "skipped_no_templates"
+    assert report["scanner"]["nuclei_network_service_mode"] is True
+    assert report["scanner"]["nuclei_network_status"] == "completed"
+    assert report["scanner"]["nuclei_network_target_count"] == 1
     assert report["scan_coverage"]["http"]["target_profiles"][
         "http://192.0.2.10:80"
     ]["service_profile"] == "nginx"
