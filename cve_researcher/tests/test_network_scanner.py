@@ -229,7 +229,7 @@ def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
         if "http://192.0.2.10:80" in targets
     )
     nginx_templates = {
-        command[index + 1]
+        nginx_command[index + 1]
         for index, value in enumerate(nginx_command[:-1])
         if value == "-t"
     }
