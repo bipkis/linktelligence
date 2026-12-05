@@ -257,7 +257,7 @@ def _service_profile(service: dict[str, Any]) -> str | None:
 
 def _load_service_template_profiles(
     env_name: str = "CVE_NUCLEI_SERVICE_TEMPLATES_JSON",
-    ) -> tuple[bool, dict[str, list[str]], list[str]]:
+) -> tuple[bool, dict[str, list[str]], list[str]]:
     """Load exact YAML allowlists keyed by service profile.
 
     Paths may be absolute or relative to CVE_NUCLEI_TEMPLATES_DIR, but must
