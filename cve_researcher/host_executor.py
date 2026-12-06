@@ -439,10 +439,12 @@ def parse_apt_simulation(
                 continue
             if not current:
                 action = "install"
+                reasons.append(f"APT proposed installing a new package: {package}")
             elif _compare_versions(dpkg, current, "lt", new_version, timeout):
                 action = "upgrade"
             elif _compare_versions(dpkg, current, "gt", new_version, timeout):
                 action = "downgrade"
+                reasons.append(f"APT proposed downgrading {package}")
             else:
                 action = "unknown"
                 reasons.append(f"APT proposed a non-increasing version for {package}")

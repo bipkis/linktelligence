@@ -58,7 +58,7 @@ else:
         bin_dir / "dpkg-query",
         """
 import sys
-print("ii \\t1.0-1\\tamd64")
+print("ii \t1.0-1\tamd64")
 """,
     )
     apt_cache = _executable(
