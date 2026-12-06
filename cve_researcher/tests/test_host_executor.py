@@ -409,7 +409,11 @@ else:
 def test_host_executor_rejects_unsupported_host_before_claiming(tmp_path):
     simulator, _, machine_id_path = _fake_host(tmp_path)
     simulator.os_release_path.write_text(
-        'ID=debian\\nVERSION_ID="12"\\nVERSION_CODENAME=bookworm\\n',
+        "\n".join([
+            "ID=debian",
+            'VERSION_ID="12"',
+            "VERSION_CODENAME=bookworm",
+        ]) + "\n",
         encoding="utf-8",
     )
 
@@ -438,7 +442,7 @@ def test_host_executor_rejects_unsupported_host_before_claiming(tmp_path):
 def test_parser_caps_transaction_entries(tmp_path):
     simulator, _, _ = _fake_host(tmp_path)
     output = "".join(
-        f"Inst pkg{index} [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
+        f"Inst pkg{index} [1.0-1] (2.0-1 Debian:testing [amd64])\n"
         for index in range(101)
     )
     transaction, reasons = parse_apt_simulation(
