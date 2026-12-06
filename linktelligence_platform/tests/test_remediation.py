@@ -505,3 +505,76 @@ def test_apt_candidate_is_not_used_when_purl_architecture_differs(tmp_path, monk
     assert assessment["apt_identity_verified"] is False
     assert assessment["apt_candidate_version"] == ""
     assert plan["items"][0]["proposed_operation"] == "manual_review"
+
+
+def test_apt_candidate_below_grype_fixed_version_requires_manual_review(
+    tmp_path, monkeypatch
+):
+    db = tmp_path / "remediation-candidate-below-fixed.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    installed_version = "7:7.1.5-0+deb13u1"
+    candidate_version = "7:7.1.6-0+deb13u1"
+    fixed_version = "7:7.1.8-0+deb13u1"
+
+    asset_key = record_agent_report("apt-candidate-below-fixed", {
+        "hostname": "debian-host",
+        "machine_id": "debian-candidate-below-fixed-machine",
+        "ip_addresses": ["192.0.2.54"],
+        "os_name": "Debian GNU/Linux",
+        "os_version": "13",
+        "os_id": "debian",
+        "os_codename": "trixie",
+        "architecture": "amd64",
+        "apt_policy": {
+            "status": "checked",
+            "architecture": "amd64",
+            "checked_at": "2026-12-06T00:00:00+00:00",
+            "packages": {
+                "libavcodec61": {
+                    "installed_version": installed_version,
+                    "candidate_version": candidate_version,
+                    "status": "candidate_available",
+                }
+            },
+        },
+        "findings": [{
+            "vulnerability_id": "CVE-2026-75143",
+            "severity": "Critical",
+            "package": "libavcodec61",
+            "package_type": "deb",
+            "purl": (
+                "pkg:deb/debian/libavcodec61@"
+                "7:7.1.5-0+deb13u1?arch=amd64"
+            ),
+            "installed_version": installed_version,
+            "fixed_versions": [fixed_version],
+            "fix_state": "fixed",
+        }],
+    })
+    findings, total = list_findings_page(
+        asset_key=asset_key, source="grype", status="open"
+    )
+    assert total == 1
+
+    plan = create_draft_plan(asset_key, [findings[0]["finding_key"]])
+    item = plan["items"][0]
+    assessment = item["vulnerabilities"][0]["remediation"]
+
+    assert assessment["apt_identity_verified"] is True
+    assert assessment["apt_installed_version"] == installed_version
+    assert assessment["apt_candidate_version"] == candidate_version
+    assert assessment["grype_fixed_versions"] == [fixed_version]
+    assert assessment["status"] == "unknown"
+    assert "older than every Grype-reported fixed version" in assessment["reason"]
+
+    assert item["apt_identity_verified"] is True
+    assert item["apt_candidate_version"] == candidate_version
+    assert item["remediation_status"] == "unknown"
+    assert item["proposed_operation"] == "manual_review"
+    assert plan["summary"]["fix_available"] == 0
+    assert plan["summary"]["unknown"] == 1
+    assert plan["summary"]["apt_upgrade_candidates"] == 0
+    assert plan["summary"]["manual_review"] == 1
+    assert plan["execution_enabled"] is False
