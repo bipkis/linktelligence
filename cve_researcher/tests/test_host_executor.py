@@ -475,11 +475,15 @@ def test_host_executor_submits_native_simulation_result(tmp_path):
 
         def claim(self, machine_id):
             return {
+                "job_id": "11111111-1111-4111-8111-111111111111",
                 "simulation_id": "11111111-1111-4111-8111-111111111111",
+                "asset_key": _request()["asset_key"],
                 "machine_id": machine_id,
+                "simulation_mode": "mock",
                 "executor_mode": "apt_simulation",
                 "execution_enabled": False,
                 "plan_digest": "a" * 64,
+                "status": "running",
                 "request": {
                     **_request(),
                     "executor_mode": "apt_simulation",

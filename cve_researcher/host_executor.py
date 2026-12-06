@@ -96,9 +96,16 @@ class CommandResult:
 
 
 def _validate_server_url(value: str) -> str:
-    parsed = urllib.parse.urlsplit(str(value or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlsplit(str(value or "").strip())
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ExecutorError("server_url is malformed") from exc
+    if parsed.scheme not in {"http", "https"} or not hostname:
         raise ExecutorError("server_url must be an absolute HTTP(S) URL")
+    if port == 0:
+        raise ExecutorError("server_url port must be between 1 and 65535")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ExecutorError("server_url must not contain credentials, query or fragment")
     if parsed.path not in {"", "/"}:
@@ -117,7 +124,12 @@ def _validate_server_url(value: str) -> str:
 
 def load_config(path: str | Path) -> ExecutorConfig:
     config_path = Path(path)
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(config_path, flags)
     except OSError as exc:
@@ -159,7 +171,7 @@ def load_config(path: str | Path) -> ExecutorConfig:
 
     try:
         raw = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ExecutorError(f"Cannot parse executor config: {exc}") from exc
     if not isinstance(raw, dict):
         raise ExecutorError("Executor config must be a JSON object")
@@ -856,12 +868,22 @@ class HostExecutor:
         simulation_id = str(job.get("simulation_id") or "")
         plan_digest = str(job.get("plan_digest") or "")
         request = job.get("request")
-        if not re.fullmatch(r"[0-9a-f-]{36}", simulation_id):
+        if not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            simulation_id,
+        ):
             raise ExecutorAPIError(0, "Claimed job has an invalid simulation ID")
+        if job.get("job_id") != simulation_id or job.get("status") != "running":
+            raise ExecutorAPIError(0, "Claimed job envelope is inconsistent")
         if not re.fullmatch(r"[0-9a-f]{64}", plan_digest):
             raise ExecutorAPIError(0, "Claimed job has an invalid plan digest")
-        if not isinstance(request, dict) or request.get("machine_id") != machine_id:
-            raise ExecutorAPIError(0, "Claimed job request is not bound to this machine")
+        if (
+            not isinstance(request, dict)
+            or request.get("machine_id") != machine_id
+            or request.get("asset_key") != job.get("asset_key")
+            or request.get("executor_mode") != "apt_simulation"
+        ):
+            raise ExecutorAPIError(0, "Claimed job request is not bound to this host and executor mode")
 
         result = self.simulator.simulate(request, machine_id)
         response = self.api.submit(
