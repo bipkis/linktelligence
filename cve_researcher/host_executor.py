@@ -1,0 +1,793 @@
+"""Native, simulation-only host executor for Debian 13 amd64.
+
+This worker has no installation or package-writing code path. It reads local
+package state and invokes apt-get exclusively with simulation mode enabled.
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import logging
+import os
+import re
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+
+LOG = logging.getLogger("linktelligence.host_executor")
+MAX_HTTP_RESPONSE_BYTES = 1_000_000
+MAX_COMMAND_OUTPUT_BYTES = 4_000_000
+MAX_PACKAGES_PER_JOB = 100
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
+DEFAULT_APT_LIST_MAX_AGE_SECONDS = 7 * 86400
+
+PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$")
+VERSION_RE = re.compile(r"^[0-9A-Za-z.+:~_-]+$")
+INST_RE = re.compile(r"^Inst\s+(\S+)(?:\s+\[([^\]]+)\])?\s+\((\S+)")
+REMV_RE = re.compile(r"^(?:Remv|Purg)\s+(\S+)(?:\s+\[([^\]]+)\])?")
+
+
+class ExecutorError(RuntimeError):
+    """Base error for a local executor failure."""
+
+
+class ExecutorBlocked(ExecutorError):
+    """The host or proposed transaction does not satisfy execution policy."""
+
+
+class ExecutorCommandError(ExecutorError):
+    """A fixed local inspection/simulation command failed."""
+
+
+class ExecutorAPIError(ExecutorError):
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class CommandPaths:
+    dpkg: str = "/usr/bin/dpkg"
+    dpkg_query: str = "/usr/bin/dpkg-query"
+    apt_cache: str = "/usr/bin/apt-cache"
+    apt_mark: str = "/usr/bin/apt-mark"
+    apt_get: str = "/usr/bin/apt-get"
+
+
+@dataclass(frozen=True)
+class ExecutorConfig:
+    server_url: str
+    token: str
+    poll_interval_seconds: float = 15.0
+    request_timeout_seconds: float = 15.0
+    command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS
+    apt_list_max_age_seconds: int = DEFAULT_APT_LIST_MAX_AGE_SECONDS
+
+
+@dataclass
+class SimulationResult:
+    result_status: str
+    transaction: list[dict[str, str]] = field(default_factory=list)
+    blocked_reasons: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    output: str
+
+
+def _validate_server_url(value: str) -> str:
+    parsed = urllib.parse.urlsplit(str(value or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ExecutorError("server_url must be an absolute HTTP(S) URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ExecutorError("server_url must not contain credentials, query or fragment")
+    if parsed.path not in {"", "/"}:
+        raise ExecutorError("server_url must be the API origin without a path prefix")
+    if parsed.scheme == "http":
+        hostname = parsed.hostname.lower()
+        loopback = hostname == "localhost"
+        try:
+            loopback = loopback or ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            pass
+        if not loopback:
+            raise ExecutorError("Plain HTTP is allowed only for a loopback API address")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def load_config(path: str | Path) -> ExecutorConfig:
+    config_path = Path(path)
+    try:
+        info = config_path.stat()
+    except OSError as exc:
+        raise ExecutorError(f"Cannot stat executor config: {exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ExecutorError("Executor config must be a regular file")
+    if os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077:
+        raise ExecutorError("Executor config permissions must be 0600 or stricter")
+
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ExecutorError(f"Cannot read executor config: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ExecutorError("Executor config must be a JSON object")
+    allowed = {
+        "server_url",
+        "token",
+        "poll_interval_seconds",
+        "request_timeout_seconds",
+        "command_timeout_seconds",
+        "apt_list_max_age_seconds",
+    }
+    unexpected = set(raw) - allowed
+    if unexpected:
+        raise ExecutorError(f"Unexpected executor config field(s): {sorted(unexpected)}")
+
+    token = str(raw.get("token") or "")
+    if len(token) < 32 or len(token) > 256:
+        raise ExecutorError("Executor token has an invalid length")
+    try:
+        poll_interval = float(raw.get("poll_interval_seconds", 15))
+        request_timeout = float(raw.get("request_timeout_seconds", 15))
+        command_timeout = int(raw.get("command_timeout_seconds", DEFAULT_COMMAND_TIMEOUT_SECONDS))
+        apt_list_age = int(raw.get("apt_list_max_age_seconds", DEFAULT_APT_LIST_MAX_AGE_SECONDS))
+    except (TypeError, ValueError) as exc:
+        raise ExecutorError("Executor timeout settings must be numeric") from exc
+    if not 2 <= poll_interval <= 300:
+        raise ExecutorError("poll_interval_seconds must be between 2 and 300")
+    if not 3 <= request_timeout <= 120:
+        raise ExecutorError("request_timeout_seconds must be between 3 and 120")
+    if not 10 <= command_timeout <= 1800:
+        raise ExecutorError("command_timeout_seconds must be between 10 and 1800")
+    if not 60 <= apt_list_age <= 30 * 86400:
+        raise ExecutorError("apt_list_max_age_seconds must be between 60 and 2592000")
+
+    return ExecutorConfig(
+        server_url=_validate_server_url(str(raw.get("server_url") or "")),
+        token=token,
+        poll_interval_seconds=poll_interval,
+        request_timeout_seconds=request_timeout,
+        command_timeout_seconds=command_timeout,
+        apt_list_max_age_seconds=apt_list_age,
+    )
+
+
+def read_machine_id(path: str | Path = "/etc/machine-id") -> str:
+    try:
+        value = Path(path).read_text(encoding="ascii").strip().lower()
+    except OSError as exc:
+        raise ExecutorBlocked(f"Cannot read local machine-id: {exc}") from exc
+    if not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise ExecutorBlocked("Local /etc/machine-id is missing or malformed")
+    return value
+
+
+def read_os_release(path: str | Path = "/etc/os-release") -> dict[str, str]:
+    result: dict[str, str] = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ExecutorBlocked(f"Cannot read /etc/os-release: {exc}") from exc
+    for line in lines:
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        if not re.fullmatch(r"[A-Z0-9_]+", key):
+            continue
+        try:
+            parsed = shlex.split(raw_value, posix=True)
+        except ValueError as exc:
+            raise ExecutorBlocked("Malformed value in /etc/os-release") from exc
+        result[key] = parsed[0] if parsed else ""
+    return result
+
+
+def _command_env() -> dict[str, str]:
+    return {
+        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+        "LC_ALL": "C",
+        "LANG": "C",
+        "HOME": "/root",
+        "DEBIAN_FRONTEND": "noninteractive",
+    }
+
+
+def _run_command(
+    executable: str,
+    arguments: Sequence[str],
+    *,
+    timeout: int,
+    accepted_returncodes: set[int] | None = None,
+) -> CommandResult:
+    if not executable.startswith("/") or not Path(executable).is_file():
+        raise ExecutorCommandError(f"Required system executable is unavailable: {executable}")
+    if any("\x00" in str(arg) for arg in arguments):
+        raise ExecutorCommandError("NUL byte in command argument")
+    try:
+        completed = subprocess.run(
+            [executable, *[str(arg) for arg in arguments]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            shell=False,
+            close_fds=True,
+            cwd="/",
+            env=_command_env(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ExecutorCommandError(f"{Path(executable).name} timed out") from exc
+    except OSError as exc:
+        raise ExecutorCommandError(f"Cannot run {Path(executable).name}: {exc}") from exc
+
+    output = (completed.stdout or "") + (completed.stderr or "")
+    encoded_size = len(output.encode("utf-8", errors="replace"))
+    if encoded_size > MAX_COMMAND_OUTPUT_BYTES:
+        raise ExecutorCommandError(
+            f"{Path(executable).name} output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"
+        )
+    accepted = accepted_returncodes if accepted_returncodes is not None else {0}
+    if completed.returncode not in accepted:
+        detail = output.strip()[:1000]
+        raise ExecutorCommandError(
+            f"{Path(executable).name} exited with status {completed.returncode}: {detail}"
+        )
+    return CommandResult(completed.returncode, output)
+
+
+def _validate_package_target(item: Any) -> dict[str, str]:
+    if not isinstance(item, dict):
+        raise ExecutorBlocked("A package target is not an object")
+    package = str(item.get("package") or "").strip().lower()
+    installed = str(item.get("installed_version") or "").strip()
+    target = str(item.get("target_version") or "").strip()
+    if not PACKAGE_RE.fullmatch(package):
+        raise ExecutorBlocked(f"Invalid Debian package name in job: {package[:80]!r}")
+    if not VERSION_RE.fullmatch(installed) or not VERSION_RE.fullmatch(target):
+        raise ExecutorBlocked(f"Invalid package version syntax for {package}")
+    if installed == target:
+        raise ExecutorBlocked(f"Target version for {package} is identical to installed version")
+    return {
+        "package": package,
+        "installed_version": installed,
+        "target_version": target,
+    }
+
+
+def _base_package_name(package: str, architecture: str) -> str:
+    suffix = f":{architecture}"
+    return package[:-len(suffix)] if package.endswith(suffix) else package
+
+
+def _compare_versions(
+    dpkg: str,
+    left: str,
+    operator: str,
+    right: str,
+    timeout: int,
+) -> bool:
+    if operator not in {"lt", "gt", "eq"}:
+        raise ExecutorCommandError("Unsupported Debian version comparison operator")
+    result = _run_command(
+        dpkg,
+        ["--compare-versions", left, operator, right],
+        timeout=min(timeout, 10),
+        accepted_returncodes={0, 1},
+    )
+    return result.returncode == 0
+
+
+def _check_supported_host(
+    paths: CommandPaths,
+    machine_id_path: str | Path,
+    os_release_path: str | Path,
+    timeout: int,
+) -> tuple[str, str]:
+    machine_id = read_machine_id(machine_id_path)
+    release = read_os_release(os_release_path)
+    if release.get("ID", "").lower() != "debian" or release.get("VERSION_ID") != "13":
+        raise ExecutorBlocked("Phase 2 supports Debian 13 only")
+    architecture = _run_command(
+        paths.dpkg,
+        ["--print-architecture"],
+        timeout=min(timeout, 10),
+    ).output.strip().splitlines()
+    if architecture != ["amd64"]:
+        raise ExecutorBlocked("Phase 2 supports Debian amd64 only")
+    return machine_id, "amd64"
+
+
+def _check_apt_lists_fresh(
+    lists_dir: str | Path,
+    max_age_seconds: int,
+    now: float | None = None,
+) -> None:
+    root = Path(lists_dir)
+    if not root.is_dir():
+        raise ExecutorBlocked("APT package-list directory is unavailable")
+    relevant: list[Path] = []
+    for path in root.iterdir():
+        if not path.is_file() or path.name in {"lock", "partial"}:
+            continue
+        if path.name.startswith("auxfiles"):
+            continue
+        relevant.append(path)
+    if not relevant:
+        raise ExecutorBlocked("APT package lists are empty; refresh them through normal maintenance")
+    timestamp = time.time() if now is None else now
+    stale = []
+    for path in relevant:
+        try:
+            age = timestamp - path.stat().st_mtime
+        except OSError:
+            stale.append(path.name)
+            continue
+        if age < -60 or age > max_age_seconds:
+            stale.append(path.name)
+    if stale:
+        preview = ", ".join(sorted(stale)[:5])
+        raise ExecutorBlocked(
+            f"APT package lists are stale or have invalid timestamps: {preview}"
+        )
+
+
+def _installed_package(
+    paths: CommandPaths,
+    package: str,
+    timeout: int,
+) -> tuple[str, str]:
+    format_string = r"${db:Status-Abbrev}\t${Version}\t${Architecture}\n"
+    result = _run_command(
+        paths.dpkg_query,
+        ["-W", f"-f={format_string}", "--", package],
+        timeout=min(timeout, 20),
+    )
+    lines = [line for line in result.output.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise ExecutorBlocked(f"Cannot resolve a unique installed package record for {package}")
+    fields = lines[0].split("\t")
+    if len(fields) != 3 or not fields[0].startswith("ii"):
+        raise ExecutorBlocked(f"Package {package} is not in the installed dpkg state")
+    installed_version = fields[1].strip()
+    architecture = fields[2].strip().lower()
+    if not VERSION_RE.fullmatch(installed_version):
+        raise ExecutorBlocked(f"dpkg returned an invalid installed version for {package}")
+    return installed_version, architecture
+
+
+def _apt_candidate(paths: CommandPaths, package: str, timeout: int) -> str:
+    result = _run_command(
+        paths.apt_cache,
+        [
+            "-o", "Dir::Cache::pkgcache=",
+            "-o", "Dir::Cache::srcpkgcache=",
+            "policy",
+            package,
+        ],
+        timeout=min(timeout, 30),
+    )
+    candidate = ""
+    for line in result.output.splitlines():
+        match = re.match(r"^\s*Candidate:\s*(\S+)\s*$", line)
+        if match:
+            candidate = match.group(1)
+            break
+    if not candidate or candidate == "(none)" or not VERSION_RE.fullmatch(candidate):
+        raise ExecutorBlocked(f"APT has no valid candidate version for {package}")
+    return candidate
+
+
+def _held_packages(paths: CommandPaths, timeout: int) -> set[str]:
+    result = _run_command(
+        paths.apt_mark,
+        ["showhold"],
+        timeout=min(timeout, 15),
+    )
+    return {line.strip().lower() for line in result.output.splitlines() if line.strip()}
+
+
+def parse_apt_simulation(
+    output: str,
+    *,
+    architecture: str,
+    dpkg: str,
+    timeout: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+) -> tuple[list[dict[str, str]], list[str]]:
+    transaction: list[dict[str, str]] = []
+    reasons: list[str] = []
+    seen: set[str] = set()
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("Inst "):
+            match = INST_RE.match(line)
+            if not match:
+                reasons.append("APT emitted an unrecognized Inst operation record")
+                continue
+            raw_package, old_version, new_version = match.groups()
+            package = _base_package_name(raw_package.lower(), architecture)
+            if not PACKAGE_RE.fullmatch(package) or not VERSION_RE.fullmatch(new_version):
+                reasons.append("APT emitted an invalid package name or target version")
+                continue
+            if package in seen:
+                reasons.append(f"APT emitted duplicate transaction records for {package}")
+                continue
+            seen.add(package)
+            current = (old_version or "").strip()
+            if current and not VERSION_RE.fullmatch(current):
+                reasons.append(f"APT emitted an invalid current version for {package}")
+                continue
+            if not current:
+                action = "install"
+            elif _compare_versions(dpkg, current, "lt", new_version, timeout):
+                action = "upgrade"
+            elif _compare_versions(dpkg, current, "gt", new_version, timeout):
+                action = "downgrade"
+            else:
+                action = "unknown"
+                reasons.append(f"APT proposed a non-increasing version for {package}")
+            transaction.append({
+                "package": package,
+                "action": action,
+                "current_version": current,
+                "target_version": new_version,
+            })
+        elif line.startswith(("Remv ", "Purg ")):
+            match = REMV_RE.match(line)
+            if not match:
+                reasons.append("APT emitted an unrecognized removal operation record")
+                continue
+            raw_package, old_version = match.groups()
+            package = _base_package_name(raw_package.lower(), architecture)
+            if not PACKAGE_RE.fullmatch(package):
+                reasons.append("APT emitted an invalid package name in a removal record")
+                continue
+            transaction.append({
+                "package": package,
+                "action": "remove",
+                "current_version": (old_version or "").strip(),
+                "target_version": "",
+            })
+            reasons.append(f"APT proposed removing {package}")
+        elif line.startswith("Conf "):
+            # Conf is the configure step for an Inst operation, not a separate package change.
+            continue
+        elif line.startswith(("Purg ", "Remv ")):
+            reasons.append("APT emitted a package removal operation")
+        elif line.startswith(("Inst", "Remv", "Purg", "Conf")):
+            reasons.append("APT emitted a malformed package operation record")
+
+    return sorted(transaction, key=lambda row: row["package"]), list(dict.fromkeys(reasons))
+
+
+class AptSimulator:
+    def __init__(
+        self,
+        *,
+        paths: CommandPaths | None = None,
+        machine_id_path: str | Path = "/etc/machine-id",
+        os_release_path: str | Path = "/etc/os-release",
+        apt_lists_dir: str | Path = "/var/lib/apt/lists",
+        command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+        apt_list_max_age_seconds: int = DEFAULT_APT_LIST_MAX_AGE_SECONDS,
+    ) -> None:
+        self.paths = paths or CommandPaths()
+        self.machine_id_path = machine_id_path
+        self.os_release_path = os_release_path
+        self.apt_lists_dir = apt_lists_dir
+        self.command_timeout_seconds = command_timeout_seconds
+        self.apt_list_max_age_seconds = apt_list_max_age_seconds
+
+    def simulate(self, request: dict[str, Any], expected_machine_id: str) -> SimulationResult:
+        try:
+            machine_id, architecture = _check_supported_host(
+                self.paths,
+                self.machine_id_path,
+                self.os_release_path,
+                self.command_timeout_seconds,
+            )
+            if machine_id != str(expected_machine_id or "").strip().lower():
+                raise ExecutorBlocked("Local machine-id does not match the enrolled asset")
+            _check_apt_lists_fresh(
+                self.apt_lists_dir,
+                self.apt_list_max_age_seconds,
+            )
+
+            packages_raw = request.get("packages")
+            if not isinstance(packages_raw, list) or not packages_raw:
+                raise ExecutorBlocked("Simulation job has no package targets")
+            if len(packages_raw) > MAX_PACKAGES_PER_JOB:
+                raise ExecutorBlocked("Simulation job exceeds the package limit")
+            packages = [_validate_package_target(item) for item in packages_raw]
+            package_names = [item["package"] for item in packages]
+            if len(package_names) != len(set(package_names)):
+                raise ExecutorBlocked("Simulation job contains duplicate package targets")
+
+            held = _held_packages(self.paths, self.command_timeout_seconds)
+            for item in packages:
+                package = item["package"]
+                if package in held or f"{package}:{architecture}" in held:
+                    raise ExecutorBlocked(f"Package {package} is held")
+                installed, installed_arch = _installed_package(
+                    self.paths,
+                    package,
+                    self.command_timeout_seconds,
+                )
+                if installed != item["installed_version"]:
+                    raise ExecutorBlocked(
+                        f"Installed version changed for {package}: expected "
+                        f"{item['installed_version']}, observed {installed}"
+                    )
+                if installed_arch not in {architecture, "all"}:
+                    raise ExecutorBlocked(
+                        f"Installed architecture for {package} does not match the host"
+                    )
+                candidate = _apt_candidate(
+                    self.paths,
+                    package,
+                    self.command_timeout_seconds,
+                )
+                if candidate != item["target_version"]:
+                    raise ExecutorBlocked(
+                        f"APT candidate changed for {package}: expected "
+                        f"{item['target_version']}, observed {candidate}"
+                    )
+
+            arguments = [
+                "-s",
+                "--only-upgrade",
+                "--no-remove",
+                "--no-install-recommends",
+                "-V",
+                "-o", "Dir::Cache::pkgcache=",
+                "-o", "Dir::Cache::srcpkgcache=",
+                "install",
+                *[
+                    f"{item['package']}={item['target_version']}"
+                    for item in sorted(packages, key=lambda value: value["package"])
+                ],
+            ]
+            completed = _run_command(
+                self.paths.apt_get,
+                arguments,
+                timeout=self.command_timeout_seconds,
+            )
+            transaction, parse_reasons = parse_apt_simulation(
+                completed.output,
+                architecture=architecture,
+                dpkg=self.paths.dpkg,
+                timeout=self.command_timeout_seconds,
+            )
+            reasons = list(parse_reasons)
+            by_package = {item["package"]: item for item in transaction}
+            for target in packages:
+                change = by_package.get(target["package"])
+                if change is None:
+                    reasons.append(
+                        f"APT simulation did not include requested package {target['package']}"
+                    )
+                    continue
+                if (
+                    change["action"] != "upgrade"
+                    or change["current_version"] != target["installed_version"]
+                    or change["target_version"] != target["target_version"]
+                ):
+                    reasons.append(
+                        f"APT simulation did not propose the exact requested upgrade for {target['package']}"
+                    )
+            if not transaction:
+                reasons.append("APT simulation produced an empty transaction")
+            return SimulationResult(
+                result_status="blocked" if reasons else "passed",
+                transaction=transaction,
+                blocked_reasons=list(dict.fromkeys(reasons)),
+            )
+        except ExecutorBlocked as exc:
+            return SimulationResult(
+                result_status="blocked",
+                blocked_reasons=[str(exc)[:1000]],
+            )
+        except ExecutorCommandError as exc:
+            LOG.warning("Local APT inspection/simulation failed: %s", exc)
+            return SimulationResult(
+                result_status="failed",
+                blocked_reasons=[str(exc)[:1000]],
+            )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class ExecutorAPI:
+    def __init__(self, config: ExecutorConfig):
+        self.config = config
+        self.opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.config.server_url}{path}"
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Executor-Token": self.config.token,
+            },
+            method="POST",
+        )
+        try:
+            with self.opener.open(
+                request,
+                timeout=self.config.request_timeout_seconds,
+            ) as response:
+                raw = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+                    raise ExecutorAPIError(response.status, "API response exceeded the size limit")
+                data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                raw_error = exc.read(2000).decode("utf-8", errors="replace")
+            except OSError:
+                raw_error = ""
+            raise ExecutorAPIError(exc.code, f"API returned HTTP {exc.code}: {raw_error[:1000]}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ExecutorAPIError(0, f"API request failed: {exc}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ExecutorAPIError(0, "API returned invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise ExecutorAPIError(0, "API returned an unexpected response object")
+        return data
+
+    def claim(self, machine_id: str) -> dict[str, Any] | None:
+        payload = self._post("/api/v1/executor/jobs/claim", {"machine_id": machine_id})
+        if payload.get("execution_enabled") is not False:
+            raise ExecutorAPIError(0, "API did not affirm the disabled execution state")
+        job = payload.get("job")
+        if job is None:
+            return None
+        if not isinstance(job, dict):
+            raise ExecutorAPIError(0, "API returned a malformed job")
+        return job
+
+    def submit(self, simulation_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._post(
+            f"/api/v1/executor/jobs/{urllib.parse.quote(simulation_id, safe='')}/simulation-result",
+            payload,
+        )
+
+
+class HostExecutor:
+    def __init__(
+        self,
+        config: ExecutorConfig,
+        *,
+        simulator: AptSimulator | None = None,
+        api: ExecutorAPI | None = None,
+        machine_id_path: str | Path = "/etc/machine-id",
+    ) -> None:
+        self.config = config
+        self.simulator = simulator or AptSimulator(
+            command_timeout_seconds=config.command_timeout_seconds,
+            apt_list_max_age_seconds=config.apt_list_max_age_seconds,
+        )
+        self.api = api or ExecutorAPI(config)
+        self.machine_id_path = machine_id_path
+
+    def run_once(self) -> bool:
+        machine_id = read_machine_id(self.machine_id_path)
+        job = self.api.claim(machine_id)
+        if job is None:
+            return False
+        if job.get("executor_mode") != "apt_simulation":
+            raise ExecutorAPIError(0, "Executor refuses a job that is not apt_simulation mode")
+        if job.get("execution_enabled") is not False:
+            raise ExecutorAPIError(0, "Executor refuses a job with execution enabled")
+        if job.get("machine_id") != machine_id:
+            raise ExecutorAPIError(0, "Claimed job machine identity does not match this host")
+        simulation_id = str(job.get("simulation_id") or "")
+        plan_digest = str(job.get("plan_digest") or "")
+        request = job.get("request")
+        if not re.fullmatch(r"[0-9a-f-]{36}", simulation_id):
+            raise ExecutorAPIError(0, "Claimed job has an invalid simulation ID")
+        if not re.fullmatch(r"[0-9a-f]{64}", plan_digest):
+            raise ExecutorAPIError(0, "Claimed job has an invalid plan digest")
+        if not isinstance(request, dict) or request.get("machine_id") != machine_id:
+            raise ExecutorAPIError(0, "Claimed job request is not bound to this machine")
+
+        result = self.simulator.simulate(request, machine_id)
+        response = self.api.submit(
+            simulation_id,
+            {
+                "machine_id": machine_id,
+                "plan_digest": plan_digest,
+                "executor_mode": "apt_simulation",
+                "result_status": result.result_status,
+                "blocked_reasons": result.blocked_reasons[:20],
+                "transaction": result.transaction[:500],
+            },
+        )
+        LOG.info(
+            "Simulation %s completed with status=%s transaction_items=%d",
+            simulation_id,
+            response.get("status", "unknown"),
+            len(result.transaction),
+        )
+        return True
+
+    def run_forever(self) -> None:
+        LOG.info("Linktelligence Host Executor started in simulation-only mode")
+        while True:
+            try:
+                handled = self.run_once()
+                if not handled:
+                    time.sleep(self.config.poll_interval_seconds)
+            except ExecutorAPIError as exc:
+                LOG.warning("Executor API operation failed (HTTP %s): %s", exc.status_code, exc)
+                if exc.status_code in {401, 403}:
+                    raise
+                time.sleep(min(self.config.poll_interval_seconds * 2, 300))
+            except ExecutorError as exc:
+                LOG.error("Executor job was not processed: %s", exc)
+                time.sleep(min(self.config.poll_interval_seconds * 2, 300))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Linktelligence Debian 13 APT simulation-only host executor"
+    )
+    parser.add_argument(
+        "--config",
+        default="/etc/linktelligence-executor/credentials.json",
+        help="Path to the root-owned 0600 executor credential file",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Claim and process at most one simulation job, then exit",
+    )
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=os.getenv("LINKTELLIGENCE_EXECUTOR_LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        config = load_config(args.config)
+        worker = HostExecutor(config)
+        if args.once:
+            worker.run_once()
+        else:
+            worker.run_forever()
+    except ExecutorAPIError as exc:
+        LOG.error("Executor API error (HTTP %s): %s", exc.status_code, exc)
+        return 2
+    except ExecutorError as exc:
+        LOG.error("Executor configuration/host error: %s", exc)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
