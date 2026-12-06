@@ -258,6 +258,110 @@ Run the Phase 1 tests:
 python -m pytest -v linktelligence_platform/tests/test_remediation_jobs.py
 ```
 
+## Phase 2: native APT simulation-only Host Executor
+
+Phase 2 adds a separate native worker for **Debian 13 amd64 only**. It is not part of the
+API container and is not an extension of the read-only Grype scanner. The worker polls
+the API over HTTPS (HTTP is accepted only for loopback), verifies the local
+`/etc/machine-id`, OS release, dpkg architecture, installed package versions, held
+packages, APT candidates and local package-list freshness, then invokes a fixed APT
+simulation command using an argument array and `shell=False`.
+
+The only APT transaction command is equivalent to:
+
+```text
+/usr/bin/apt-get -s --only-upgrade --no-remove --no-install-recommends -V \
+  install package=exact-version
+```
+
+This is a simulation, not an installation. The worker never runs `apt-get update`,
+`apt-get install` without `-s`, `upgrade`, `full-upgrade`, `dist-upgrade`,
+`autoremove`, `purge`, or any force/ignore flag. It rejects held packages, stale
+package lists, candidate/version drift, fresh package installs, removals, downgrades and
+unrecognized operation records. Additional already-installed dependency upgrades are
+included in the normalized transaction result.
+
+APT documents that `-s` does not change packages but disables package-manager locking;
+the simulation is therefore not a reservation. The worker performs local preflight and
+runs the simulation as one bounded operation, while the result is still only advisory.
+The current phase has no execution endpoint or install code path. A passed Phase 2
+simulation cannot be approved by the Phase 1 mock approval endpoint.
+
+### Enablement boundaries
+
+The API setting remains `REMEDIATION_EXECUTOR_MODE=disabled` by default. Supported values:
+
+- `disabled`: all executor job endpoints are disabled;
+- `mock`: synthetic Phase 1 workflow only;
+- `apt_simulation`: queue jobs for the native simulation-only worker.
+
+Do not set `apt_simulation` on a production host until the test suite passes and the
+worker is installed intentionally. The worker requires a one-time host enrollment token.
+Store it in a root-owned credential file with mode `0600`; never put it in command-line
+arguments, shell history, logs or source control. For non-loopback API URLs, HTTPS with
+normal certificate validation is mandatory; redirects are rejected so the executor
+credential is not forwarded to a different endpoint.
+
+The systemd unit is
+`systemd/linktelligence-remediation-executor.service`. It runs as root to read host
+package metadata accurately, but has no Linux capabilities, no writable filesystem paths,
+a private `/tmp`, and `NoNewPrivileges=yes`. Its worker implementation has no package
+installation command. Review the unit and worker source before installing it.
+
+### Install files (do not start the service yet)
+
+From the repository checkout on the Debian 13 amd64 host:
+
+```bash
+sudo install -d -o root -g root -m 0755 /opt/linktelligence/cve_researcher
+sudo install -d -o root -g root -m 0700 /etc/linktelligence-executor
+
+sudo install -o root -g root -m 0755 \
+  cve_researcher/host_executor.py \
+  /opt/linktelligence/cve_researcher/host_executor.py
+
+sudo install -o root -g root -m 0644 \
+  systemd/linktelligence-remediation-executor.service \
+  /etc/systemd/system/linktelligence-remediation-executor.service
+
+sudo systemd-analyze verify \
+  /etc/systemd/system/linktelligence-remediation-executor.service
+```
+
+Enrollment is performed only after the control plane is deliberately configured for
+`apt_simulation`. The API returns a one-time token; put that token in
+`/etc/linktelligence-executor/credentials.json` with this shape:
+
+```json
+{
+  "server_url": "https://linktelligence.example.internal",
+  "token": "PASTE_THE_ONE_TIME_ENROLLMENT_TOKEN_HERE",
+  "poll_interval_seconds": 15,
+  "request_timeout_seconds": 15,
+  "command_timeout_seconds": 300,
+  "apt_list_max_age_seconds": 604800
+}
+```
+
+For the API running on the same host and bound to loopback, `http://127.0.0.1:8000`
+is permitted. Then set permissions:
+
+```bash
+sudo chown root:root /etc/linktelligence-executor/credentials.json
+sudo chmod 0600 /etc/linktelligence-executor/credentials.json
+```
+
+Do not start or enable the service until the API mode, host enrollment and test results
+have been reviewed. Starting the worker while the API is disabled will not install
+packages, but the worker will be unable to claim jobs. Phase 2 intentionally does not
+provide an approval or package-execution route.
+
+Run worker unit tests without invoking host APT:
+
+```bash
+python -m pytest -v cve_researcher/tests/test_host_executor.py
+```
+
 ## Tests
 
 Run the GNN tests from their package directory so the existing `server` imports resolve:
