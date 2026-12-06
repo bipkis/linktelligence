@@ -43,7 +43,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from cve_researcher.api import router as cve_router
-from linktelligence_platform.api import router as platform_router
+from linktelligence_platform.api import executor_router, router as platform_router
 
 MODEL_PATH = os.path.join(HERE, "best_model.pt")
 DEMO_SAMPLE_PATH = os.path.join(
@@ -152,6 +152,7 @@ app = FastAPI(
 
 app.include_router(cve_router)
 app.include_router(platform_router)
+app.include_router(executor_router)
 
 CORS_ORIGINS = [
     origin.strip()
