@@ -1,6 +1,8 @@
 """API schemas for host-agent reports."""
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -19,6 +21,26 @@ class AgentFinding(StrictModel):
     urls: list[str] = Field(default_factory=list, max_length=30)
 
 
+class AptPackagePolicy(StrictModel):
+    installed_version: str = Field(default="", max_length=128)
+    candidate_version: str = Field(default="", max_length=128)
+    status: Literal[
+        "candidate_available", "current", "no_candidate", "not_found", "unknown"
+    ] = "unknown"
+
+
+class AptPolicy(StrictModel):
+    status: Literal[
+        "checked", "not_needed", "unsupported_os", "unavailable", "error"
+    ] = "unavailable"
+    source: str = Field(default="apt-cache", max_length=64)
+    checked_at: str = Field(default="", max_length=64)
+    architecture: str = Field(default="unknown", max_length=64)
+    packages: dict[str, AptPackagePolicy] = Field(default_factory=dict)
+    detail: str = Field(default="", max_length=1000)
+    truncated: bool = False
+
+
 class AgentReport(StrictModel):
     hostname: str = Field(min_length=1, max_length=255)
     machine_id: str = Field(default="", max_length=128)
@@ -26,7 +48,11 @@ class AgentReport(StrictModel):
     mac_addresses: list[str] = Field(default_factory=list, max_length=32)
     os_name: str = Field(default="unknown", max_length=255)
     os_version: str = Field(default="unknown", max_length=255)
+    os_id: str = Field(default="", max_length=64)
+    os_codename: str = Field(default="", max_length=64)
     architecture: str = Field(default="unknown", max_length=64)
+    package_manager: str = Field(default="", max_length=32)
+    apt_policy: AptPolicy = Field(default_factory=AptPolicy)
     agent_version: str = Field(default="0.1.0", max_length=32)
     grype_version: str = Field(default="unknown", max_length=128)
     # Older agents default to false so their reports cannot close findings outside known scope.

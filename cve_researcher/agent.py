@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -31,16 +32,43 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _os_release(root: str = "/") -> tuple[str, str]:
+def _read_os_release(root: str = "/") -> dict[str, str]:
     release_file = Path(root) / "etc/os-release"
-    if release_file.exists():
-        values: dict[str, str] = {}
-        for line in release_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            if "=" in line and not line.startswith("#"):
-                key, value = line.split("=", 1)
-                values[key] = value.strip().strip('"').strip("'")
-        return values.get("NAME", platform.system()), values.get("VERSION_ID", "unknown")
-    return platform.system(), platform.version()[:255]
+    if not release_file.exists():
+        return {}
+    values: dict[str, str] = {}
+    for line in release_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def _os_release(root: str = "/") -> tuple[str, str]:
+    values = _read_os_release(root)
+    return (
+        values.get("PRETTY_NAME") or values.get("NAME", platform.system()),
+        values.get("VERSION_ID", "unknown"),
+    )
+
+
+def _canonical_architecture(value: str) -> str:
+    architecture = str(value or "").strip().lower()
+    aliases = {
+        "aarch64": "arm64",
+        "armv8l": "arm64",
+        "x86_64": "amd64",
+        "x64": "amd64",
+        "i386": "i386",
+        "i486": "i386",
+        "i586": "i386",
+        "i686": "i386",
+        "armv7l": "armhf",
+        "armv6l": "armel",
+        "ppc64le": "ppc64el",
+    }
+    return aliases.get(architecture, architecture[:64] or "unknown")
 
 
 def _machine_id(root: str = "/") -> str:
@@ -108,6 +136,163 @@ def _listening_ports() -> list[int]:
     return sorted(ports)
 
 
+
+_APT_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+.:~_-]{0,255}$")
+
+
+def _parse_apt_policy_output(
+    output: str,
+    packages: list[str],
+) -> dict[str, dict[str, str]]:
+    """Parse apt-cache policy output for explicitly requested package names."""
+    requested = set(packages)
+    parsed: dict[str, dict[str, str]] = {}
+    current: str | None = None
+    for line in output.splitlines():
+        stripped = line.strip()
+        if line and not line[0].isspace() and stripped.endswith(":"):
+            header = stripped[:-1]
+            current = header if header in requested else None
+            if current:
+                parsed.setdefault(current, {"installed_version": "", "candidate_version": ""})
+            continue
+        if not current:
+            continue
+        match = re.match(r"^(Installed|Candidate):\\s*(.*?)\\s*$", stripped)
+        if not match:
+            continue
+        value = match.group(2).strip()
+        if value == "(none)":
+            value = ""
+        key = "installed_version" if match.group(1) == "Installed" else "candidate_version"
+        parsed[current][key] = value[:128]
+    return parsed
+
+
+def _apt_policy_for_packages(
+    packages: list[str],
+    *,
+    host_root: str,
+    os_id: str,
+    architecture: str,
+) -> dict[str, Any]:
+    """Read candidate versions from the target host's APT cache without changing it."""
+    checked_at = _now()
+    if os_id not in {"debian", "ubuntu"}:
+        return {
+            "status": "unsupported_os",
+            "source": "apt-cache",
+            "checked_at": checked_at,
+            "architecture": architecture,
+            "packages": {},
+        }
+
+    apt_cache = shutil.which("apt-cache")
+    if not apt_cache:
+        return {
+            "status": "unavailable",
+            "source": "apt-cache",
+            "checked_at": checked_at,
+            "architecture": architecture,
+            "packages": {},
+            "detail": "apt-cache executable is unavailable in the agent container",
+        }
+
+    root = Path(host_root).resolve()
+    status_file = root / "var/lib/dpkg/status"
+    lists_dir = root / "var/lib/apt/lists"
+    if not status_file.is_file() or not lists_dir.is_dir():
+        return {
+            "status": "unavailable",
+            "source": "apt-cache",
+            "checked_at": checked_at,
+            "architecture": architecture,
+            "packages": {},
+            "detail": "Target host dpkg status or cached APT lists are not mounted",
+        }
+
+    safe_packages = sorted({
+        str(package).strip()
+        for package in packages
+        if _APT_PACKAGE_RE.fullmatch(str(package).strip())
+    })[:128]
+    if not safe_packages:
+        return {
+            "status": "not_needed",
+            "source": "apt-cache",
+            "checked_at": checked_at,
+            "architecture": architecture,
+            "packages": {},
+        }
+
+    # Dir points every relative APT path at the read-only host-root bind mount.
+    # No apt-get update/install command is invoked.
+    options = [
+        f"Dir={root}",
+        "Dir::Etc::sourcelist=etc/apt/sources.list",
+        "Dir::Etc::sourceparts=etc/apt/sources.list.d",
+        "Dir::Etc::main=etc/apt/apt.conf",
+        "Dir::Etc::parts=etc/apt/apt.conf.d",
+        "Dir::State::status=var/lib/dpkg/status",
+        "Dir::State::lists=var/lib/apt/lists",
+        "Dir::Cache::pkgcache=",
+        "Dir::Cache::srcpkgcache=",
+        f"APT::Architecture={architecture}",
+    ]
+    command = [apt_cache]
+    for option in options:
+        command.extend(["-o", option])
+    command.extend(["policy", *safe_packages])
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "status": "error",
+            "source": "apt-cache",
+            "checked_at": checked_at,
+            "architecture": architecture,
+            "packages": {},
+            "detail": str(exc)[:500],
+        }
+
+    parsed = _parse_apt_policy_output(result.stdout or "", safe_packages)
+    package_results: dict[str, dict[str, str]] = {}
+    for package in safe_packages:
+        versions = parsed.get(package, {})
+        installed = versions.get("installed_version", "")
+        candidate = versions.get("candidate_version", "")
+        if not versions:
+            status = "not_found"
+        elif not candidate:
+            status = "no_candidate"
+        elif installed and candidate == installed:
+            status = "current"
+        else:
+            status = "candidate_available"
+        package_results[package] = {
+            "installed_version": installed,
+            "candidate_version": candidate,
+            "status": status,
+        }
+
+    return {
+        "status": "checked" if result.returncode == 0 else "error",
+        "source": "apt-cache",
+        "checked_at": checked_at,
+        "architecture": architecture,
+        "packages": package_results,
+        "detail": (result.stderr or "")[-1000:] if result.returncode else "",
+        "truncated": len(set(packages)) > len(safe_packages),
+    }
+
+
 def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:
     vulnerability = match.get("vulnerability") or {}
     artifact = match.get("artifact") or {}
@@ -123,6 +308,7 @@ def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:
         "package": str(package)[:512],
         "installed_version": str(artifact.get("version") or "unknown")[:128],
         "fixed_versions": [str(value)[:128] for value in (fix.get("versions") or [])[:100]],
+        "fix_state": str(fix.get("state") or "unknown").lower()[:32],
         "description": str(vulnerability.get("description") or "")[:12000],
         "data_source": str(vulnerability.get("dataSource") or "")[:2048],
         "urls": [str(value)[:2048] for value in urls[:30]],
@@ -158,7 +344,20 @@ def build_report(
     vulnerable_packages = {
         (item["package"], item["installed_version"]) for item in findings
     }
-    os_name, os_version = _os_release() if host_root == "/" else _os_release(host_root)
+    os_name, os_version = _os_release(host_root)
+    os_values = _read_os_release(host_root)
+    os_id = str(os_values.get("ID") or "").strip().lower()[:64]
+    os_codename = str(
+        os_values.get("VERSION_CODENAME") or os_values.get("UBUNTU_CODENAME") or ""
+    ).strip().lower()[:64]
+    architecture = _canonical_architecture(platform.machine())
+    package_manager = "apt" if os_id in {"debian", "ubuntu"} else ""
+    apt_policy = _apt_policy_for_packages(
+        [item["package"] for item in findings],
+        host_root=host_root,
+        os_id=os_id,
+        architecture=architecture,
+    )
     ip_addresses, mac_addresses = _network_identity()
     host_name = hostname or socket.gethostname()
     if host_root != "/" and not hostname:
@@ -173,7 +372,11 @@ def build_report(
         "mac_addresses": mac_addresses,
         "os_name": os_name[:255],
         "os_version": os_version[:255],
-        "architecture": platform.machine()[:64],
+        "os_id": os_id,
+        "os_codename": os_codename,
+        "architecture": architecture,
+        "package_manager": package_manager,
+        "apt_policy": apt_policy,
         "agent_version": __version__,
         "grype_version": grype_version[:128],
         "scan_root": str(Path(scan_root).resolve())[:1024],

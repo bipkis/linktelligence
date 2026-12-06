@@ -856,7 +856,13 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
             agent_version=report.get("agent_version", ""),
             asset_type="host",
             source="agent",
-            metadata={"grype_version": report.get("grype_version", "")},
+            metadata={
+                "grype_version": report.get("grype_version", ""),
+                "os_id": report.get("os_id", ""),
+                "os_codename": report.get("os_codename", ""),
+                "package_manager": report.get("package_manager", ""),
+                "apt_policy": report.get("apt_policy") or {},
+            },
         )
         for finding in report.get("findings", []):
             _upsert_finding(

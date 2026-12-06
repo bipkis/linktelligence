@@ -7,11 +7,14 @@ reviewed before a future approval/execution workflow is implemented.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from . import storage
+from .advisories import CURATED_ADVISORIES
 
 
 _SEVERITY_RANK = {
@@ -66,17 +69,223 @@ def _fixed_versions(row) -> list[str]:
     return result
 
 
-def _apt_family(os_name: str) -> str | None:
-    normalized = str(os_name or "").strip().lower()
-    if "debian" in normalized:
+def _apt_family(os_name: str, os_id: str = "") -> str | None:
+    normalized_id = str(os_id or "").strip().lower()
+    normalized_name = str(os_name or "").strip().lower()
+    if normalized_id == "debian" or "debian" in normalized_name:
         return "debian"
-    if "ubuntu" in normalized:
+    if normalized_id == "ubuntu" or "ubuntu" in normalized_name:
         return "ubuntu"
     return None
 
 
-def _build_items(rows: list[Any], apt_supported: bool) -> list[dict[str, Any]]:
+def _architecture_family(value: str) -> str | None:
+    architecture = str(value or "").strip().lower()
+    if architecture in {"amd64", "x86_64", "i386", "i486", "i586", "i686", "x86"}:
+        return "x86"
+    if architecture in {"arm64", "aarch64", "armhf", "armel", "armv7l", "armv6l"}:
+        return "arm"
+    if architecture in {"ppc64el", "ppc64le", "powerpc", "ppc"}:
+        return "ppc"
+    if architecture in {"s390x"}:
+        return "s390"
+    if architecture in {"riscv64"}:
+        return "riscv"
+    return None
+
+
+def _debian_version_compare(candidate: str, fixed: str) -> bool | None:
+    """Return candidate >= fixed using dpkg's Debian version algorithm."""
+    candidate = str(candidate or "").strip()
+    fixed = str(fixed or "").strip()
+    if not candidate or not fixed:
+        return None
+    if candidate == fixed:
+        return True
+    dpkg = shutil.which("dpkg")
+    if not dpkg:
+        return None
+    try:
+        result = subprocess.run(
+            [dpkg, "--compare-versions", candidate, "ge", fixed],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    return None
+
+
+def _json_object(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _advisory_assessment(
+    vulnerability_id: str,
+    package: str,
+    asset: Any,
+    metadata: dict[str, Any],
+) -> dict[str, Any] | None:
+    advisory = CURATED_ADVISORIES.get(vulnerability_id.upper())
+    if not advisory:
+        return None
+
+    os_id = str(metadata.get("os_id") or "").strip().lower()
+    codename = str(metadata.get("os_codename") or "").strip().lower()
+    architecture = str(asset["architecture"] or "")
+    family = _architecture_family(architecture)
+
+    if advisory.get("kind") == "exclusive_architecture_scope":
+        if family is None:
+            return None
+        affected = set(advisory.get("affected_architecture_families") or [])
+        if family not in affected:
+            return {
+                "status": "not_applicable",
+                "source": advisory.get("source_name", "curated_advisory"),
+                "source_urls": advisory.get("source_urls", []),
+                "reviewed_at": advisory.get("reviewed_at", ""),
+                "reason": advisory.get("reason", "Architecture is outside the advisory scope."),
+                "applicability": "not_applicable",
+                "architecture_family": family,
+            }
+
+    if advisory.get("kind") == "distribution_status":
+        package_names = {
+            str(value).strip().lower()
+            for value in advisory.get("package_names", [])
+        }
+        if (
+            os_id == str(advisory.get("os_id") or "").lower()
+            and codename in set(advisory.get("os_codenames") or [])
+            and package.strip().lower() in package_names
+        ):
+            return {
+                "status": advisory.get("status", "unknown"),
+                "source": advisory.get("source_name", "curated_advisory"),
+                "source_urls": advisory.get("source_urls", []),
+                "reviewed_at": advisory.get("reviewed_at", ""),
+                "reason": advisory.get("reason", "Vendor advisory status requires review."),
+                "applicability": "affected_scope",
+                "upstream_fixed_version": advisory.get("upstream_fixed_version", ""),
+                "fixed_version_other_release": advisory.get("fixed_version_other_release", ""),
+            }
+    return None
+
+
+def _assess_finding(
+    row: Any,
+    *,
+    asset: Any,
+    metadata: dict[str, Any],
+    apt_policy: dict[str, Any],
+    apt_supported: bool,
+) -> dict[str, Any]:
+    package = str(row["package"] or "").strip()
+    vulnerability_id = str(row["vulnerability_id"] or "unknown").upper()
+    fixed_versions = _fixed_versions(row)
+    raw = _json_object(row["raw_json"])
+    fix_state = str(raw.get("fix_state") or "unknown").strip().lower()
+    policy_packages = apt_policy.get("packages") if isinstance(apt_policy.get("packages"), dict) else {}
+    package_policy = policy_packages.get(package, {}) if isinstance(policy_packages, dict) else {}
+    if not isinstance(package_policy, dict):
+        package_policy = {}
+    candidate = str(package_policy.get("candidate_version") or "").strip()
+    advisory_result = _advisory_assessment(vulnerability_id, package, asset, metadata)
+    checked_at = str(apt_policy.get("checked_at") or "")
+
+    if advisory_result:
+        return {
+            **advisory_result,
+            "apt_candidate_version": candidate,
+            "apt_policy_status": package_policy.get("status") or apt_policy.get("status", "unknown"),
+            "apt_policy_checked_at": checked_at,
+            "grype_fix_state": fix_state,
+            "grype_fixed_versions": fixed_versions,
+        }
+
+    if fix_state in {"not-affected", "not_affected", "not applicable", "not_applicable"}:
+        status = "not_applicable"
+        reason = "Grype explicitly reports this match as not affected."
+        source = "Grype fix state"
+    elif fix_state in {"wont-fix", "wont_fix", "will-not-fix"}:
+        status = "unfixed"
+        reason = "Grype reports that the vendor will not provide a fix."
+        source = "Grype fix state"
+    elif fixed_versions and apt_supported and candidate:
+        comparisons = [_debian_version_compare(candidate, fixed) for fixed in fixed_versions]
+        if any(result is True for result in comparisons):
+            status = "fix_available"
+            reason = (
+                "The host APT candidate satisfies at least one Grype-reported fixed "
+                "version. Repository metadata and package dependencies still require review."
+            )
+            source = "Grype + host APT cache"
+        elif comparisons and all(result is False for result in comparisons):
+            status = "vendor_fix_pending"
+            reason = (
+                "Grype reports a fixed version, but the host APT candidate is older "
+                "than every reported fixed version."
+            )
+            source = "Grype + host APT cache"
+        else:
+            status = "unknown"
+            reason = "The candidate/fixed-version comparison could not be established."
+            source = "insufficient version evidence"
+    elif fixed_versions and not candidate:
+        status = "unknown"
+        reason = (
+            "Grype reports fixed versions, but no host APT candidate was collected. "
+            "The planner will not infer repository availability."
+        )
+        source = "Grype; APT candidate unavailable"
+    else:
+        status = "unknown"
+        reason = (
+            "No authoritative fixed-version or vendor-status evidence is available "
+            "for this OS release and package."
+        )
+        source = "insufficient advisory evidence"
+
+    return {
+        "status": status,
+        "source": source,
+        "source_urls": [],
+        "reviewed_at": "",
+        "reason": reason,
+        "applicability": "not_reviewed",
+        "grype_fix_state": fix_state,
+        "grype_fixed_versions": fixed_versions,
+        "apt_candidate_version": candidate,
+        "apt_policy_status": package_policy.get("status") or apt_policy.get("status", "unknown"),
+        "apt_policy_checked_at": checked_at,
+    }
+
+
+def _build_items(
+    rows: list[Any],
+    *,
+    apt_supported: bool,
+    asset: Any,
+    metadata: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    apt_policy = metadata.get("apt_policy") if isinstance(metadata.get("apt_policy"), dict) else {}
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
+
     for row in rows:
         package = str(row["package"] or "").strip()
         installed = str(row["installed_version"] or "unknown").strip()
@@ -90,44 +299,110 @@ def _build_items(rows: list[Any], apt_supported: bool) -> list[dict[str, Any]]:
             "severities": [],
             "fixed_versions": [],
             "finding_keys": [],
+            "vulnerabilities": [],
         })
         vulnerability_id = str(row["vulnerability_id"] or "unknown")
+        severity = str(row["severity"] or "unknown").strip().lower()
+        fixed_versions = _fixed_versions(row)
+        assessment = _assess_finding(
+            row,
+            asset=asset,
+            metadata=metadata,
+            apt_policy=apt_policy,
+            apt_supported=apt_supported,
+        )
         if vulnerability_id not in item["vulnerability_ids"]:
             item["vulnerability_ids"].append(vulnerability_id)
-        severity = str(row["severity"] or "unknown").strip().lower()
         if severity not in item["severities"]:
             item["severities"].append(severity)
-        for version in _fixed_versions(row):
+        for version in fixed_versions:
             if version not in item["fixed_versions"]:
                 item["fixed_versions"].append(version)
         item["finding_keys"].append(str(row["finding_key"]))
+        item["vulnerabilities"].append({
+            "finding_key": str(row["finding_key"]),
+            "vulnerability_id": vulnerability_id,
+            "severity": severity,
+            "remediation": assessment,
+        })
 
     result: list[dict[str, Any]] = []
+    vulnerability_status_counts = {
+        "fix_available": 0,
+        "vendor_fix_pending": 0,
+        "not_applicable": 0,
+        "unfixed": 0,
+        "unknown": 0,
+    }
     for index, (_, item) in enumerate(sorted(grouped.items()), start=1):
         item["item_id"] = f"item-{index:03d}"
         item["severity"] = min(
             item["severities"] or ["unknown"],
             key=lambda value: _SEVERITY_RANK.get(value, 99),
         )
-        if apt_supported and item["fixed_versions"]:
+        statuses = [
+            str(entry["remediation"]["status"])
+            for entry in item["vulnerabilities"]
+        ]
+        for status in statuses:
+            if status in vulnerability_status_counts:
+                vulnerability_status_counts[status] += 1
+
+        package_policy = (
+            apt_policy.get("packages", {}).get(item["package"], {})
+            if isinstance(apt_policy.get("packages"), dict)
+            else {}
+        )
+        if not isinstance(package_policy, dict):
+            package_policy = {}
+        item["apt_installed_version"] = str(package_policy.get("installed_version") or "")
+        item["apt_candidate_version"] = str(package_policy.get("candidate_version") or "")
+        item["apt_policy_status"] = str(
+            package_policy.get("status") or apt_policy.get("status") or "unknown"
+        )
+        item["apt_policy_checked_at"] = str(apt_policy.get("checked_at") or "")
+
+        if statuses and all(status == "not_applicable" for status in statuses):
+            item["remediation_status"] = "not_applicable"
+            item["proposed_operation"] = "no_action"
+            item["reason"] = "All selected CVEs are outside the verified applicability scope."
+        elif (
+            apt_supported
+            and "fix_available" in statuses
+            and all(status in {"fix_available", "not_applicable"} for status in statuses)
+        ):
+            item["remediation_status"] = "fix_available"
             item["proposed_operation"] = "apt_package_upgrade"
             item["reason"] = (
-                "Grype reports one or more fixed versions. The target version, "
-                "repository availability, dependency changes and service impact "
-                "must be checked on the host before execution."
+                "The APT candidate satisfies the fixed-version evidence for every "
+                "applicable selected CVE in this package."
             )
         else:
+            priority = (
+                "vendor_fix_pending", "unfixed", "unknown", "not_applicable"
+            )
+            item["remediation_status"] = next(
+                (status for status in priority if status in statuses),
+                "unknown",
+            )
             item["proposed_operation"] = "manual_review"
-            if not item["fixed_versions"]:
-                item["reason"] = "Grype did not report a fixed version for this package."
-            elif not apt_supported:
-                item["reason"] = (
-                    "The asset OS is not identified as Debian or Ubuntu; "
-                    "this planner currently proposes APT actions only."
-                )
+            reasons = list(dict.fromkeys(
+                entry["remediation"]["reason"] for entry in item["vulnerabilities"]
+                if entry["remediation"].get("reason")
+            ))
+            item["reason"] = " ".join(reasons[:3])
         item["execution_supported"] = False
         result.append(item)
-    return result
+
+    package_action_counts = {
+        "apt_upgrade_candidates": sum(
+            item["proposed_operation"] == "apt_package_upgrade" for item in result
+        ),
+        "manual_review": sum(
+            item["proposed_operation"] == "manual_review" for item in result
+        ),
+    }
+    return result, {**vulnerability_status_counts, **package_action_counts}
 
 
 def create_draft_plan(asset_key: str, finding_keys: list[str]) -> dict[str, Any]:
@@ -146,7 +421,7 @@ def create_draft_plan(asset_key: str, finding_keys: list[str]) -> dict[str, Any]
         conn.execute("BEGIN")
         asset = conn.execute(
             """
-            SELECT asset_key, hostname, primary_ip, os_name, os_version, architecture
+            SELECT asset_key, hostname, primary_ip, os_name, os_version, architecture, metadata_json
             FROM assets WHERE asset_key=?
             """,
             (asset_key,),
@@ -177,13 +452,19 @@ def create_draft_plan(asset_key: str, finding_keys: list[str]) -> dict[str, Any]
             if str(row["status"]).lower() != "open":
                 raise ValueError("Only currently open findings can be planned")
 
-        os_family = _apt_family(asset["os_name"])
-        items = _build_items(ordered_rows, apt_supported=os_family is not None)
+        metadata = _json_object(asset["metadata_json"])
+        os_id = str(metadata.get("os_id") or "").strip().lower()
+        os_codename = str(metadata.get("os_codename") or "").strip().lower()
+        os_family = _apt_family(asset["os_name"], os_id)
+        items, assessment_counts = _build_items(
+            ordered_rows,
+            apt_supported=os_family is not None,
+            asset=asset,
+            metadata=metadata,
+        )
+        apt_policy = metadata.get("apt_policy") if isinstance(metadata.get("apt_policy"), dict) else {}
         now = _now()
         plan_id = str(uuid.uuid4())
-        actionable = sum(
-            item["proposed_operation"] == "apt_package_upgrade" for item in items
-        )
         plan = {
             "plan_id": plan_id,
             "status": "draft",
@@ -196,21 +477,25 @@ def create_draft_plan(asset_key: str, finding_keys: list[str]) -> dict[str, Any]
                 "os_name": asset["os_name"] or "unknown",
                 "os_version": asset["os_version"] or "unknown",
                 "architecture": asset["architecture"] or "unknown",
+                "os_id": os_id,
+                "os_codename": os_codename,
                 "os_family": os_family or "unsupported",
                 "package_manager": "apt" if os_family else None,
+                "apt_policy_status": apt_policy.get("status", "unavailable"),
+                "apt_policy_checked_at": apt_policy.get("checked_at", ""),
             },
             "summary": {
                 "selected_findings": len(ordered_rows),
                 "packages": len(items),
-                "apt_upgrade_candidates": actionable,
-                "manual_review": len(items) - actionable,
+                **assessment_counts,
             },
             "items": items,
             "requires_approval": True,
             "execution_enabled": False,
             "warnings": [
                 "This plan is advisory only. Creating it does not run commands or modify the host.",
-                "APT repository availability, dependency changes and service restart impact have not been verified.",
+                "APT candidate versions are read from the host's cached package lists; repository freshness, dependency changes and service restart impact still require review.",
+                "Curated advisory overrides are source-backed snapshots and must be reviewed as vendor data changes.",
                 "Every item requires administrator review; no remediation executor is available in this release.",
             ],
         }
