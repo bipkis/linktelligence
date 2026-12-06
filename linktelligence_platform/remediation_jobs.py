@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import Header, HTTPException
 
 from . import storage
-from .remediation import _ensure_plan_table
+from .remediation import _ensure_plan_table, _normalize_architecture
 
 
 MOCK_MODE = "mock"
@@ -189,10 +189,15 @@ def enroll_executor(asset_key: str) -> dict[str, Any]:
             metadata = _load_json(asset["metadata_json"], {})
             os_id = str(metadata.get("os_id") or "").strip().lower()
             os_version = str(asset["os_version"] or "").strip()
-            architecture = str(asset["architecture"] or "").strip().lower()
-            if os_id != "debian" or os_version != "13" or architecture != "amd64":
+            architecture = _normalize_architecture(asset["architecture"])
+            if (
+                os_id != "debian"
+                or os_version != "13"
+                or architecture not in {"amd64", "arm64"}
+            ):
                 raise RemediationJobError(
-                    422, "Native APT Executor enrollment supports Debian 13 amd64 only"
+                    422,
+                    "Native APT Executor enrollment supports Debian 13 amd64 and arm64 only",
                 )
         machine_id = _get_machine_id(conn, asset_key)
         if not machine_id:
@@ -364,8 +369,8 @@ def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, A
     if str(plan.get("status")) != "draft" or plan.get("execution_enabled") is not False:
         raise RemediationJobError(409, "Only non-executable draft plans can be simulated")
 
-    current_arch = str(asset["architecture"] or "").strip().lower()
-    planned_arch = str(plan.get("asset", {}).get("architecture") or "").strip().lower()
+    current_arch = _normalize_architecture(asset["architecture"])
+    planned_arch = _normalize_architecture(plan.get("asset", {}).get("architecture"))
     if not current_arch or current_arch != planned_arch:
         raise RemediationJobError(409, "Asset architecture changed since the plan was created")
 
@@ -393,7 +398,7 @@ def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, A
     if age_seconds < -60 or age_seconds > max_age:
         raise RemediationJobError(409, "APT metadata is stale; refresh inventory and create a fresh plan")
 
-    apt_arch = str(apt_policy.get("architecture") or "").strip().lower()
+    apt_arch = _normalize_architecture(apt_policy.get("architecture"))
     if apt_arch != current_arch:
         raise RemediationJobError(409, "APT architecture no longer matches the enrolled host")
 
@@ -503,7 +508,8 @@ def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, A
                 if separator and name.lower() == "arch":
                     purl_arch = value.strip().lower()
                     break
-            if not purl_arch or purl_arch not in {"all", current_arch}:
+            normalized_purl_arch = _normalize_architecture(purl_arch)
+            if not purl_arch or normalized_purl_arch not in {"all", current_arch}:
                 raise RemediationJobError(409, "Grype package architecture changed; APT identity is no longer verified")
 
             current_fix_state = str(raw_finding.get("fix_state") or "unknown").strip().lower()
