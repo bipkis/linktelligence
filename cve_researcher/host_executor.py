@@ -1,4 +1,4 @@
-"""Native, simulation-only host executor for Debian 13 amd64.
+"""Native, simulation-only host executor for Debian 13 amd64 and arm64.
 
 This worker has no installation or package-writing code path. It reads local
 package state, inspects downloaded APT index targets, and uses apt-get simulation
@@ -409,14 +409,14 @@ def _check_supported_host(
     release = read_os_release(os_release_path)
     if release.get("ID", "").lower() != "debian" or release.get("VERSION_ID") != "13":
         raise ExecutorBlocked("Phase 2 supports Debian 13 only")
-    architecture = _run_command(
+    architecture_values = _run_command(
         paths.dpkg,
         ["--print-architecture"],
         timeout=min(timeout, 10),
     ).output.strip().splitlines()
-    if architecture != ["amd64"]:
-        raise ExecutorBlocked("Phase 2 supports Debian amd64 only")
-    return machine_id, "amd64"
+    if len(architecture_values) != 1 or architecture_values[0] not in {"amd64", "arm64"}:
+        raise ExecutorBlocked("Phase 2 supports Debian amd64 and arm64 only")
+    return machine_id, architecture_values[0]
 
 
 def _parse_apt_release_date(value: str, field_name: str, path: Path) -> float:
@@ -971,8 +971,8 @@ class HostExecutor:
             self.simulator.os_release_path,
             min(self.config.command_timeout_seconds, 10),
         )
-        if architecture != "amd64":
-            raise ExecutorBlocked("Phase 2 supports Debian amd64 only")
+        if architecture not in {"amd64", "arm64"}:
+            raise ExecutorBlocked("Phase 2 supports Debian amd64 and arm64 only")
         job = self.api.claim(machine_id)
         if job is None:
             return False
@@ -1041,7 +1041,7 @@ class HostExecutor:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Linktelligence Debian 13 APT simulation-only host executor"
+        description="Linktelligence Debian 13 amd64/arm64 APT simulation-only host executor"
     )
     parser.add_argument(
         "--config",
