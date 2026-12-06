@@ -21,6 +21,7 @@ from .remediation import _ensure_plan_table
 
 
 MOCK_MODE = "mock"
+APT_SIMULATION_MODE = "apt_simulation"
 SIMULATION_TTL_SECONDS = 900
 DEFAULT_APPROVAL_TTL_SECONDS = 900
 DEFAULT_APT_MAX_AGE_SECONDS = 86400
@@ -33,13 +34,14 @@ class RemediationJobError(Exception):
         self.detail = detail
 
 
-def _require_mock_mode() -> None:
+def _require_executor_mode() -> str:
     mode = os.getenv("REMEDIATION_EXECUTOR_MODE", "disabled").strip().lower()
-    if mode != MOCK_MODE:
+    if mode not in {MOCK_MODE, APT_SIMULATION_MODE}:
         raise RemediationJobError(
             503,
-            "Remediation job workflow is disabled. Phase 1 supports only explicit mock mode.",
+            "Remediation Executor is disabled. Enable mock or apt_simulation mode explicitly.",
         )
+    return mode
 
 
 def _now() -> datetime:
@@ -136,6 +138,7 @@ def _simulation_public(row: Any) -> dict[str, Any]:
         "asset_key": row["asset_key"],
         "executor_id": row["executor_id"],
         "simulation_mode": row["simulation_mode"],
+        "executor_mode": row["executor_mode"] or MOCK_MODE,
         "status": row["status"],
         "idempotency_key": row["idempotency_key"],
         "plan_digest": row["plan_digest"],
@@ -170,7 +173,7 @@ def _get_machine_id(conn, asset_key: str) -> str:
 
 def enroll_executor(asset_key: str) -> dict[str, Any]:
     """Issue a one-time host-scoped token. Raw token material is never persisted."""
-    _require_mock_mode()
+    _require_executor_mode()
     conn = storage._connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -227,7 +230,6 @@ def enroll_executor(asset_key: str) -> dict[str, Any]:
 
 
 def revoke_executor(executor_id: str) -> dict[str, Any]:
-    _require_mock_mode()
     conn = storage._connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -323,7 +325,7 @@ def require_executor(
     x_executor_token: str | None = Header(default=None, alias="X-Executor-Token"),
 ) -> dict[str, Any]:
     try:
-        _require_mock_mode()
+        _require_executor_mode()
     except RemediationJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     enrollment = authenticate_executor(x_executor_token)
@@ -524,7 +526,7 @@ def _get_simulation(conn, simulation_id: str):
 
 
 def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
-    _require_mock_mode()
+    executor_mode = _require_executor_mode()
     if not idempotency_key or len(idempotency_key) > 128:
         raise RemediationJobError(422, "A non-empty idempotency key of at most 128 characters is required")
     conn = storage._connect()
@@ -544,13 +546,19 @@ def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
             (idempotency_key,),
         ).fetchone()
         if existing:
-            if existing["plan_id"] != plan_id or existing["plan_digest"] != plan_digest:
+            if (
+                existing["plan_id"] != plan_id
+                or existing["plan_digest"] != plan_digest
+                or existing["executor_mode"] != executor_mode
+            ):
                 raise RemediationJobError(409, "Idempotency key was already used for a different simulation request")
             result = _simulation_public(existing)
             conn.commit()
             return result
 
         machine_id, request = _validate_plan_current(conn, plan)
+        request["executor_mode"] = executor_mode
+        request["policy_version"] = "phase2-apt-simulation-v1" if executor_mode == APT_SIMULATION_MODE else "phase1-mock-v1"
         enrollment = conn.execute(
             "SELECT executor_id FROM executor_enrollments "
             "WHERE asset_key=? AND machine_id=? AND status='active'",
@@ -565,16 +573,17 @@ def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
         conn.execute(
             """
             INSERT INTO remediation_simulations(
-                simulation_id, plan_id, asset_key, executor_id, simulation_mode,
+                simulation_id, plan_id, asset_key, executor_id, simulation_mode, executor_mode,
                 status, idempotency_key, plan_digest, request_json, result_json,
                 transaction_digest, created_at, updated_at, expires_at, claimed_at, finished_at
-            ) VALUES (?, ?, ?, ?, 'mock', 'queued', ?, ?, ?, '{}', '', ?, ?, ?, NULL, NULL)
+            ) VALUES (?, ?, ?, ?, 'mock', ?, 'queued', ?, ?, ?, '{}', '', ?, ?, ?, NULL, NULL)
             """,
             (
                 simulation_id,
                 plan_id,
                 request["asset_key"],
                 enrollment["executor_id"],
+                executor_mode,
                 idempotency_key,
                 plan_digest,
                 _canonical_json(request),
@@ -591,7 +600,7 @@ def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
             event_type="remediation.simulation.queued",
             actor_type="admin",
             actor_id="admin_api_key",
-            details={"plan_id": plan_id, "plan_digest": plan_digest, "mode": MOCK_MODE},
+            details={"plan_id": plan_id, "plan_digest": plan_digest, "executor_mode": executor_mode},
         )
         row = _get_simulation(conn, simulation_id)
         conn.commit()
@@ -604,7 +613,7 @@ def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
 
 
 def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, Any] | None:
-    _require_mock_mode()
+    _require_executor_mode()
     if str(machine_id or "") != str(enrollment.get("machine_id") or ""):
         raise RemediationJobError(403, "Executor machine_id does not match its enrolled host identity")
     conn = storage._connect()
@@ -674,7 +683,9 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
             "simulation_id": claimed["simulation_id"],
             "asset_key": claimed["asset_key"],
             "machine_id": enrollment["machine_id"],
-            "simulation_mode": "mock",
+            "simulation_mode": claimed["simulation_mode"],
+            "executor_mode": claimed["executor_mode"] or MOCK_MODE,
+            "execution_enabled": False,
             "plan_digest": claimed["plan_digest"],
             "request": public["request"],
             "status": "running",
@@ -691,7 +702,7 @@ def submit_simulation_result(
     simulation_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    _require_mock_mode()
+    active_mode = _require_executor_mode()
     if str(payload.get("machine_id") or "") != str(enrollment.get("machine_id") or ""):
         raise RemediationJobError(403, "Result machine_id does not match the enrolled host identity")
 
@@ -702,6 +713,9 @@ def submit_simulation_result(
         row = _get_simulation(conn, simulation_id)
         if row["executor_id"] != enrollment["executor_id"] or row["asset_key"] != enrollment["asset_key"]:
             raise RemediationJobError(403, "Simulation job is not assigned to this executor")
+        job_mode = row["executor_mode"] or MOCK_MODE
+        if active_mode != job_mode or payload.get("executor_mode", MOCK_MODE) != job_mode:
+            raise RemediationJobError(409, "Executor mode does not match the queued simulation")
         if row["status"] != "running":
             raise RemediationJobError(409, "Only a running simulation can accept a result")
         now = _now()
@@ -744,7 +758,21 @@ def submit_simulation_result(
 
         request = _load_json(row["request_json"], {})
         changes = payload.get("transaction") or []
-        reasons: list[str] = []
+        worker_status = str(payload.get("result_status") or "passed").strip().lower()
+        if worker_status not in {"passed", "blocked", "failed"}:
+            raise RemediationJobError(422, "Unsupported executor simulation result status")
+        supplied_reasons = payload.get("blocked_reasons") or []
+        if not isinstance(supplied_reasons, list):
+            raise RemediationJobError(422, "blocked_reasons must be an array")
+        reasons: list[str] = [
+            str(value).strip()[:1000]
+            for value in supplied_reasons[:20]
+            if str(value).strip()
+        ]
+        if worker_status == "blocked" and not reasons:
+            reasons.append("Host Executor blocked the simulation without a detailed reason")
+        if worker_status == "failed" and not reasons:
+            reasons.append("Host Executor failed to complete the simulation")
         by_package: dict[str, dict[str, Any]] = {}
         normalized_changes: list[dict[str, Any]] = []
 
@@ -788,20 +816,25 @@ def submit_simulation_result(
             if change["target_version"] != target["target_version"]:
                 reasons.append(f"simulated target version differs from the approved candidate for {package}")
 
-        if not normalized_changes:
+        if not normalized_changes and worker_status == "passed":
             reasons.append("simulation transaction is empty")
 
         normalized_changes.sort(key=lambda value: value["package"])
         transaction_digest = _digest(normalized_changes)
-        passed = not reasons
+        passed = worker_status == "passed" and not reasons
+        status = "passed" if passed else ("failed" if worker_status == "failed" else "blocked")
         result = {
-            "mode": "mock",
-            "status": "passed" if passed else "blocked",
+            "mode": job_mode,
+            "status": status,
+            "worker_status": worker_status,
             "transaction": normalized_changes,
             "blocked_reasons": list(dict.fromkeys(reasons)),
-            "note": "Synthetic Phase 1 transaction data; no APT or DPKG command was executed.",
+            "note": (
+                "Synthetic Phase 1 transaction data; no APT or DPKG command was executed."
+                if job_mode == MOCK_MODE
+                else "APT simulation only; no package was downloaded, unpacked or installed."
+            ),
         }
-        status = "passed" if passed else "blocked"
         now_text = now.isoformat()
         conn.execute(
             """
@@ -859,7 +892,9 @@ def get_simulation(simulation_id: str) -> dict[str, Any] | None:
 def approve_simulation(
     simulation_id: str, idempotency_key: str, actor_id: str = "admin_api_key"
 ) -> dict[str, Any]:
-    _require_mock_mode()
+    active_mode = _require_executor_mode()
+    if active_mode != MOCK_MODE:
+        raise RemediationJobError(409, "Approval workflow is disabled outside mock mode in Phase 2")
     if not idempotency_key or len(idempotency_key) > 128:
         raise RemediationJobError(422, "A non-empty idempotency key of at most 128 characters is required")
     conn = storage._connect()
@@ -881,7 +916,11 @@ def approve_simulation(
             return _execution_public(existing, execution)
 
         simulation = _get_simulation(conn, simulation_id)
-        if simulation["status"] != "passed" or simulation["simulation_mode"] != "mock":
+        if (
+            simulation["status"] != "passed"
+            or simulation["simulation_mode"] != "mock"
+            or (simulation["executor_mode"] or MOCK_MODE) != MOCK_MODE
+        ):
             raise RemediationJobError(409, "Only a passed mock simulation can receive a workflow-only approval")
         stored_result = _load_json(simulation["result_json"], {})
         stored_transaction = stored_result.get("transaction") if isinstance(stored_result, dict) else None
