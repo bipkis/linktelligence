@@ -226,6 +226,30 @@ def _assess_finding(
             "grype_fixed_versions": fixed_versions,
         }
 
+    installed = str(row["installed_version"] or "").strip()
+    if fixed_versions and installed:
+        installed_checks = [
+            _debian_version_compare(installed, fixed) for fixed in fixed_versions
+        ]
+        if any(result is True for result in installed_checks):
+            return {
+                "status": "unknown",
+                "source": "Grype + installed package version",
+                "source_urls": [],
+                "reviewed_at": "",
+                "reason": (
+                    "The installed package version already satisfies a Grype-reported "
+                    "fixed-version threshold, but Grype still reports the CVE. Refresh "
+                    "the vulnerability database and verify the package/advisory match."
+                ),
+                "applicability": "not_reviewed",
+                "grype_fix_state": fix_state,
+                "grype_fixed_versions": fixed_versions,
+                "apt_candidate_version": candidate,
+                "apt_policy_status": package_policy.get("status") or apt_policy.get("status", "unknown"),
+                "apt_policy_checked_at": checked_at,
+            }
+
     if fix_state in {"not-affected", "not_affected", "not applicable", "not_applicable"}:
         status = "not_applicable"
         reason = "Grype explicitly reports this match as not affected."

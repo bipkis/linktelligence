@@ -347,6 +347,25 @@ def _upsert_asset(
     macs = [_normal_mac(x) for x in mac_addresses]
     macs = [x for x in macs if x]
     metadata_text = json.dumps(metadata or {}, ensure_ascii=False, separators=(",", ":"), default=str)
+    if asset_key:
+        existing_row = conn.execute(
+            "SELECT metadata_json FROM assets WHERE asset_key=?",
+            (asset_key,),
+        ).fetchone()
+        if existing_row:
+            try:
+                existing_metadata = json.loads(existing_row["metadata_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                existing_metadata = {}
+            if not isinstance(existing_metadata, dict):
+                existing_metadata = {}
+            incoming_metadata = metadata if isinstance(metadata, dict) else {}
+            metadata_text = json.dumps(
+                {**existing_metadata, **incoming_metadata},
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
     conn.execute("""
         INSERT INTO assets(
             asset_key, hostname, primary_ip, mac_address, asset_type,

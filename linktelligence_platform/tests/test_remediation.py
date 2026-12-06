@@ -7,7 +7,7 @@ from linktelligence_platform.remediation import (
     get_remediation_plan,
     list_remediation_plans,
 )
-from linktelligence_platform.storage import list_findings_page, record_agent_report
+from linktelligence_platform.storage import get_asset, list_findings_page, record_agent_report, record_external_report
 
 
 def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
@@ -224,3 +224,47 @@ def test_arm64_kernel_cve_is_not_applicable_by_curated_architecture_scope(
     assert "x86-specific" in assessment["reason"]
     assert assessment["source_urls"]
     assert plan["summary"]["not_applicable"] == 1
+
+
+
+def test_external_inventory_preserves_latest_agent_apt_policy(tmp_path, monkeypatch):
+    db = tmp_path / "remediation-metadata-merge.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    asset_key = record_agent_report("agent-policy-report", {
+        "hostname": "pi-metadata-host",
+        "machine_id": "pi-metadata-machine",
+        "ip_addresses": ["192.0.2.43"],
+        "os_name": "Debian GNU/Linux",
+        "os_version": "13",
+        "os_id": "debian",
+        "os_codename": "trixie",
+        "architecture": "arm64",
+        "apt_policy": {
+            "status": "checked",
+            "checked_at": "2026-12-06T00:00:00+00:00",
+            "packages": {
+                "python3-jwt": {
+                    "installed_version": "2.10.1-2+deb13u1",
+                    "candidate_version": "2.10.1-2+deb13u1",
+                    "status": "current",
+                }
+            },
+        },
+        "findings": [],
+    })
+
+    record_external_report("network-report", {
+        "hosts": [{
+            "address": "192.0.2.43",
+            "hostnames": ["pi-metadata-host"],
+            "services": [{"port": 22, "protocol": "tcp", "name": "ssh"}],
+        }],
+        "findings": [],
+    })
+
+    asset = get_asset(asset_key)
+    assert asset is not None
+    assert asset["metadata"]["os_codename"] == "trixie"
+    assert asset["metadata"]["apt_policy"]["packages"]["python3-jwt"]["candidate_version"] == "2.10.1-2+deb13u1"
