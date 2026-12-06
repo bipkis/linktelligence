@@ -237,8 +237,13 @@ def test_parser_classifies_apt_operations_fail_closed(tmp_path, output, expected
 
 
 def test_apt_lists_must_be_present_and_fresh(tmp_path):
-    with pytest.raises(ExecutorBlocked, match="empty"):
+    with pytest.raises(ExecutorBlocked, match="unavailable"):
         _check_apt_lists_fresh(tmp_path / "missing", 3600)
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ExecutorBlocked, match="empty"):
+        _check_apt_lists_fresh(empty, 3600)
 
     lists = tmp_path / "lists"
     lists.mkdir()
