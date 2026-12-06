@@ -799,7 +799,14 @@ class HostExecutor:
         self.machine_id_path = machine_id_path
 
     def run_once(self) -> bool:
-        machine_id = read_machine_id(self.machine_id_path)
+        machine_id, architecture = _check_supported_host(
+            self.simulator.paths,
+            self.machine_id_path,
+            self.simulator.os_release_path,
+            min(self.config.command_timeout_seconds, 10),
+        )
+        if architecture != "amd64":
+            raise ExecutorBlocked("Phase 2 supports Debian amd64 only")
         job = self.api.claim(machine_id)
         if job is None:
             return False
