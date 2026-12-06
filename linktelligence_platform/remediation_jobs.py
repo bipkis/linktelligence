@@ -579,7 +579,7 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
         for row in expired:
             conn.execute(
                 "UPDATE remediation_simulations SET status='expired', updated_at=?, finished_at=? "
-                "WHERE simulation_id=? AND status='queued'",
+                "WHERE simulation_id=? AND status IN ('queued', 'running')",
                 (now_text, now_text, row["simulation_id"]),
             )
             _audit(
