@@ -276,7 +276,7 @@ python -m pytest -v linktelligence_platform/tests/test_remediation_jobs.py
 
 ## Phase 2: native APT simulation-only Host Executor
 
-Phase 2 adds a separate native worker for **Debian 13 amd64 only**. It is not part of the
+Phase 2 adds a separate native worker for **Debian 13 amd64 and arm64**. It is not part of the
 API container and is not an extension of the read-only Grype scanner. The worker polls
 the API over HTTPS (HTTP is accepted only for loopback), verifies the local
 `/etc/machine-id`, OS release, dpkg architecture, installed package versions, held
