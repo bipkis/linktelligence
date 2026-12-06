@@ -170,8 +170,11 @@ def _request():
     }
 
 
-def test_apt_simulator_runs_fixed_read_only_command_and_parses_upgrade(tmp_path):
-    simulator, capture, _ = _fake_host(tmp_path)
+@pytest.mark.parametrize("architecture", ["amd64", "arm64"])
+def test_apt_simulator_runs_fixed_read_only_command_and_parses_upgrade(
+    tmp_path, architecture
+):
+    simulator, capture, _ = _fake_host(tmp_path, architecture=architecture)
     result = simulator.simulate(_request(), MACHINE_ID)
 
     assert result.result_status == "passed"
@@ -511,6 +514,16 @@ else:
     assert result.result_status == "passed"
     assert result.transaction[0]["package"] == "openssl"
 
+def test_apt_simulator_rejects_unsupported_architecture_before_apt(tmp_path):
+    simulator, capture, _ = _fake_host(tmp_path, architecture="armhf")
+
+    result = simulator.simulate(_request(), MACHINE_ID)
+
+    assert result.result_status == "blocked"
+    assert any("amd64 and arm64 only" in reason for reason in result.blocked_reasons)
+    assert not capture.exists()
+
+
 def test_host_executor_rejects_unsupported_host_before_claiming(tmp_path):
     simulator, _, machine_id_path = _fake_host(tmp_path)
     simulator.os_release_path.write_text(
@@ -573,8 +586,11 @@ def test_executor_rejects_command_timeout_beyond_job_ttl_budget(tmp_path):
     with pytest.raises(ExecutorError, match="between 10 and 900"):
         load_config(config_path)
 
-def test_host_executor_submits_native_simulation_result(tmp_path):
-    simulator, capture, machine_id_path = _fake_host(tmp_path)
+@pytest.mark.parametrize("architecture", ["amd64", "arm64"])
+def test_host_executor_submits_native_simulation_result(tmp_path, architecture):
+    simulator, capture, machine_id_path = _fake_host(
+        tmp_path, architecture=architecture
+    )
 
     class FakeAPI:
         submitted = None
