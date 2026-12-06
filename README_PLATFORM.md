@@ -359,7 +359,7 @@ Enrollment is performed only after the control plane is deliberately configured 
   "poll_interval_seconds": 15,
   "request_timeout_seconds": 15,
   "command_timeout_seconds": 300,
-  "apt_list_max_age_seconds": 604800
+  "apt_list_max_age_seconds": 2592000
 }
 ```
 
@@ -382,10 +382,16 @@ Run worker unit tests without invoking host APT:
 python -m pytest -v cve_researcher/tests/test_host_executor.py
 ```
 
-The worker checks all top-level APT list metadata files and blocks if any are older than
-the configured `apt_list_max_age_seconds` (default seven days). A job expires after one
-hour; local command timeout is capped at 900 seconds. It also holds shared
-POSIX read locks on the DPKG frontend, DPKG database and APT lists lock files while it
+The worker asks `apt-get indextargets` for the downloaded binary `Packages` indexes,
+requires each target to be authenticated (`Trusted: yes`) and verifies that the target
+files exist below the APT lists directory. It validates each local `InRelease`/`Release`
+Date and honors `Valid-Until` when present. For repositories that omit `Valid-Until`,
+Linktelligence applies a stricter 30-day maximum age by default (configurable with
+`apt_list_max_age_seconds`); this is stricter than APT's default `Acquire::Max-ValidTime=0`.
+It deliberately does not use individual Package/Translation/icon file mtimes as a freshness
+signal, because unchanged indexes can remain untouched after a successful `apt-get update`.
+A job expires after one hour; local command timeout is capped at 900 seconds. It also holds
+shared POSIX read locks on the DPKG frontend, DPKG database and APT lists lock files while it
 checks state and runs the simulation. A concurrent package-manager operation therefore
 causes the job to block instead of racing the simulation. It runs `dpkg --audit`
 read-only, rejects held or Essential packages anywhere in the proposed transaction,
