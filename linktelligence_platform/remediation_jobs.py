@@ -152,15 +152,20 @@ def _simulation_public(row: Any) -> dict[str, Any]:
 
 
 def _get_machine_id(conn, asset_key: str) -> str:
-    row = conn.execute(
+    rows = conn.execute(
         """
         SELECT alias_value FROM asset_aliases
         WHERE asset_key=? AND alias_type='machine_id'
-        ORDER BY created_at LIMIT 1
+        ORDER BY created_at DESC, alias_value
         """,
         (asset_key,),
-    ).fetchone()
-    return str(row["alias_value"] or "") if row else ""
+    ).fetchall()
+    identities = list(dict.fromkeys(str(row["alias_value"] or "") for row in rows))
+    # Multiple machine IDs for one asset are ambiguous. Refuse enrollment/simulation
+    # rather than silently selecting a stale identity.
+    if len(identities) != 1:
+        return ""
+    return identities[0]
 
 
 def enroll_executor(asset_key: str) -> dict[str, Any]:
@@ -238,6 +243,27 @@ def revoke_executor(executor_id: str) -> dict[str, Any]:
                 "WHERE executor_id=? AND status='active'",
                 (now, executor_id),
             )
+            pending_jobs = conn.execute(
+                "SELECT simulation_id, asset_key FROM remediation_simulations "
+                "WHERE executor_id=? AND status IN ('queued', 'running')",
+                (executor_id,),
+            ).fetchall()
+            for job in pending_jobs:
+                conn.execute(
+                    "UPDATE remediation_simulations SET status='failed', updated_at=?, finished_at=? "
+                    "WHERE simulation_id=? AND status IN ('queued', 'running')",
+                    (now, now, job["simulation_id"]),
+                )
+                _audit(
+                    conn,
+                    aggregate_type="simulation",
+                    aggregate_id=job["simulation_id"],
+                    asset_key=job["asset_key"],
+                    event_type="remediation.simulation.failed",
+                    actor_type="system",
+                    actor_id="remediation_jobs",
+                    details={"reason": "executor_enrollment_revoked"},
+                )
             _audit(
                 conn,
                 aggregate_type="executor",
@@ -547,7 +573,7 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
         now_text = now.isoformat()
         expired = conn.execute(
             "SELECT simulation_id, asset_key FROM remediation_simulations "
-            "WHERE executor_id=? AND status='queued' AND expires_at<=?",
+            "WHERE executor_id=? AND status IN ('queued', 'running') AND expires_at<=?",
             (enrollment["executor_id"], now_text),
         ).fetchall()
         for row in expired:
@@ -814,6 +840,15 @@ def approve_simulation(
         simulation = _get_simulation(conn, simulation_id)
         if simulation["status"] != "passed" or simulation["simulation_mode"] != "mock":
             raise RemediationJobError(409, "Only a passed mock simulation can receive a workflow-only approval")
+        stored_result = _load_json(simulation["result_json"], {})
+        stored_transaction = stored_result.get("transaction") if isinstance(stored_result, dict) else None
+        if (
+            stored_result.get("status") != "passed"
+            or not isinstance(stored_transaction, list)
+            or not simulation["transaction_digest"]
+            or _digest(stored_transaction) != simulation["transaction_digest"]
+        ):
+            raise RemediationJobError(409, "Simulation result digest is invalid; approval is blocked")
         now = _now()
         expiry = _parse_time(simulation["expires_at"])
         if expiry is None or expiry <= now:
@@ -853,7 +888,12 @@ def approve_simulation(
             raise RemediationJobError(409, "Simulation already has an approval record")
 
         approval_id = str(uuid.uuid4())
-        ttl = int(os.getenv("REMEDIATION_APPROVAL_TTL_SECONDS", str(DEFAULT_APPROVAL_TTL_SECONDS)))
+        try:
+            ttl = int(os.getenv(
+                "REMEDIATION_APPROVAL_TTL_SECONDS", str(DEFAULT_APPROVAL_TTL_SECONDS)
+            ))
+        except ValueError:
+            raise RemediationJobError(503, "REMEDIATION_APPROVAL_TTL_SECONDS is invalid")
         ttl = max(60, min(ttl, 3600))
         expires_at = _add_seconds(now, ttl)
         conn.execute(
