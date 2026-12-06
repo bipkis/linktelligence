@@ -191,6 +191,17 @@ from the Grype agent.
 
 The scanner defaults to TCP connect/service detection and a capped top-port set; Nuclei checks discovered HTTP(S) endpoints. CVE_MAX_TARGETS defaults to 256 addresses per request. No target is accepted unless every address is inside the explicit allowlist.
 
+## Remediation Planner and Executor status
+
+The current Remediation Planner is **draft-only**. It stores advisory plans after checking
+Grype fixed-version evidence against identity-verified host APT metadata. Creating or
+reading a plan does not run package-manager commands; `execution_enabled` remains
+`false`. A future Executor is design-only and is not shipped or enabled.
+
+See [Remediation Executor design proposal](docs/REMEDIATION_EXECUTOR_DESIGN.md) for the
+proposed host-side worker, APT simulation, approval binding, fail-closed policy, audit
+trail and phased release gates.
+
 ## Tests
 
 Run the GNN tests from their package directory so the existing `server` imports resolve:
