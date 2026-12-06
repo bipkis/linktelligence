@@ -13,7 +13,6 @@ import logging
 import os
 import re
 import shlex
-import signal
 import stat
 import subprocess
 import sys
@@ -29,6 +28,7 @@ from typing import Any, Sequence
 LOG = logging.getLogger("linktelligence.host_executor")
 MAX_HTTP_RESPONSE_BYTES = 1_000_000
 MAX_COMMAND_OUTPUT_BYTES = 4_000_000
+MAX_CONFIG_BYTES = 16_384
 MAX_PACKAGES_PER_JOB = 20
 MAX_TRANSACTION_ENTRIES = 100
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
@@ -118,23 +118,50 @@ def _validate_server_url(value: str) -> str:
 
 def load_config(path: str | Path) -> ExecutorConfig:
     config_path = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        link_info = config_path.lstat()
-        info = config_path.stat()
+        fd = os.open(config_path, flags)
     except OSError as exc:
-        raise ExecutorError(f"Cannot stat executor config: {exc}") from exc
-    if stat.S_ISLNK(link_info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ExecutorError("Executor config must be a regular, non-symlink file")
-    if os.name == "posix":
-        if stat.S_IMODE(info.st_mode) & 0o077:
-            raise ExecutorError("Executor config permissions must be 0600 or stricter")
-        if os.geteuid() == 0 and info.st_uid != 0:
-            raise ExecutorError("Root-run executor config must be owned by root")
+        raise ExecutorError(f"Cannot safely open executor config: {exc}") from exc
 
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ExecutorError(f"Cannot read executor config: {exc}") from exc
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ExecutorError("Executor config must be a regular, non-symlink file")
+        if os.name == "posix":
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise ExecutorError("Executor config permissions must be 0600 or stricter")
+            if os.geteuid() == 0:
+                if info.st_uid != 0:
+                    raise ExecutorError("Root-run executor config must be owned by root")
+                try:
+                    parent_info = config_path.parent.lstat()
+                except OSError as exc:
+                    raise ExecutorError("Cannot verify executor config directory") from exc
+                if (
+                    not stat.S_ISDIR(parent_info.st_mode)
+                    or stat.S_ISLNK(parent_info.st_mode)
+                    or parent_info.st_uid != 0
+                    or stat.S_IMODE(parent_info.st_mode) & 0o022
+                ):
+                    raise ExecutorError(
+                        "Root-run executor config directory must be root-owned and not group/world-writable"
+                    )
+
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
+            raw_text = stream.read(MAX_CONFIG_BYTES + 1)
+        if len(raw_text.encode("utf-8")) > MAX_CONFIG_BYTES:
+            raise ExecutorError("Executor config exceeds the size limit")
+    except Exception:
+        os.close(fd)
+        raise
+    else:
+        os.close(fd)
+
+    try:
+        raw = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ExecutorError(f"Cannot parse executor config: {exc}") from exc
     if not isinstance(raw, dict):
         raise ExecutorError("Executor config must be a JSON object")
     allowed = {
@@ -150,8 +177,8 @@ def load_config(path: str | Path) -> ExecutorConfig:
         raise ExecutorError(f"Unexpected executor config field(s): {sorted(unexpected)}")
 
     token = str(raw.get("token") or "")
-    if len(token) < 32 or len(token) > 256:
-        raise ExecutorError("Executor token has an invalid length")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
+        raise ExecutorError("Executor token has an invalid format or length")
     try:
         poll_interval = float(raw.get("poll_interval_seconds", 15))
         request_timeout = float(raw.get("request_timeout_seconds", 15))
@@ -176,7 +203,6 @@ def load_config(path: str | Path) -> ExecutorConfig:
         command_timeout_seconds=command_timeout,
         apt_list_max_age_seconds=apt_list_age,
     )
-
 
 def read_machine_id(path: str | Path = "/etc/machine-id") -> str:
     try:
@@ -285,8 +311,10 @@ def _validate_package_target(item: Any) -> dict[str, str]:
 
 
 def _base_package_name(package: str, architecture: str) -> str:
-    suffix = f":{architecture}"
-    return package[:-len(suffix)] if package.endswith(suffix) else package
+    for suffix in (f":{architecture}", ":all"):
+        if package.endswith(suffix):
+            return package[:-len(suffix)]
+    return package
 
 
 def _compare_versions(
@@ -733,7 +761,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 class ExecutorAPI:
     def __init__(self, config: ExecutorConfig):
         self.config = config
-        self.opener = urllib.request.build_opener(_NoRedirectHandler())
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self.config.server_url}{path}"

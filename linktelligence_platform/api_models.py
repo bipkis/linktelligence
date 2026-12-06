@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class TopologyAssetMetadata(BaseModel):
@@ -80,6 +80,13 @@ class ExecutorSimulationResultRequest(BaseModel):
     result_status: Literal["passed", "blocked", "failed"] = "passed"
     blocked_reasons: list[str] = Field(default_factory=list, max_length=20)
     transaction: list[ExecutorPackageChange] = Field(default_factory=list, max_length=500)
+
+    @field_validator("blocked_reasons")
+    @classmethod
+    def validate_blocked_reason_lengths(cls, value: list[str]) -> list[str]:
+        if any(len(reason) > 1000 for reason in value):
+            raise ValueError("blocked reason entries must not exceed 1000 characters")
+        return value
 
 
 class RemediationApprovalRequest(BaseModel):

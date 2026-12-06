@@ -869,7 +869,7 @@ def submit_simulation_result(
                 "transaction_digest": transaction_digest,
                 "transaction_entries": len(normalized_changes),
                 "blocked_reasons": result["blocked_reasons"],
-                "mode": "mock",
+                "mode": job_mode,
             },
         )
         updated = _get_simulation(conn, simulation_id)
