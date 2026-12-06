@@ -365,7 +365,7 @@ def test_apt_simulator_refuses_to_run_while_package_manager_lock_is_held(tmp_pat
             _acquire_package_manager_read_locks([lock_path])
     finally:
         if lock_process.stdin is not None:
-            lock_process.stdin.write("stop\\n")
+            lock_process.stdin.write("stop\n")
             lock_process.stdin.flush()
         lock_process.wait(timeout=5)
 
