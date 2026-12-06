@@ -1,0 +1,1042 @@
+"""Mock-only remediation job workflow for Phase 1.
+
+This module deliberately contains no subprocess, APT, DPKG or shell execution.
+The mock executor accepts synthetic transaction records so API state, host
+binding, idempotency and audit behavior can be tested before a real worker exists.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import Header, HTTPException
+
+from . import storage
+from .remediation import _ensure_plan_table
+
+
+MOCK_MODE = "mock"
+SIMULATION_TTL_SECONDS = 900
+DEFAULT_APPROVAL_TTL_SECONDS = 900
+DEFAULT_APT_MAX_AGE_SECONDS = 86400
+
+
+class RemediationJobError(Exception):
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _require_mock_mode() -> None:
+    mode = os.getenv("REMEDIATION_EXECUTOR_MODE", "disabled").strip().lower()
+    if mode != MOCK_MODE:
+        raise RemediationJobError(
+            503,
+            "Remediation job workflow is disabled. Phase 1 supports only explicit mock mode.",
+        )
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _now_text() -> str:
+    return _now().isoformat()
+
+
+def _add_seconds(value: datetime, seconds: int) -> str:
+    return (value + timedelta(seconds=seconds)).isoformat()
+
+
+def _parse_time(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
+    )
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _load_json(value: Any, default: Any) -> Any:
+    try:
+        parsed = json.loads(value or "")
+    except (TypeError, json.JSONDecodeError):
+        return default
+    return parsed
+
+
+def _audit(
+    conn,
+    *,
+    aggregate_type: str,
+    aggregate_id: str,
+    asset_key: str,
+    event_type: str,
+    actor_type: str,
+    actor_id: str,
+    details: dict[str, Any] | None = None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO remediation_audit_events(
+            aggregate_type, aggregate_id, asset_key, event_type,
+            actor_type, actor_id, details_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            aggregate_type,
+            aggregate_id,
+            asset_key,
+            event_type,
+            actor_type,
+            actor_id,
+            _canonical_json(details or {}),
+            _now_text(),
+        ),
+    )
+
+
+def _executor_public(row: Any) -> dict[str, Any]:
+    return {
+        "executor_id": row["executor_id"],
+        "asset_key": row["asset_key"],
+        "machine_id": row["machine_id"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "last_seen_at": row["last_seen_at"],
+        "revoked_at": row["revoked_at"],
+    }
+
+
+def _simulation_public(row: Any) -> dict[str, Any]:
+    return {
+        "simulation_id": row["simulation_id"],
+        "plan_id": row["plan_id"],
+        "asset_key": row["asset_key"],
+        "executor_id": row["executor_id"],
+        "simulation_mode": row["simulation_mode"],
+        "status": row["status"],
+        "idempotency_key": row["idempotency_key"],
+        "plan_digest": row["plan_digest"],
+        "request": _load_json(row["request_json"], {}),
+        "result": _load_json(row["result_json"], {}),
+        "transaction_digest": row["transaction_digest"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "expires_at": row["expires_at"],
+        "claimed_at": row["claimed_at"],
+        "finished_at": row["finished_at"],
+        "execution_enabled": False,
+    }
+
+
+def _get_machine_id(conn, asset_key: str) -> str:
+    row = conn.execute(
+        """
+        SELECT alias_value FROM asset_aliases
+        WHERE asset_key=? AND alias_type='machine_id'
+        ORDER BY created_at LIMIT 1
+        """,
+        (asset_key,),
+    ).fetchone()
+    return str(row["alias_value"] or "") if row else ""
+
+
+def enroll_executor(asset_key: str) -> dict[str, Any]:
+    """Issue a one-time host-scoped token. Raw token material is never persisted."""
+    _require_mock_mode()
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        asset = conn.execute(
+            "SELECT asset_key FROM assets WHERE asset_key=?", (asset_key,)
+        ).fetchone()
+        if asset is None:
+            raise RemediationJobError(404, "Asset not found")
+        machine_id = _get_machine_id(conn, asset_key)
+        if not machine_id:
+            raise RemediationJobError(
+                409, "Executor enrollment requires a stable machine_id alias for this asset"
+            )
+        active = conn.execute(
+            "SELECT executor_id FROM executor_enrollments "
+            "WHERE asset_key=? AND status='active'",
+            (asset_key,),
+        ).fetchone()
+        if active:
+            raise RemediationJobError(409, "An active executor is already enrolled for this asset")
+
+        executor_id = str(uuid.uuid4())
+        token = secrets.token_urlsafe(32)
+        now = _now_text()
+        conn.execute(
+            """
+            INSERT INTO executor_enrollments(
+                executor_id, asset_key, machine_id, token_sha256,
+                status, created_at, last_seen_at, revoked_at
+            ) VALUES (?, ?, ?, ?, 'active', ?, NULL, NULL)
+            """,
+            (executor_id, asset_key, machine_id, _token_digest(token), now),
+        )
+        _audit(
+            conn,
+            aggregate_type="executor",
+            aggregate_id=executor_id,
+            asset_key=asset_key,
+            event_type="executor.enrolled",
+            actor_type="admin",
+            actor_id="admin_api_key",
+            details={"credential_delivery": "one_time_response", "mode": MOCK_MODE},
+        )
+        row = conn.execute(
+            "SELECT * FROM executor_enrollments WHERE executor_id=?", (executor_id,)
+        ).fetchone()
+        conn.commit()
+        return {**_executor_public(row), "token": token, "token_warning": "Shown once; only its SHA-256 digest is stored."}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def revoke_executor(executor_id: str) -> dict[str, Any]:
+    _require_mock_mode()
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM executor_enrollments WHERE executor_id=?", (executor_id,)
+        ).fetchone()
+        if row is None:
+            raise RemediationJobError(404, "Executor enrollment not found")
+        if row["status"] == "active":
+            now = _now_text()
+            conn.execute(
+                "UPDATE executor_enrollments SET status='revoked', revoked_at=? "
+                "WHERE executor_id=? AND status='active'",
+                (now, executor_id),
+            )
+            _audit(
+                conn,
+                aggregate_type="executor",
+                aggregate_id=executor_id,
+                asset_key=row["asset_key"],
+                event_type="executor.revoked",
+                actor_type="admin",
+                actor_id="admin_api_key",
+            )
+        updated = conn.execute(
+            "SELECT * FROM executor_enrollments WHERE executor_id=?", (executor_id,)
+        ).fetchone()
+        conn.commit()
+        return _executor_public(updated)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def authenticate_executor(token: str | None) -> dict[str, Any] | None:
+    if not token:
+        return None
+    token_hash = _token_digest(token)
+    conn = storage._connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM executor_enrollments "
+            "WHERE token_sha256=? AND status='active'",
+            (token_hash,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def require_executor(
+    x_executor_token: str | None = Header(default=None, alias="X-Executor-Token"),
+) -> dict[str, Any]:
+    try:
+        _require_mock_mode()
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    enrollment = authenticate_executor(x_executor_token)
+    if enrollment is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing executor token")
+    return enrollment
+
+
+def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Fail closed unless plan, APT snapshot, findings and enrolled host still agree."""
+    asset_key = str(plan.get("asset", {}).get("asset_key") or "")
+    if not asset_key:
+        raise RemediationJobError(422, "Plan has no asset identity")
+    asset = conn.execute(
+        "SELECT * FROM assets WHERE asset_key=?", (asset_key,)
+    ).fetchone()
+    if asset is None:
+        raise RemediationJobError(409, "Plan asset no longer exists")
+
+    machine_id = _get_machine_id(conn, asset_key)
+    if not machine_id:
+        raise RemediationJobError(409, "Asset has no stable machine_id identity")
+
+    if str(plan.get("status")) != "draft" or plan.get("execution_enabled") is not False:
+        raise RemediationJobError(409, "Only non-executable draft plans can be simulated")
+
+    current_arch = str(asset["architecture"] or "").strip().lower()
+    planned_arch = str(plan.get("asset", {}).get("architecture") or "").strip().lower()
+    if not current_arch or current_arch != planned_arch:
+        raise RemediationJobError(409, "Asset architecture changed since the plan was created")
+
+    metadata = _load_json(asset["metadata_json"], {})
+    apt_policy = metadata.get("apt_policy") if isinstance(metadata.get("apt_policy"), dict) else {}
+    if str(apt_policy.get("status") or "").lower() != "checked":
+        raise RemediationJobError(409, "Current host APT metadata is not checked")
+
+    checked_at = str(apt_policy.get("checked_at") or "")
+    planned_checked_at = str(plan.get("asset", {}).get("apt_policy_checked_at") or "")
+    if not checked_at or checked_at != planned_checked_at:
+        raise RemediationJobError(409, "APT metadata changed since the plan was created; create a fresh plan")
+
+    checked_time = _parse_time(checked_at)
+    if checked_time is None:
+        raise RemediationJobError(409, "APT metadata timestamp is invalid")
+    max_age = int(os.getenv("REMEDIATION_APT_MAX_AGE_SECONDS", str(DEFAULT_APT_MAX_AGE_SECONDS)))
+    age_seconds = (_now() - checked_time).total_seconds()
+    if age_seconds < -60 or age_seconds > max_age:
+        raise RemediationJobError(409, "APT metadata is stale; refresh inventory and create a fresh plan")
+
+    apt_arch = str(apt_policy.get("architecture") or "").strip().lower()
+    if apt_arch != current_arch:
+        raise RemediationJobError(409, "APT architecture no longer matches the enrolled host")
+
+    packages = apt_policy.get("packages") if isinstance(apt_policy.get("packages"), dict) else {}
+    finding_keys: list[str] = []
+    package_targets: list[dict[str, Any]] = []
+
+    for item in plan.get("items") or []:
+        if (
+            item.get("proposed_operation") != "apt_package_upgrade"
+            or item.get("remediation_status") != "fix_available"
+            or item.get("apt_identity_verified") is not True
+        ):
+            raise RemediationJobError(
+                422, "Simulation accepts only identity-verified fix_available package upgrades"
+            )
+        package = str(item.get("package") or "")
+        installed = str(item.get("installed_version") or "")
+        apt_package = packages.get(package)
+        if not isinstance(apt_package, dict):
+            raise RemediationJobError(409, f"APT metadata no longer contains package {package}")
+        apt_installed = str(apt_package.get("installed_version") or "")
+        candidate = str(apt_package.get("candidate_version") or "")
+        if (
+            not installed
+            or apt_installed != installed
+            or apt_installed != str(item.get("apt_installed_version") or "")
+            or candidate != str(item.get("apt_candidate_version") or "")
+            or not candidate
+            or str(apt_package.get("status") or "") != "candidate_available"
+        ):
+            raise RemediationJobError(
+                409, f"Installed version or APT candidate changed for {package}; create a fresh plan"
+            )
+
+        vulnerability_entries = item.get("vulnerabilities") or []
+        statuses = {
+            str(entry.get("remediation", {}).get("status") or "")
+            for entry in vulnerability_entries
+        }
+        if not statuses or not statuses.issubset({"fix_available", "not_applicable"}):
+            raise RemediationJobError(
+                422, f"Package {package} contains a vulnerability without confirmed remediation"
+            )
+        if "fix_available" not in statuses:
+            raise RemediationJobError(422, f"Package {package} has no confirmed fix")
+
+        item_keys = [str(value) for value in (item.get("finding_keys") or [])]
+        nested_keys = [
+            str(entry.get("finding_key") or "")
+            for entry in vulnerability_entries
+        ]
+        if not item_keys or set(item_keys) != set(nested_keys) or len(item_keys) != len(set(item_keys)):
+            raise RemediationJobError(409, f"Finding selection for {package} is inconsistent")
+        finding_keys.extend(item_keys)
+        package_targets.append({
+            "package": package,
+            "installed_version": installed,
+            "target_version": candidate,
+            "finding_keys": sorted(item_keys),
+        })
+
+    if not package_targets or len(finding_keys) != len(set(finding_keys)):
+        raise RemediationJobError(422, "Plan contains no packages or duplicate finding keys")
+
+    placeholders = ",".join("?" for _ in finding_keys)
+    finding_rows = conn.execute(
+        f"SELECT * FROM platform_findings WHERE asset_key=? AND finding_key IN ({placeholders})",
+        (asset_key, *finding_keys),
+    ).fetchall()
+    by_key = {str(row["finding_key"]): row for row in finding_rows}
+    if set(by_key) != set(finding_keys):
+        raise RemediationJobError(409, "One or more selected findings no longer exist")
+
+    for item in plan["items"]:
+        for entry in item["vulnerabilities"]:
+            key = str(entry["finding_key"])
+            row = by_key.get(key)
+            remediation = entry.get("remediation") or {}
+            if (
+                row is None
+                or str(row["source"]).lower() != "grype"
+                or str(row["finding_type"]).lower() != "vulnerability"
+                or str(row["status"]).lower() != "open"
+                or str(row["package"]) != str(item["package"])
+                or str(row["installed_version"]) != str(item["installed_version"])
+                or str(row["vulnerability_id"]).upper() != str(entry["vulnerability_id"]).upper()
+            ):
+                raise RemediationJobError(409, "Selected findings changed or are no longer open")
+            current_fixed = _load_json(row["fixed_versions_json"], [])
+            planned_fixed = remediation.get("grype_fixed_versions") or []
+            if current_fixed != planned_fixed:
+                raise RemediationJobError(409, "Grype fixed-version evidence changed; create a fresh plan")
+
+    enrollment = conn.execute(
+        "SELECT * FROM executor_enrollments WHERE asset_key=? AND machine_id=? AND status='active'",
+        (asset_key, machine_id),
+    ).fetchone()
+    if enrollment is None:
+        raise RemediationJobError(409, "No active executor is enrolled for this asset identity")
+
+    package_targets.sort(key=lambda value: value["package"])
+    return machine_id, {
+        "asset_key": asset_key,
+        "machine_id": machine_id,
+        "packages": package_targets,
+        "policy_version": "phase1-mock-v1",
+    }
+
+
+def _get_simulation(conn, simulation_id: str):
+    row = conn.execute(
+        "SELECT * FROM remediation_simulations WHERE simulation_id=?",
+        (simulation_id,),
+    ).fetchone()
+    if row is None:
+        raise RemediationJobError(404, "Remediation simulation not found")
+    return row
+
+
+def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
+    _require_mock_mode()
+    if not idempotency_key or len(idempotency_key) > 128:
+        raise RemediationJobError(422, "A non-empty idempotency key of at most 128 characters is required")
+    conn = storage._connect()
+    try:
+        _ensure_plan_table(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        plan_row = conn.execute(
+            "SELECT plan_json FROM remediation_plans WHERE plan_id=?", (plan_id,)
+        ).fetchone()
+        if plan_row is None:
+            raise RemediationJobError(404, "Remediation plan not found")
+        plan = _load_json(plan_row["plan_json"], {})
+        plan_digest = _digest(plan)
+
+        existing = conn.execute(
+            "SELECT * FROM remediation_simulations WHERE idempotency_key=?",
+            (idempotency_key,),
+        ).fetchone()
+        if existing:
+            if existing["plan_id"] != plan_id or existing["plan_digest"] != plan_digest:
+                raise RemediationJobError(409, "Idempotency key was already used for a different simulation request")
+            result = _simulation_public(existing)
+            conn.commit()
+            return result
+
+        machine_id, request = _validate_plan_current(conn, plan)
+        enrollment = conn.execute(
+            "SELECT executor_id FROM executor_enrollments "
+            "WHERE asset_key=? AND machine_id=? AND status='active'",
+            (request["asset_key"], machine_id),
+        ).fetchone()
+        if enrollment is None:
+            raise RemediationJobError(409, "Active executor enrollment is required")
+
+        now = _now()
+        simulation_id = str(uuid.uuid4())
+        expires_at = _add_seconds(now, SIMULATION_TTL_SECONDS)
+        conn.execute(
+            """
+            INSERT INTO remediation_simulations(
+                simulation_id, plan_id, asset_key, executor_id, simulation_mode,
+                status, idempotency_key, plan_digest, request_json, result_json,
+                transaction_digest, created_at, updated_at, expires_at, claimed_at, finished_at
+            ) VALUES (?, ?, ?, ?, 'mock', 'queued', ?, ?, ?, '{}', '', ?, ?, ?, NULL, NULL)
+            """,
+            (
+                simulation_id,
+                plan_id,
+                request["asset_key"],
+                enrollment["executor_id"],
+                idempotency_key,
+                plan_digest,
+                _canonical_json(request),
+                now.isoformat(),
+                now.isoformat(),
+                expires_at,
+            ),
+        )
+        _audit(
+            conn,
+            aggregate_type="simulation",
+            aggregate_id=simulation_id,
+            asset_key=request["asset_key"],
+            event_type="remediation.simulation.queued",
+            actor_type="admin",
+            actor_id="admin_api_key",
+            details={"plan_id": plan_id, "plan_digest": plan_digest, "mode": MOCK_MODE},
+        )
+        row = _get_simulation(conn, simulation_id)
+        conn.commit()
+        return _simulation_public(row)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, Any] | None:
+    _require_mock_mode()
+    if str(machine_id or "") != str(enrollment.get("machine_id") or ""):
+        raise RemediationJobError(403, "Executor machine_id does not match its enrolled host identity")
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        now = _now()
+        now_text = now.isoformat()
+        expired = conn.execute(
+            "SELECT simulation_id, asset_key FROM remediation_simulations "
+            "WHERE executor_id=? AND status='queued' AND expires_at<=?",
+            (enrollment["executor_id"], now_text),
+        ).fetchall()
+        for row in expired:
+            conn.execute(
+                "UPDATE remediation_simulations SET status='expired', updated_at=?, finished_at=? "
+                "WHERE simulation_id=? AND status='queued'",
+                (now_text, now_text, row["simulation_id"]),
+            )
+            _audit(
+                conn,
+                aggregate_type="simulation",
+                aggregate_id=row["simulation_id"],
+                asset_key=row["asset_key"],
+                event_type="remediation.simulation.expired",
+                actor_type="system",
+                actor_id="remediation_jobs",
+            )
+
+        row = conn.execute(
+            """
+            SELECT * FROM remediation_simulations
+            WHERE executor_id=? AND asset_key=? AND status='queued' AND expires_at>?
+            ORDER BY created_at, simulation_id LIMIT 1
+            """,
+            (enrollment["executor_id"], enrollment["asset_key"], now_text),
+        ).fetchone()
+        if row is None:
+            conn.commit()
+            return None
+
+        changed = conn.execute(
+            "UPDATE remediation_simulations SET status='running', claimed_at=?, updated_at=? "
+            "WHERE simulation_id=? AND status='queued'",
+            (now_text, now_text, row["simulation_id"]),
+        ).rowcount
+        if changed != 1:
+            raise RemediationJobError(409, "Simulation job was claimed concurrently")
+        conn.execute(
+            "UPDATE executor_enrollments SET last_seen_at=? WHERE executor_id=? AND status='active'",
+            (now_text, enrollment["executor_id"]),
+        )
+        _audit(
+            conn,
+            aggregate_type="simulation",
+            aggregate_id=row["simulation_id"],
+            asset_key=row["asset_key"],
+            event_type="remediation.simulation.claimed",
+            actor_type="executor",
+            actor_id=enrollment["executor_id"],
+        )
+        claimed = _get_simulation(conn, row["simulation_id"])
+        public = _simulation_public(claimed)
+        conn.commit()
+        return {
+            "job_id": claimed["simulation_id"],
+            "simulation_id": claimed["simulation_id"],
+            "asset_key": claimed["asset_key"],
+            "machine_id": enrollment["machine_id"],
+            "simulation_mode": "mock",
+            "plan_digest": claimed["plan_digest"],
+            "request": public["request"],
+            "status": "running",
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def submit_simulation_result(
+    enrollment: dict[str, Any],
+    simulation_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    _require_mock_mode()
+    if str(payload.get("machine_id") or "") != str(enrollment.get("machine_id") or ""):
+        raise RemediationJobError(403, "Result machine_id does not match the enrolled host identity")
+
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _get_simulation(conn, simulation_id)
+        if row["executor_id"] != enrollment["executor_id"] or row["asset_key"] != enrollment["asset_key"]:
+            raise RemediationJobError(403, "Simulation job is not assigned to this executor")
+        if row["status"] != "running":
+            raise RemediationJobError(409, "Only a running simulation can accept a result")
+        now = _now()
+        if (_parse_time(row["expires_at"]) or now) <= now:
+            conn.execute(
+                "UPDATE remediation_simulations SET status='expired', updated_at=?, finished_at=? "
+                "WHERE simulation_id=?",
+                (now.isoformat(), now.isoformat(), simulation_id),
+            )
+            _audit(
+                conn,
+                aggregate_type="simulation",
+                aggregate_id=simulation_id,
+                asset_key=row["asset_key"],
+                event_type="remediation.simulation.expired",
+                actor_type="system",
+                actor_id="remediation_jobs",
+            )
+            raise RemediationJobError(409, "Simulation job has expired")
+
+        if payload.get("plan_digest") != row["plan_digest"]:
+            conn.execute(
+                "UPDATE remediation_simulations SET status='stale', updated_at=?, finished_at=? "
+                "WHERE simulation_id=?",
+                (now.isoformat(), now.isoformat(), simulation_id),
+            )
+            _audit(
+                conn,
+                aggregate_type="simulation",
+                aggregate_id=simulation_id,
+                asset_key=row["asset_key"],
+                event_type="remediation.simulation.stale",
+                actor_type="executor",
+                actor_id=enrollment["executor_id"],
+                details={"reason": "plan_digest_mismatch"},
+            )
+            conn.commit()
+            raise RemediationJobError(409, "Result plan_digest does not match the claimed plan")
+
+        request = _load_json(row["request_json"], {})
+        changes = payload.get("transaction") or []
+        reasons: list[str] = []
+        by_package: dict[str, dict[str, Any]] = {}
+        normalized_changes: list[dict[str, Any]] = []
+
+        for change in changes:
+            package = str(change.get("package") or "").strip()
+            action = str(change.get("action") or "").strip().lower()
+            current_version = str(change.get("current_version") or "").strip()
+            target_version = str(change.get("target_version") or "").strip()
+            if not package:
+                reasons.append("transaction contains a package without a name")
+                continue
+            if package in by_package:
+                reasons.append(f"transaction contains duplicate entries for {package}")
+                continue
+            normalized = {
+                "package": package,
+                "action": action,
+                "current_version": current_version,
+                "target_version": target_version,
+            }
+            by_package[package] = normalized
+            normalized_changes.append(normalized)
+            if action != "upgrade":
+                reasons.append(f"transaction operation {action or 'unknown'} for {package} is not allowed")
+            if not current_version or not target_version:
+                reasons.append(f"transaction versions are incomplete for {package}")
+
+        expected = {
+            item["package"]: item
+            for item in request.get("packages", [])
+        }
+        for package, target in expected.items():
+            change = by_package.get(package)
+            if change is None:
+                reasons.append(f"requested package {package} is missing from the simulation transaction")
+                continue
+            if change["action"] != "upgrade":
+                reasons.append(f"requested package {package} is not an upgrade")
+            if change["current_version"] != target["installed_version"]:
+                reasons.append(f"installed version changed for {package}")
+            if change["target_version"] != target["target_version"]:
+                reasons.append(f"simulated target version differs from the approved candidate for {package}")
+
+        if not normalized_changes:
+            reasons.append("simulation transaction is empty")
+
+        normalized_changes.sort(key=lambda value: value["package"])
+        transaction_digest = _digest(normalized_changes)
+        passed = not reasons
+        result = {
+            "mode": "mock",
+            "status": "passed" if passed else "blocked",
+            "transaction": normalized_changes,
+            "blocked_reasons": list(dict.fromkeys(reasons)),
+            "note": "Synthetic Phase 1 transaction data; no APT or DPKG command was executed.",
+        }
+        status = "passed" if passed else "blocked"
+        now_text = now.isoformat()
+        conn.execute(
+            """
+            UPDATE remediation_simulations
+            SET status=?, result_json=?, transaction_digest=?, updated_at=?, finished_at=?
+            WHERE simulation_id=? AND status='running'
+            """,
+            (
+                status,
+                _canonical_json(result),
+                transaction_digest,
+                now_text,
+                now_text,
+                simulation_id,
+            ),
+        )
+        _audit(
+            conn,
+            aggregate_type="simulation",
+            aggregate_id=simulation_id,
+            asset_key=row["asset_key"],
+            event_type=f"remediation.simulation.{status}",
+            actor_type="executor",
+            actor_id=enrollment["executor_id"],
+            details={
+                "transaction_digest": transaction_digest,
+                "transaction_entries": len(normalized_changes),
+                "blocked_reasons": result["blocked_reasons"],
+                "mode": "mock",
+            },
+        )
+        updated = _get_simulation(conn, simulation_id)
+        conn.commit()
+        return _simulation_public(updated)
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def get_simulation(simulation_id: str) -> dict[str, Any] | None:
+    conn = storage._connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM remediation_simulations WHERE simulation_id=?",
+            (simulation_id,),
+        ).fetchone()
+        return _simulation_public(row) if row else None
+    finally:
+        conn.close()
+
+
+def approve_simulation(
+    simulation_id: str, idempotency_key: str, actor_id: str = "admin_api_key"
+) -> dict[str, Any]:
+    _require_mock_mode()
+    if not idempotency_key or len(idempotency_key) > 128:
+        raise RemediationJobError(422, "A non-empty idempotency key of at most 128 characters is required")
+    conn = storage._connect()
+    try:
+        _ensure_plan_table(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT * FROM remediation_approvals WHERE idempotency_key=?",
+            (idempotency_key,),
+        ).fetchone()
+        if existing:
+            if existing["simulation_id"] != simulation_id:
+                raise RemediationJobError(409, "Approval idempotency key was used for another simulation")
+            execution = conn.execute(
+                "SELECT * FROM remediation_executions WHERE approval_id=?",
+                (existing["approval_id"],),
+            ).fetchone()
+            conn.commit()
+            return _execution_public(existing, execution)
+
+        simulation = _get_simulation(conn, simulation_id)
+        if simulation["status"] != "passed" or simulation["simulation_mode"] != "mock":
+            raise RemediationJobError(409, "Only a passed mock simulation can receive a workflow-only approval")
+        now = _now()
+        expiry = _parse_time(simulation["expires_at"])
+        if expiry is None or expiry <= now:
+            conn.execute(
+                "UPDATE remediation_simulations SET status='expired', updated_at=?, finished_at=? "
+                "WHERE simulation_id=? AND status='passed'",
+                (now.isoformat(), now.isoformat(), simulation_id),
+            )
+            _audit(
+                conn,
+                aggregate_type="simulation",
+                aggregate_id=simulation_id,
+                asset_key=simulation["asset_key"],
+                event_type="remediation.simulation.expired",
+                actor_type="system",
+                actor_id="remediation_jobs",
+            )
+            raise RemediationJobError(409, "Simulation has expired; request a new simulation")
+
+        plan_row = conn.execute(
+            "SELECT plan_json FROM remediation_plans WHERE plan_id=?",
+            (simulation["plan_id"],),
+        ).fetchone()
+        if plan_row is None:
+            raise RemediationJobError(409, "Remediation plan no longer exists")
+        plan = _load_json(plan_row["plan_json"], {})
+        if _digest(plan) != simulation["plan_digest"]:
+            raise RemediationJobError(409, "Plan changed after simulation; request a new simulation")
+        _validate_plan_current(conn, plan)
+
+        existing_sim_approval = conn.execute(
+            "SELECT approval_id FROM remediation_approvals WHERE simulation_id=?",
+            (simulation_id,),
+        ).fetchone()
+        if existing_sim_approval:
+            raise RemediationJobError(409, "Simulation already has an approval record")
+
+        approval_id = str(uuid.uuid4())
+        ttl = int(os.getenv("REMEDIATION_APPROVAL_TTL_SECONDS", str(DEFAULT_APPROVAL_TTL_SECONDS)))
+        ttl = max(60, min(ttl, 3600))
+        expires_at = _add_seconds(now, ttl)
+        conn.execute(
+            """
+            INSERT INTO remediation_approvals(
+                approval_id, simulation_id, plan_digest, transaction_digest,
+                decision, approval_scope, actor_type, actor_id, idempotency_key,
+                created_at, expires_at
+            ) VALUES (?, ?, ?, ?, 'approved', 'mock_only', 'admin', ?, ?, ?, ?)
+            """,
+            (
+                approval_id,
+                simulation_id,
+                simulation["plan_digest"],
+                simulation["transaction_digest"],
+                actor_id,
+                idempotency_key,
+                now.isoformat(),
+                expires_at,
+            ),
+        )
+        execution_id = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO remediation_executions(
+                execution_id, approval_id, simulation_id, plan_id, asset_key,
+                status, execution_enabled, created_at, updated_at, result_json
+            ) VALUES (?, ?, ?, ?, ?, 'not_enabled', 0, ?, ?, '{}')
+            """,
+            (
+                execution_id,
+                approval_id,
+                simulation_id,
+                simulation["plan_id"],
+                simulation["asset_key"],
+                now.isoformat(),
+                now.isoformat(),
+            ),
+        )
+        _audit(
+            conn,
+            aggregate_type="approval",
+            aggregate_id=approval_id,
+            asset_key=simulation["asset_key"],
+            event_type="remediation.approval.mock_created",
+            actor_type="admin",
+            actor_id=actor_id,
+            details={
+                "simulation_id": simulation_id,
+                "plan_digest": simulation["plan_digest"],
+                "transaction_digest": simulation["transaction_digest"],
+                "approval_scope": "mock_only",
+                "expires_at": expires_at,
+                "execution_enabled": False,
+            },
+        )
+        _audit(
+            conn,
+            aggregate_type="execution",
+            aggregate_id=execution_id,
+            asset_key=simulation["asset_key"],
+            event_type="remediation.execution.disabled",
+            actor_type="system",
+            actor_id="phase1",
+            details={"reason": "Phase 1 has no package execution capability"},
+        )
+        approval = conn.execute(
+            "SELECT * FROM remediation_approvals WHERE approval_id=?", (approval_id,)
+        ).fetchone()
+        execution = conn.execute(
+            "SELECT * FROM remediation_executions WHERE execution_id=?", (execution_id,)
+        ).fetchone()
+        conn.commit()
+        return _execution_public(approval, execution)
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _execution_public(approval: Any, execution: Any) -> dict[str, Any]:
+    return {
+        "approval": {
+            "approval_id": approval["approval_id"],
+            "simulation_id": approval["simulation_id"],
+            "plan_digest": approval["plan_digest"],
+            "transaction_digest": approval["transaction_digest"],
+            "decision": approval["decision"],
+            "approval_scope": approval["approval_scope"],
+            "actor_type": approval["actor_type"],
+            "actor_id": approval["actor_id"],
+            "created_at": approval["created_at"],
+            "expires_at": approval["expires_at"],
+        },
+        "execution": {
+            "execution_id": execution["execution_id"],
+            "approval_id": execution["approval_id"],
+            "simulation_id": execution["simulation_id"],
+            "plan_id": execution["plan_id"],
+            "asset_key": execution["asset_key"],
+            "status": execution["status"],
+            "execution_enabled": bool(execution["execution_enabled"]),
+            "created_at": execution["created_at"],
+            "updated_at": execution["updated_at"],
+            "result": _load_json(execution["result_json"], {}),
+        },
+        "execution_enabled": False,
+        "note": "Workflow approval is mock-only. No package execution endpoint or implementation exists in Phase 1.",
+    }
+
+
+def get_execution(execution_id: str) -> dict[str, Any] | None:
+    conn = storage._connect()
+    try:
+        row = conn.execute(
+            """
+            SELECT a.*, e.execution_id, e.approval_id AS execution_approval_id,
+                   e.simulation_id AS execution_simulation_id, e.plan_id AS execution_plan_id,
+                   e.asset_key AS execution_asset_key, e.status AS execution_status,
+                   e.execution_enabled AS execution_enabled_value,
+                   e.created_at AS execution_created_at, e.updated_at AS execution_updated_at,
+                   e.result_json AS execution_result_json
+            FROM remediation_executions e
+            JOIN remediation_approvals a ON a.approval_id=e.approval_id
+            WHERE e.execution_id=?
+            """,
+            (execution_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        approval = {
+            "approval_id": row["approval_id"],
+            "simulation_id": row["simulation_id"],
+            "plan_digest": row["plan_digest"],
+            "transaction_digest": row["transaction_digest"],
+            "decision": row["decision"],
+            "approval_scope": row["approval_scope"],
+            "actor_type": row["actor_type"],
+            "actor_id": row["actor_id"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+        }
+        execution = {
+            "execution_id": row["execution_id"],
+            "approval_id": row["execution_approval_id"],
+            "simulation_id": row["execution_simulation_id"],
+            "plan_id": row["execution_plan_id"],
+            "asset_key": row["execution_asset_key"],
+            "status": row["execution_status"],
+            "execution_enabled": bool(row["execution_enabled_value"]),
+            "created_at": row["execution_created_at"],
+            "updated_at": row["execution_updated_at"],
+            "result": _load_json(row["execution_result_json"], {}),
+        }
+        return {
+            "approval": approval,
+            "execution": execution,
+            "execution_enabled": False,
+            "note": "Workflow approval is mock-only. No package execution endpoint or implementation exists in Phase 1.",
+        }
+    finally:
+        conn.close()
+
+
+def list_audit_events(asset_key: str = "", limit: int = 100) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 500))
+    conn = storage._connect()
+    try:
+        if asset_key:
+            rows = conn.execute(
+                "SELECT * FROM remediation_audit_events WHERE asset_key=? "
+                "ORDER BY event_id DESC LIMIT ?",
+                (asset_key, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM remediation_audit_events ORDER BY event_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [{
+            "event_id": row["event_id"],
+            "aggregate_type": row["aggregate_type"],
+            "aggregate_id": row["aggregate_id"],
+            "asset_key": row["asset_key"],
+            "event_type": row["event_type"],
+            "actor_type": row["actor_type"],
+            "actor_id": row["actor_id"],
+            "details": _load_json(row["details_json"], {}),
+            "created_at": row["created_at"],
+        } for row in rows]
+    finally:
+        conn.close()
