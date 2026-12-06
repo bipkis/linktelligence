@@ -466,8 +466,35 @@ def _connect() -> sqlite3.Connection:
             (utc_now(),),
         )
 
+    # Phase 2 adds an explicit executor mode without changing the legacy
+    # simulation_mode='mock' column used by Phase 1 records.
+    if not conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE version=3"
+    ).fetchone():
+        simulation_columns = {
+            row["name"] for row in conn.execute(
+                "PRAGMA table_info(remediation_simulations)"
+            )
+        }
+        if "executor_mode" not in simulation_columns:
+            conn.execute(
+                "ALTER TABLE remediation_simulations "
+                "ADD COLUMN executor_mode TEXT NOT NULL DEFAULT 'mock' "
+                "CHECK(executor_mode IN ('mock', 'apt_simulation'))"
+            )
+        conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS remediation_simulation_executor_mode_no_update
+            BEFORE UPDATE OF executor_mode ON remediation_simulations
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation simulation executor mode is immutable');
+            END;
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (3, ?)",
+            (utc_now(),),
+        )
+
     conn.commit()
-    return conn
 
 
 def _clean(value: Any, limit: int = 1024) -> str:
