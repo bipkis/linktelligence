@@ -426,3 +426,61 @@ def test_mock_simulation_rejects_changed_grype_fix_state(tmp_path, monkeypatch):
         )
         assert response.status_code == 409
         assert "Grype fix state changed" in response.json()["detail"]
+
+
+def test_revoked_executor_cannot_receive_approval_for_a_passed_simulation(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        executor_id = enrollment["executor_id"]
+        simulation = _queue_simulation(
+            client, plan["plan_id"], "simulation-key-revoke-after-pass"
+        )
+        simulation_id = simulation["simulation_id"]
+        claimed = _claim(client, token)
+        assert claimed.status_code == 200
+        job = claimed.json()["job"]
+
+        result = client.post(
+            f"/api/v1/executor/jobs/{simulation_id}/simulation-result",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": enrollment["machine_id"],
+                "plan_digest": job["plan_digest"],
+                "transaction": [{
+                    "package": "openssl",
+                    "action": "upgrade",
+                    "current_version": "3.0.14-1",
+                    "target_version": "3.0.16-1",
+                }],
+            },
+        )
+        assert result.status_code == 200
+        assert result.json()["status"] == "passed"
+
+        revoke = client.post(
+            f"/api/v1/platform/remediation/executors/enrollments/{executor_id}/revoke",
+            headers=_admin_headers(),
+        )
+        assert revoke.status_code == 200
+
+        approval = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
+            headers=_admin_headers(),
+            json={"idempotency_key": "approval-key-after-revoke"},
+        )
+        assert approval.status_code == 409
+        assert "revoked or inactive" in approval.json()["detail"]
+
+        with _connect() as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM remediation_approvals WHERE simulation_id=?",
+                (simulation_id,),
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM remediation_executions WHERE simulation_id=?",
+                (simulation_id,),
+            ).fetchone()[0] == 0
