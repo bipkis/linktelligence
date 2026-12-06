@@ -61,7 +61,7 @@ elif len(args) == 4 and args[0] == "--compare-versions":
         return tuple(int(part) for part in re.split(r"[^0-9]+", value) if part)
     left, operation, right = args[1:]
     a, b = key(left), key(right)
-    ok = {"lt": a < b, "gt": a > b, "eq": a == b}[operation]
+    ok = {{"lt": a < b, "gt": a > b, "eq": a == b}}[operation]
     raise SystemExit(0 if ok else 1)
 else:
     raise SystemExit(2)
