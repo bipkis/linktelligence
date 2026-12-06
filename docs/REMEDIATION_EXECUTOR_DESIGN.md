@@ -101,8 +101,8 @@ Responsibilities:
 - verify installed versions and DPKG health, then report a signed/ authenticated result.
 
 The Executor should run on the host OS, not inside the current read-only scanner container.
-The first supported target should be Debian 13 amd64, matching the current lab host. Other
-architectures and distributions must be explicit test targets before enablement.
+The first supported targets are Debian 13 amd64 and arm64. Other architectures and
+distributions must be explicit test targets before enablement.
 
 ### Authentication
 
@@ -347,7 +347,7 @@ No new execution endpoint, worker, APT command or production behavior.
 
 ### Phase 2 — simulation-only native Executor
 
-- implement fixed APT/Dpkg discovery and simulation with shell-free argument arrays;
+- support Debian 13 amd64 and arm64 with fixed APT/DPKG discovery and simulation using shell-free argument arrays;
 - no code path for real installation exists in this release;
 - test malformed APT output, removals, new packages, downgrades, held packages,
   unavailable versions, stale metadata and concurrent package-manager activity;
