@@ -64,10 +64,14 @@ class ExecutorPackageChange(BaseModel):
     """Normalized simulation transaction item; never a command or shell fragment."""
 
     model_config = ConfigDict(extra="forbid")
-    package: str = Field(min_length=1, max_length=255)
+    package: str = Field(
+        min_length=1,
+        max_length=255,
+        pattern=r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$",
+    )
     action: Literal["upgrade", "install", "remove", "downgrade", "configure", "unknown"]
-    current_version: str = Field(default="", max_length=128)
-    target_version: str = Field(default="", max_length=128)
+    current_version: str = Field(default="", max_length=128, pattern=r"^[0-9A-Za-z.+:~_-]*$")
+    target_version: str = Field(default="", max_length=128, pattern=r"^[0-9A-Za-z.+:~_-]*$")
 
 
 class ExecutorSimulationResultRequest(BaseModel):

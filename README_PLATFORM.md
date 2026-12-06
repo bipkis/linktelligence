@@ -281,9 +281,12 @@ package lists, candidate/version drift, fresh package installs, removals, downgr
 unrecognized operation records. Additional already-installed dependency upgrades are
 included in the normalized transaction result.
 
-APT documents that `-s` does not change packages but disables package-manager locking;
-the simulation is therefore not a reservation. The worker performs local preflight and
-runs the simulation as one bounded operation, while the result is still only advisory.
+APT documents that `-s` does not change packages but disables APT's own package-manager
+locking. The worker compensates during preflight/simulation by holding POSIX shared locks
+on the DPKG frontend, DPKG database and APT lists lock files; a concurrent writer using
+the standard locks causes the job to block. These locks are released after simulation,
+so the result is still not a reservation for a later package operation and remains
+advisory.
 The current phase has no execution endpoint or install code path. A passed Phase 2
 simulation cannot be approved by the Phase 1 mock approval endpoint.
 
@@ -364,7 +367,8 @@ python -m pytest -v cve_researcher/tests/test_host_executor.py
 ```
 
 The worker checks all top-level APT list metadata files and blocks if any are older than
-the configured `apt_list_max_age_seconds` (default seven days). It also holds shared
+the configured `apt_list_max_age_seconds` (default seven days). A job expires after one
+hour; local command timeout is capped at 900 seconds. It also holds shared
 POSIX read locks on the DPKG frontend, DPKG database and APT lists lock files while it
 checks state and runs the simulation. A concurrent package-manager operation therefore
 causes the job to block instead of racing the simulation. It runs `dpkg --audit`
