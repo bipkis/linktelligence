@@ -35,3 +35,50 @@ class RemediationPlanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     asset_key: str = Field(min_length=1, max_length=255)
     finding_keys: list[str] = Field(min_length=1, max_length=100)
+
+
+class ExecutorEnrollmentRequest(BaseModel):
+    """Enroll one host-scoped mock executor against a stable asset identity."""
+
+    model_config = ConfigDict(extra="forbid")
+    asset_key: str = Field(min_length=1, max_length=255)
+
+
+class RemediationSimulationRequest(BaseModel):
+    """Idempotency key for queueing a draft-plan simulation."""
+
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(min_length=8, max_length=128)
+
+
+class ExecutorClaimRequest(BaseModel):
+    """Host identity asserted by the enrolled executor when claiming a mock job."""
+
+    model_config = ConfigDict(extra="forbid")
+    machine_id: str = Field(min_length=1, max_length=128)
+
+
+class ExecutorPackageChange(BaseModel):
+    """Normalized synthetic APT transaction item; never a command or shell fragment."""
+
+    model_config = ConfigDict(extra="forbid")
+    package: str = Field(min_length=1, max_length=255)
+    action: Literal["upgrade", "install", "remove", "downgrade", "configure", "unknown"]
+    current_version: str = Field(default="", max_length=128)
+    target_version: str = Field(default="", max_length=128)
+
+
+class ExecutorSimulationResultRequest(BaseModel):
+    """Synthetic Phase 1 result accepted only from the enrolled mock executor."""
+
+    model_config = ConfigDict(extra="forbid")
+    machine_id: str = Field(min_length=1, max_length=128)
+    plan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    transaction: list[ExecutorPackageChange] = Field(min_length=1, max_length=500)
+
+
+class RemediationApprovalRequest(BaseModel):
+    """Idempotency key for a workflow-only mock approval."""
+
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(min_length=8, max_length=128)
