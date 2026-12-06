@@ -1,5 +1,5 @@
 [Unit]
-Description=Linktelligence Debian APT Simulation Executor (simulation only)
+Description=Linktelligence Debian amd64/arm64 APT Simulation Executor (simulation only)
 Documentation=https://github.com/bipkis/linktelligence/blob/feature/cve_autofixer/README_PLATFORM.md
 Wants=network-online.target
 After=network-online.target
