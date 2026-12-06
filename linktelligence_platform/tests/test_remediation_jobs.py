@@ -231,6 +231,19 @@ def test_mock_executor_workflow_is_host_bound_idempotent_and_non_executable(
         assert conn.execute(
             "SELECT COUNT(*) FROM schema_migrations WHERE version=1"
         ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version=2"
+        ).fetchone()[0] == 1
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            conn.execute(
+                "UPDATE remediation_approvals SET decision='rejected'"
+            )
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            conn.execute(
+                "UPDATE remediation_executions SET status='succeeded'"
+            )
+        conn.rollback()
 
 
 def test_mock_executor_blocks_removals_and_cannot_approve_blocked_simulation(
@@ -327,5 +340,38 @@ def test_remediation_audit_events_are_append_only(tmp_path, monkeypatch):
             conn.execute(
                 "DELETE FROM remediation_audit_events WHERE event_id=?",
                 (event["event_id"],),
+            )
+        conn.rollback()
+
+
+def test_remediation_snapshots_and_simulation_transitions_are_guarded(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    with TestClient(server.app) as client:
+        _enroll(client, asset_key)
+        simulation = _queue_simulation(
+            client, plan["plan_id"], "simulation-key-immutable"
+        )
+
+    with _connect() as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="plan snapshots are immutable"):
+            conn.execute(
+                "UPDATE remediation_plans SET plan_json='{}' WHERE plan_id=?",
+                (plan["plan_id"],),
+            )
+        conn.rollback()
+
+        with pytest.raises(sqlite3.IntegrityError, match="request snapshots are immutable"):
+            conn.execute(
+                "UPDATE remediation_simulations SET request_json='{}' WHERE simulation_id=?",
+                (simulation["simulation_id"],),
+            )
+        conn.rollback()
+
+        with pytest.raises(sqlite3.IntegrityError, match="invalid remediation simulation state transition"):
+            conn.execute(
+                "UPDATE remediation_simulations SET status='passed' WHERE simulation_id=?",
+                (simulation["simulation_id"],),
             )
         conn.rollback()

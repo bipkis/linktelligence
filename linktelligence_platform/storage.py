@@ -368,7 +368,7 @@ def _connect() -> sqlite3.Connection:
             END;
         """)
         conn.execute(
-            "INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)",
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?)",
             (utc_now(),),
         )
 
@@ -449,7 +449,7 @@ def _connect() -> sqlite3.Connection:
             END;
         """)
         conn.execute(
-            "INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?)",
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?)",
             (utc_now(),),
         )
 
