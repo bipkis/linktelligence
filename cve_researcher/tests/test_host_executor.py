@@ -466,3 +466,51 @@ def test_executor_rejects_command_timeout_beyond_job_ttl_budget(tmp_path):
     config_path.chmod(0o600)
     with pytest.raises(ExecutorError, match="between 10 and 900"):
         load_config(config_path)
+
+def test_host_executor_submits_native_simulation_result(tmp_path):
+    simulator, capture, machine_id_path = _fake_host(tmp_path)
+
+    class FakeAPI:
+        submitted = None
+
+        def claim(self, machine_id):
+            return {
+                "simulation_id": "11111111-1111-4111-8111-111111111111",
+                "machine_id": machine_id,
+                "executor_mode": "apt_simulation",
+                "execution_enabled": False,
+                "plan_digest": "a" * 64,
+                "request": {
+                    **_request(),
+                    "executor_mode": "apt_simulation",
+                },
+            }
+
+        def submit(self, simulation_id, payload):
+            self.submitted = (simulation_id, payload)
+            return {"status": payload["result_status"]}
+
+    api = FakeAPI()
+    worker = HostExecutor(
+        ExecutorConfig(
+            server_url="http://127.0.0.1:8000",
+            token="x" * 43,
+        ),
+        simulator=simulator,
+        api=api,
+        machine_id_path=machine_id_path,
+    )
+
+    assert worker.run_once() is True
+    assert capture.exists()
+    assert api.submitted is not None
+    simulation_id, payload = api.submitted
+    assert simulation_id == "11111111-1111-4111-8111-111111111111"
+    assert payload["executor_mode"] == "apt_simulation"
+    assert payload["result_status"] == "passed"
+    assert payload["transaction"] == [{
+        "package": "openssl",
+        "action": "upgrade",
+        "current_version": "1.0-1",
+        "target_version": "2.0-1",
+    }]

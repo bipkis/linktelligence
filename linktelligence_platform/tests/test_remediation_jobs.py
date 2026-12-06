@@ -621,8 +621,12 @@ def test_executor_cannot_claim_a_second_job_while_one_is_running(
 
         with _connect() as conn:
             states = conn.execute(
-                "SELECT status FROM remediation_simulations "
-                "WHERE simulation_id IN (?, ?) ORDER BY created_at",
+                "SELECT simulation_id, status FROM remediation_simulations "
+                "WHERE simulation_id IN (?, ?)",
                 (first["simulation_id"], second["simulation_id"]),
             ).fetchall()
-            assert [row["status"] for row in states] == ["running", "queued"]
+            state_by_id = {row["simulation_id"]: row["status"] for row in states}
+            assert state_by_id == {
+                first["simulation_id"]: "running",
+                second["simulation_id"]: "queued",
+            }
