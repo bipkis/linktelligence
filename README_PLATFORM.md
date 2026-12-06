@@ -364,9 +364,13 @@ python -m pytest -v cve_researcher/tests/test_host_executor.py
 ```
 
 The worker checks all top-level APT list metadata files and blocks if any are older than
-the configured `apt_list_max_age_seconds` (default seven days). It also runs
-`dpkg --audit` read-only, rejects held or Essential packages anywhere in the proposed
-transaction, and sends at most 500 normalized transaction entries to the API.
+the configured `apt_list_max_age_seconds` (default seven days). It also holds shared
+POSIX read locks on the DPKG frontend, DPKG database and APT lists lock files while it
+checks state and runs the simulation. A concurrent package-manager operation therefore
+causes the job to block instead of racing the simulation. It runs `dpkg --audit`
+read-only, rejects held or Essential packages anywhere in the proposed transaction,
+limits a job to 20 requested packages and 100 transaction entries, and sends the
+normalized transaction to the API.
 
 ## Tests
 

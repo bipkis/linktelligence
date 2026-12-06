@@ -125,7 +125,6 @@ print({output!r}, end="")
         "dpkg-lock-frontend",
         "dpkg-lock",
         "apt-lists-lock",
-        "apt-archives-lock",
     ):
         lock_path = lock_dir / name
         lock_path.write_text("", encoding="ascii")

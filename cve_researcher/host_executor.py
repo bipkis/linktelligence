@@ -37,7 +37,6 @@ PACKAGE_MANAGER_LOCK_PATHS = (
     "/var/lib/dpkg/lock-frontend",
     "/var/lib/dpkg/lock",
     "/var/lib/apt/lists/lock",
-    "/var/cache/apt/archives/lock",
 )
 
 PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$")
@@ -448,7 +447,7 @@ def _installed_package(
     result = _run_command(
         paths.dpkg_query,
         ["-W", f"-f={format_string}", "--", package],
-        timeout=min(timeout, 20),
+        timeout=min(timeout, 10),
     )
     lines = [line for line in result.output.splitlines() if line.strip()]
     if len(lines) != 1:
@@ -472,7 +471,7 @@ def _apt_candidate(paths: CommandPaths, package: str, timeout: int) -> str:
             "policy",
             package,
         ],
-        timeout=min(timeout, 30),
+        timeout=min(timeout, 15),
     )
     candidate = ""
     for line in result.output.splitlines():
@@ -489,7 +488,7 @@ def _held_packages(paths: CommandPaths, timeout: int) -> set[str]:
     result = _run_command(
         paths.apt_mark,
         ["showhold"],
-        timeout=min(timeout, 15),
+        timeout=min(timeout, 10),
     )
     return {line.strip().lower() for line in result.output.splitlines() if line.strip()}
 
@@ -499,7 +498,7 @@ def _is_essential(paths: CommandPaths, package: str, timeout: int) -> bool:
     result = _run_command(
         paths.dpkg_query,
         ["-W", f"-f={format_string}", "--", package],
-        timeout=min(timeout, 20),
+        timeout=min(timeout, 5),
     )
     value = result.output.strip().lower()
     if value not in {"", "yes", "no"}:
