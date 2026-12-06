@@ -302,7 +302,7 @@ def _verify_apt_package_identity(
         return (
             False,
             "installed_version_mismatch",
-            f"Host APT reports {apt_installed}, but Grype reports {grype_installed}; the candidate is ignored because these may be different package instances.",
+            f"Host APT installed version {apt_installed} does not match the Grype-reported version {grype_installed}; the candidate is ignored because these may be different package instances.",
         )
     return True, "verified", ""
 
