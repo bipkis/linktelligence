@@ -252,6 +252,126 @@ def _connect() -> sqlite3.Connection:
         "CREATE INDEX IF NOT EXISTS idx_findings_status_checked "
         "ON platform_findings(status, last_checked_at)"
     )
+
+    # Versioned schema migration for the draft-only Remediation Executor control plane.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations ("
+        "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+    )
+    if not conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE version=1"
+    ).fetchone():
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS remediation_plans (
+                plan_id TEXT PRIMARY KEY,
+                asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                plan_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_remediation_plans_asset_created
+                ON remediation_plans(asset_key, created_at);
+            CREATE INDEX IF NOT EXISTS idx_remediation_plans_status_created
+                ON remediation_plans(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS executor_enrollments (
+                executor_id TEXT PRIMARY KEY,
+                asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+                machine_id TEXT NOT NULL,
+                token_sha256 TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL CHECK(status IN ('active', 'revoked')),
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT,
+                revoked_at TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_executor_active_asset
+                ON executor_enrollments(asset_key) WHERE status='active';
+
+            CREATE TABLE IF NOT EXISTS remediation_simulations (
+                simulation_id TEXT PRIMARY KEY,
+                plan_id TEXT NOT NULL REFERENCES remediation_plans(plan_id),
+                asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+                executor_id TEXT NOT NULL REFERENCES executor_enrollments(executor_id),
+                simulation_mode TEXT NOT NULL CHECK(simulation_mode='mock'),
+                status TEXT NOT NULL CHECK(
+                    status IN ('queued', 'running', 'passed', 'blocked', 'stale', 'failed', 'expired')
+                ),
+                idempotency_key TEXT NOT NULL UNIQUE,
+                plan_digest TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                result_json TEXT NOT NULL DEFAULT '{}',
+                transaction_digest TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                claimed_at TEXT,
+                finished_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_remediation_simulations_asset_status
+                ON remediation_simulations(asset_key, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_remediation_simulations_executor_status
+                ON remediation_simulations(executor_id, status, created_at);
+
+            CREATE TABLE IF NOT EXISTS remediation_approvals (
+                approval_id TEXT PRIMARY KEY,
+                simulation_id TEXT NOT NULL UNIQUE REFERENCES remediation_simulations(simulation_id),
+                plan_digest TEXT NOT NULL,
+                transaction_digest TEXT NOT NULL,
+                decision TEXT NOT NULL CHECK(decision IN ('approved', 'rejected')),
+                approval_scope TEXT NOT NULL CHECK(approval_scope='mock_only'),
+                actor_type TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS remediation_executions (
+                execution_id TEXT PRIMARY KEY,
+                approval_id TEXT NOT NULL UNIQUE REFERENCES remediation_approvals(approval_id),
+                simulation_id TEXT NOT NULL REFERENCES remediation_simulations(simulation_id),
+                plan_id TEXT NOT NULL REFERENCES remediation_plans(plan_id),
+                asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+                status TEXT NOT NULL CHECK(status='not_enabled'),
+                execution_enabled INTEGER NOT NULL DEFAULT 0 CHECK(execution_enabled=0),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                result_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE TABLE IF NOT EXISTS remediation_audit_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                aggregate_type TEXT NOT NULL,
+                aggregate_id TEXT NOT NULL,
+                asset_key TEXT NOT NULL DEFAULT '',
+                event_type TEXT NOT NULL,
+                actor_type TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_remediation_audit_asset_event
+                ON remediation_audit_events(asset_key, event_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_remediation_audit_aggregate
+                ON remediation_audit_events(aggregate_type, aggregate_id, event_id DESC);
+
+            CREATE TRIGGER IF NOT EXISTS remediation_audit_no_update
+            BEFORE UPDATE ON remediation_audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation audit events are append-only');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_audit_no_delete
+            BEFORE DELETE ON remediation_audit_events
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation audit events are append-only');
+            END;
+        """)
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)",
+            (utc_now(),),
+        )
+
     conn.commit()
     return conn
 
