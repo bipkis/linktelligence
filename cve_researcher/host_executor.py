@@ -29,7 +29,8 @@ from typing import Any, Sequence
 LOG = logging.getLogger("linktelligence.host_executor")
 MAX_HTTP_RESPONSE_BYTES = 1_000_000
 MAX_COMMAND_OUTPUT_BYTES = 4_000_000
-MAX_PACKAGES_PER_JOB = 100
+MAX_PACKAGES_PER_JOB = 20
+MAX_TRANSACTION_ENTRIES = 100
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
 DEFAULT_APT_LIST_MAX_AGE_SECONDS = 7 * 86400
 PACKAGE_MANAGER_LOCK_PATHS = (
@@ -162,8 +163,8 @@ def load_config(path: str | Path) -> ExecutorConfig:
         raise ExecutorError("poll_interval_seconds must be between 2 and 300")
     if not 3 <= request_timeout <= 120:
         raise ExecutorError("request_timeout_seconds must be between 3 and 120")
-    if not 10 <= command_timeout <= 1800:
-        raise ExecutorError("command_timeout_seconds must be between 10 and 1800")
+    if not 10 <= command_timeout <= 900:
+        raise ExecutorError("command_timeout_seconds must be between 10 and 900")
     if not 60 <= apt_list_age <= 30 * 86400:
         raise ExecutorError("apt_list_max_age_seconds must be between 60 and 2592000")
 
@@ -300,7 +301,7 @@ def _compare_versions(
     result = _run_command(
         dpkg,
         ["--compare-versions", left, operator, right],
-        timeout=min(timeout, 10),
+        timeout=min(timeout, 2),
         accepted_returncodes={0, 1},
     )
     return result.returncode == 0
@@ -493,6 +494,12 @@ def parse_apt_simulation(
         line = raw_line.strip()
         if not line:
             continue
+        if line.startswith(("Inst ", "Remv ", "Purg ")):
+            if len(transaction) >= MAX_TRANSACTION_ENTRIES:
+                reasons.append(
+                    f"APT transaction exceeds the {MAX_TRANSACTION_ENTRIES}-entry simulation limit"
+                )
+                break
         if line.startswith("Inst "):
             match = INST_RE.match(line)
             if not match:
