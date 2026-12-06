@@ -528,9 +528,47 @@ function renderRemediationPlans(items){
    ' · Неизвестно: '+Number(summary.unknown||0)+
    ' · Ручная проверка: '+Number(summary.manual_review||0)+'</p>'+
    '<div class="remediation-items">'+itemHtml+'</div>'+
-   '<p class="muted">Выполнение отключено. План требует проверки и подтверждения.</p>'+
-   '<small>Plan ID: '+esc(plan.plan_id)+'</small></article>';
+   '<div class="remediation-toolbar"><button class="primary" onclick="queuePlanSimulation(\''+esc(plan.plan_id)+'\')">Поставить APT simulation в очередь</button> <button onclick="loadPlanSimulation(\''+esc(plan.plan_id)+'\')">Открыть последнюю симуляцию</button></div>'+
+   '<p class="muted">Симуляция ничего не устанавливает. Согласование привязывается к transaction digest и не включает исполнение.</p>'+
+   '<small>Plan ID: '+esc(plan.plan_id)+'</small>'+
+   '<div class="remediation-detail" id="simulation-'+esc(plan.plan_id)+'"><span class="muted">Откройте последнюю симуляцию для просмотра результата.</span></div></article>';
  }).join("");
+}
+async function loadPlanSimulation(planId){
+ const root=$("simulation-"+planId);if(!root)return;
+ try{
+  const item=await api("/api/v1/platform/remediation/plans/"+encodeURIComponent(planId)+"/simulation");
+  const result=item.result||{},tx=Array.isArray(result.transaction)?result.transaction:[];
+  const decision=item.approval;
+  const rows=tx.map(change=>'<div class="remediation-item"><strong>'+esc(change.package)+'</strong><p class="muted">'+esc(change.current_version||"—")+' → '+esc(change.target_version||"—")+' · '+esc(change.action)+'</p></div>').join("");
+  const reasons=(result.blocked_reasons||[]).map(x=>'<li>'+esc(x)+'</li>').join("");
+  let decisionHtml="";
+  if(decision){
+   decisionHtml='<p><strong>Решение: '+esc(decision.decision)+'</strong> · '+esc(decision.approval_scope)+' · '+esc(decision.actor_id)+' · '+fmtDate(decision.created_at)+(decision.expired?' · <span class="bad">истекло</span>':'')+'</p>'+(decision.comment?'<p class="muted">'+esc(decision.comment)+'</p>':'');
+  }else if(item.status==="passed"){
+   decisionHtml='<p class="warn"><strong>Ожидает решения администратора</strong></p><button class="primary" onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'approve\')">Согласовать симуляцию</button> <button onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'reject\')">Отклонить</button>';
+  }
+  root.innerHTML='<h4>APT simulation · '+esc(item.status)+'</h4><p class="muted">Создана: '+esc(fmtDate(item.created_at))+' · Истекает: '+esc(fmtDate(item.expires_at))+'</p><p class="muted">Plan digest: <code>'+esc(item.plan_digest)+'</code></p><p class="muted">Transaction digest: <code>'+esc(item.transaction_digest||"—")+'</code></p>'+(rows?'<h5>Полная транзакция, включая зависимости</h5><div class="remediation-items">'+rows+'</div>':'')+(reasons?'<p class="bad">Причины блокировки:</p><ul>'+reasons+'</ul>':'')+(item.status==="passed"?'<div class="issue"><strong>Перед согласованием</strong><p>Будущая установка будет запускать package maintainer scripts с правами root и может перезапустить сервисы. Сейчас пакеты не изменяются.</p></div>':'')+decisionHtml+'<button onclick="loadPlanSimulation(\''+esc(planId)+'\')">Обновить статус</button>';
+ }catch(error){root.innerHTML=error.message.includes("404")?'<p class="muted">Симуляция ещё не создавалась.</p>':'<p class="bad">Не удалось загрузить симуляцию: '+esc(error.message)+'</p>';}
+}
+async function submitPlanDecision(simulationId,planId,decision){
+ const approved=decision==="approve";
+ if(!window.confirm(approved?"Согласовать эту конкретную APT-транзакцию? Установка пакетов НЕ выполняется.":"Отклонить эту APT-транзакцию?"))return;
+ const comment=window.prompt(approved?"Комментарий к согласованию (необязательно):":"Причина отклонения (необязательно):","")||"";
+ try{
+  await api("/api/v1/platform/remediation/simulations/"+encodeURIComponent(simulationId)+"/"+decision,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idempotency_key:crypto.randomUUID(),comment})});
+  await loadPlanSimulation(planId);
+  $("remediationStatus").textContent=approved?"Согласование записано. Пакеты не устанавливались.":"Решение об отклонении записано. Пакеты не устанавливались.";
+  $("remediationStatus").className="status success";
+ }catch(error){$("remediationStatus").textContent="Ошибка регистрации решения: "+error.message;$("remediationStatus").className="status error";}
+}
+async function queuePlanSimulation(planId){
+ try{
+  await api("/api/v1/platform/remediation/plans/"+encodeURIComponent(planId)+"/simulate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idempotency_key:crypto.randomUUID()})});
+  await loadPlanSimulation(planId);
+  $("remediationStatus").textContent="Симуляция поставлена в очередь. Запустите Host Executor на целевом хосте.";
+  $("remediationStatus").className="status success";
+ }catch(error){$("remediationStatus").textContent="Не удалось поставить симуляцию в очередь: "+error.message;$("remediationStatus").className="status error";}
 }
 async function createRemediationPlans(){
  if(!adminKey){$("remediationStatus").textContent="Сначала подключитесь по API-ключу.";return;}
