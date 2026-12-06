@@ -246,7 +246,7 @@ def _host_apt_options(root: Path, architecture: str) -> list[str]:
         "Dir::Etc::main=apt.conf",
         "Dir::Etc::parts=apt.conf.d",
         # Dir::State defaults to var/lib/apt; status is rooted at Dir itself.
-        "Dir::State::status=/var/lib/dpkg/status",
+        f"Dir::State::status={root / 'var/lib/dpkg/status'}",
         "Dir::State::lists=lists/",
         "Dir::Cache::pkgcache=",
         "Dir::Cache::srcpkgcache=",
