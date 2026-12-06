@@ -438,7 +438,7 @@ def build_report(
             Path(scan_root).resolve() == Path(host_root).resolve()
             or Path(scan_root).resolve() == Path("/").resolve()
         ),
-        "scan_excludes": list(DEFAULT_GRYPE_EXCLUDES if scan_excludes is None else scan_excludes),
+        "scan_excludes": list(scan_excludes or []),
         "scan_started_at": started_at,
         "scan_finished_at": _now(),
         "vulnerable_package_count": len(vulnerable_packages),

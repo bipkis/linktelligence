@@ -59,6 +59,8 @@ def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
                 "vulnerability_id": "CVE-2025-2222",
                 "severity": "Critical",
                 "package": "openssl",
+                "package_type": "deb",
+                "purl": "pkg:deb/debian/openssl@3.0.14-1",
                 "installed_version": "3.0.14-1",
                 "fixed_versions": ["3.0.15-1", "3.0.16-1"],
             },

@@ -30,7 +30,7 @@ class AptPackagePolicy(StrictModel):
     installed_version: str = Field(default="", max_length=128)
     candidate_version: str = Field(default="", max_length=128)
     status: Literal[
-        "candidate_available", "current", "no_candidate", "not_found", "unknown"
+        "candidate_available", "current", "no_candidate", "not_found", "not_installed", "unknown"
     ] = "unknown"
 
 
