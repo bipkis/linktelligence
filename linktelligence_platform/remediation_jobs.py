@@ -286,7 +286,7 @@ def revoke_executor(executor_id: str) -> dict[str, Any]:
 
 
 def authenticate_executor(token: str | None) -> dict[str, Any] | None:
-    if not token:
+    if not token or len(token) > 256:
         return None
     token_hash = _token_digest(token)
     conn = storage._connect()
@@ -299,6 +299,24 @@ def authenticate_executor(token: str | None) -> dict[str, Any] | None:
         return dict(row) if row else None
     finally:
         conn.close()
+
+
+def _assert_enrollment_active(conn, enrollment: dict[str, Any]) -> None:
+    row = conn.execute(
+        """
+        SELECT 1 FROM executor_enrollments
+        WHERE executor_id=? AND asset_key=? AND machine_id=?
+          AND token_sha256=? AND status='active'
+        """,
+        (
+            enrollment.get("executor_id"),
+            enrollment.get("asset_key"),
+            enrollment.get("machine_id"),
+            enrollment.get("token_sha256"),
+        ),
+    ).fetchone()
+    if row is None:
+        raise RemediationJobError(401, "Executor enrollment is revoked or no longer active")
 
 
 def require_executor(
@@ -569,6 +587,7 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
     conn = storage._connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        _assert_enrollment_active(conn, enrollment)
         now = _now()
         now_text = now.isoformat()
         expired = conn.execute(
@@ -656,6 +675,7 @@ def submit_simulation_result(
     conn = storage._connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        _assert_enrollment_active(conn, enrollment)
         row = _get_simulation(conn, simulation_id)
         if row["executor_id"] != enrollment["executor_id"] or row["asset_key"] != enrollment["asset_key"]:
             raise RemediationJobError(403, "Simulation job is not assigned to this executor")
