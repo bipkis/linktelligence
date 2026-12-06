@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from email.utils import formatdate
 import subprocess
 import sys
 import time
@@ -92,17 +93,23 @@ print("  Version table:")
         f"print({held_output!r})" if held_packages else "pass\n",
     )
     output = apt_output or (
-        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\n"
-        "Conf openssl (2.0-1 Debian:testing [amd64])\n"
+        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
+        "Conf openssl (2.0-1 Debian:testing [amd64])\\n"
     )
+    lists_dir = tmp_path / "apt-lists"
+    index_file = lists_dir / "deb.debian.org_debian_dists_trixie_main_binary-amd64_Packages"
     apt_get = _executable(
         bin_dir / "apt-get",
         f"""
 import json
 from pathlib import Path
 import sys
-Path({str(capture)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
-print({output!r}, end="")
+args = sys.argv[1:]
+if args and args[0] == "indextargets":
+    print({str(index_file)!r} + "|yes|Packages")
+else:
+    Path({str(capture)!r}).write_text(json.dumps(args), encoding="utf-8")
+    print({output!r}, end="")
 """,
     )
 
@@ -113,10 +120,12 @@ print({output!r}, end="")
         'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n',
         encoding="utf-8",
     )
-    lists_dir = tmp_path / "apt-lists"
     lists_dir.mkdir()
+    index_file.write_text("Package: openssl\\nVersion: 2.0-1\\n", encoding="utf-8")
     (lists_dir / "deb.debian.org_debian_dists_trixie_InRelease").write_text(
-        "fake index metadata", encoding="utf-8"
+        f"Date: {formatdate(time.time() - 60, usegmt=True)}\\n"
+        f"Valid-Until: {formatdate(time.time() + 86400, usegmt=True)}\\n",
+        encoding="utf-8",
     )
     lock_dir = tmp_path / "package-manager-locks"
     lock_dir.mkdir()
@@ -236,23 +245,110 @@ def test_parser_classifies_apt_operations_fail_closed(tmp_path, output, expected
         assert reasons
 
 
-def test_apt_lists_must_be_present_and_fresh(tmp_path):
+def _fake_indextargets_command(
+    tmp_path: Path,
+    *,
+    filename: Path | None,
+    trusted: str = "yes",
+) -> str:
+    output_path = tmp_path / f"indextargets-{trusted}-{bool(filename)}.py"
+    output = (
+        f"print({str(filename)!r} + '|{trusted}|Packages')"
+        if filename is not None
+        else "pass"
+    )
+    return _executable(output_path, output)
+
+
+def _write_release(
+    lists: Path,
+    *,
+    date: float,
+    valid_until: float | None = None,
+    name: str = "repo_InRelease",
+) -> Path:
+    fields = [f"Date: {formatdate(date, usegmt=True)}"]
+    if valid_until is not None:
+        fields.append(f"Valid-Until: {formatdate(valid_until, usegmt=True)}")
+    path = lists / name
+    path.write_text("\\n".join(fields) + "\\n", encoding="utf-8")
+    return path
+
+
+def test_apt_lists_must_be_present_and_release_metadata_valid(tmp_path):
     with pytest.raises(ExecutorBlocked, match="unavailable"):
         _check_apt_lists_fresh(tmp_path / "missing", 3600)
 
     empty = tmp_path / "empty"
     empty.mkdir()
-    with pytest.raises(ExecutorBlocked, match="empty"):
-        _check_apt_lists_fresh(empty, 3600)
+    no_targets = _fake_indextargets_command(tmp_path, filename=None)
+    with pytest.raises(ExecutorBlocked, match="no downloaded binary Package indexes"):
+        _check_apt_lists_fresh(empty, 3600, apt_get=no_targets)
 
     lists = tmp_path / "lists"
     lists.mkdir()
-    stale = lists / "old_InRelease"
-    stale.write_text("stale", encoding="utf-8")
-    old_time = time.time() - 7200
-    os.utime(stale, (old_time, old_time))
-    with pytest.raises(ExecutorBlocked, match="stale"):
-        _check_apt_lists_fresh(lists, 3600)
+    package_index = lists / "repo_main_binary-amd64_Packages"
+    package_index.write_text("Package: example\\n", encoding="utf-8")
+    apt_get = _fake_indextargets_command(tmp_path, filename=package_index)
+    now = time.time()
+    _write_release(lists, date=now - 7200)
+
+    with pytest.raises(ExecutorBlocked, match="maximum age"):
+        _check_apt_lists_fresh(lists, 3600, now=now, apt_get=apt_get)
+
+
+def test_apt_release_valid_until_overrides_package_index_mtime(tmp_path):
+    lists = tmp_path / "lists"
+    lists.mkdir()
+    package_index = lists / "repo_main_binary-amd64_Packages"
+    package_index.write_text("Package: example\\n", encoding="utf-8")
+    now = time.time()
+    old_mtime = now - 20 * 86400
+    os.utime(package_index, (old_mtime, old_mtime))
+    _write_release(
+        lists,
+        date=now - 2 * 86400,
+        valid_until=now + 5 * 86400,
+    )
+    apt_get = _fake_indextargets_command(tmp_path, filename=package_index)
+
+    _check_apt_lists_fresh(lists, 30 * 86400, now=now, apt_get=apt_get)
+
+
+def test_apt_release_metadata_rejects_expired_valid_until(tmp_path):
+    lists = tmp_path / "lists"
+    lists.mkdir()
+    package_index = lists / "repo_main_binary-amd64_Packages"
+    package_index.write_text("Package: example\\n", encoding="utf-8")
+    now = time.time()
+    _write_release(
+        lists,
+        date=now - 10 * 86400,
+        valid_until=now - 60,
+    )
+    apt_get = _fake_indextargets_command(tmp_path, filename=package_index)
+
+    with pytest.raises(ExecutorBlocked, match="Valid-Until has expired"):
+        _check_apt_lists_fresh(lists, 30 * 86400, now=now, apt_get=apt_get)
+
+
+def test_apt_lists_reject_untrusted_package_indexes(tmp_path):
+    lists = tmp_path / "lists"
+    lists.mkdir()
+    package_index = lists / "repo_main_binary-amd64_Packages"
+    package_index.write_text("Package: example\\n", encoding="utf-8")
+    now = time.time()
+    _write_release(
+        lists,
+        date=now - 60,
+        valid_until=now + 86400,
+    )
+    apt_get = _fake_indextargets_command(
+        tmp_path, filename=package_index, trusted="no"
+    )
+
+    with pytest.raises(ExecutorBlocked, match="not authenticated by a trusted key"):
+        _check_apt_lists_fresh(lists, 30 * 86400, now=now, apt_get=apt_get)
 
 
 def test_apt_simulator_rejects_wrong_machine_id(tmp_path):
