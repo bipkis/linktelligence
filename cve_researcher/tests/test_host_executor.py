@@ -483,6 +483,10 @@ def test_apt_simulation_keeps_shared_lock_while_apt_runs(tmp_path):
         tmp_path / "apt-get-check-lock",
         f"""
 import fcntl, os, sys
+args = sys.argv[1:]
+if args and args[0] == "indextargets":
+    print({str(simulator.apt_lists_dir / "deb.debian.org_debian_dists_trixie_main_binary-amd64_Packages")!r} + "|yes|Packages")
+    raise SystemExit(0)
 fd = os.open({str(lock_path)!r}, os.O_RDWR)
 try:
     fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
