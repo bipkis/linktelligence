@@ -198,6 +198,91 @@ def _advisory_assessment(
     return None
 
 
+def _normalize_architecture(value: str) -> str:
+    architecture = str(value or "").strip().lower()
+    return {
+        "x86_64": "amd64",
+        "x64": "amd64",
+        "aarch64": "arm64",
+        "armv8l": "arm64",
+        "armv7l": "armhf",
+        "armv6l": "armel",
+        "ppc64le": "ppc64el",
+    }.get(architecture, architecture)
+
+
+def _is_deb_finding(raw: dict[str, Any]) -> bool:
+    package_type = str(raw.get("package_type") or "").strip().lower()
+    purl = str(raw.get("purl") or "").strip().lower()
+    return package_type in {"deb", "debian"} or (
+        package_type in {"", "unknown"} and purl.startswith("pkg:deb/")
+    )
+
+
+def _verify_apt_package_identity(
+    *,
+    row: Any,
+    asset: Any,
+    raw: dict[str, Any],
+    apt_policy: dict[str, Any],
+    package_policy: dict[str, Any],
+    apt_supported: bool,
+) -> tuple[bool, str, str]:
+    """Verify that APT describes the same Debian package/version Grype found."""
+    if not apt_supported:
+        return False, "unsupported_os", "The asset does not use a supported APT-based OS."
+    if not _is_deb_finding(raw):
+        return (
+            False,
+            "not_a_deb_package",
+            "Grype did not identify this artifact as a Debian package; host APT evidence is not applicable.",
+        )
+    if str(apt_policy.get("status") or "").lower() != "checked":
+        return (
+            False,
+            "apt_not_checked",
+            "Host APT package metadata was not successfully collected for this scan.",
+        )
+
+    host_architecture = _normalize_architecture(asset["architecture"])
+    apt_architecture = _normalize_architecture(apt_policy.get("architecture"))
+    if not host_architecture or not apt_architecture or host_architecture != apt_architecture:
+        return (
+            False,
+            "architecture_mismatch",
+            "The APT metadata architecture does not match the host architecture; the candidate is ignored.",
+        )
+
+    if not package_policy:
+        return (
+            False,
+            "package_not_checked",
+            "This package was not included in the bounded APT sample; no APT candidate is trusted.",
+        )
+
+    grype_installed = str(row["installed_version"] or "").strip()
+    apt_installed = str(package_policy.get("installed_version") or "").strip()
+    if not apt_installed:
+        return (
+            False,
+            "not_installed_on_host",
+            "APT does not report this package as installed on the host; the Grype match may belong to another filesystem such as a container image.",
+        )
+    if not grype_installed or grype_installed in {"unknown", "(none)"}:
+        return (
+            False,
+            "grype_version_missing",
+            "Grype did not provide an installed version that can be matched to the host dpkg database.",
+        )
+    if apt_installed != grype_installed:
+        return (
+            False,
+            "installed_version_mismatch",
+            f"Host APT reports {apt_installed}, but Grype reports {grype_installed}; the candidate is ignored because these may be different package instances.",
+        )
+    return True, "verified", ""
+
+
 def _assess_finding(
     row: Any,
     *,
@@ -215,18 +300,53 @@ def _assess_finding(
     package_policy = policy_packages.get(package, {}) if isinstance(policy_packages, dict) else {}
     if not isinstance(package_policy, dict):
         package_policy = {}
-    candidate = str(package_policy.get("candidate_version") or "").strip()
-    advisory_result = _advisory_assessment(vulnerability_id, package, asset, metadata)
-    checked_at = str(apt_policy.get("checked_at") or "")
 
+    apt_installed = str(package_policy.get("installed_version") or "").strip()
+    reported_candidate = str(package_policy.get("candidate_version") or "").strip()
+    checked_at = str(apt_policy.get("checked_at") or "")
+    identity_verified, identity_status, identity_reason = _verify_apt_package_identity(
+        row=row,
+        asset=asset,
+        raw=raw,
+        apt_policy=apt_policy,
+        package_policy=package_policy,
+        apt_supported=apt_supported,
+    )
+    # Candidate versions are deliberately hidden from the decision path unless
+    # package type, host architecture and exact installed version all match.
+    candidate = reported_candidate if identity_verified else ""
+    apt_status = (
+        str(package_policy.get("status") or "unknown")
+        if identity_verified
+        else identity_status
+    )
+    evidence = {
+        "apt_identity_verified": identity_verified,
+        "apt_identity_status": identity_status,
+        "apt_installed_version": apt_installed,
+        "apt_candidate_version": candidate,
+        "apt_policy_status": apt_status,
+        "apt_policy_checked_at": checked_at,
+        "grype_fix_state": fix_state,
+        "grype_fixed_versions": fixed_versions,
+    }
+
+    if apt_supported and not identity_verified:
+        return {
+            "status": "unknown",
+            "source": "Grype + host APT package identity",
+            "source_urls": [],
+            "reviewed_at": "",
+            "reason": identity_reason,
+            "applicability": "not_reviewed",
+            **evidence,
+        }
+
+    advisory_result = _advisory_assessment(vulnerability_id, package, asset, metadata)
     if advisory_result:
         return {
             **advisory_result,
-            "apt_candidate_version": candidate,
-            "apt_policy_status": package_policy.get("status") or apt_policy.get("status", "unknown"),
-            "apt_policy_checked_at": checked_at,
-            "grype_fix_state": fix_state,
-            "grype_fixed_versions": fixed_versions,
+            **evidence,
         }
 
     installed = str(row["installed_version"] or "").strip()
@@ -246,11 +366,7 @@ def _assess_finding(
                     "the vulnerability database and verify the package/advisory match."
                 ),
                 "applicability": "not_reviewed",
-                "grype_fix_state": fix_state,
-                "grype_fixed_versions": fixed_versions,
-                "apt_candidate_version": candidate,
-                "apt_policy_status": package_policy.get("status") or apt_policy.get("status", "unknown"),
-                "apt_policy_checked_at": checked_at,
+                **evidence,
             }
 
     if fix_state in {"not-affected", "not_affected", "not applicable", "not_applicable"}:
@@ -267,9 +383,10 @@ def _assess_finding(
             status = "fix_available"
             reason = (
                 "The host APT candidate satisfies at least one Grype-reported fixed "
-                "version. Repository metadata and package dependencies still require review."
+                "version, and the APT installed version exactly matches the Grype artifact. "
+                "Repository metadata and package dependencies still require review."
             )
-            source = "Grype + host APT cache"
+            source = "Grype + identity-verified host APT cache"
         elif comparisons and all(result is False for result in comparisons):
             status = "unknown"
             reason = (
@@ -277,12 +394,12 @@ def _assess_finding(
                 "APT lists may be stale, or the vendor package may not have been published; "
                 "refresh/check the vendor advisory before deciding."
             )
-            source = "Grype + host APT cache"
+            source = "Grype + identity-verified host APT cache"
         else:
             status = "unknown"
             reason = "The candidate/fixed-version comparison could not be established."
             source = "insufficient version evidence"
-    elif fixed_versions and not candidate:
+    elif fixed_versions and apt_supported and not candidate:
         status = "unknown"
         reason = (
             "Grype reports fixed versions, but no host APT candidate was collected. "
@@ -304,13 +421,8 @@ def _assess_finding(
         "reviewed_at": "",
         "reason": reason,
         "applicability": "not_reviewed",
-        "grype_fix_state": fix_state,
-        "grype_fixed_versions": fixed_versions,
-        "apt_candidate_version": candidate,
-        "apt_policy_status": package_policy.get("status") or apt_policy.get("status", "unknown"),
-        "apt_policy_checked_at": checked_at,
+        **evidence,
     }
-
 
 def _build_items(
     rows: list[Any],
@@ -391,12 +503,46 @@ def _build_items(
         )
         if not isinstance(package_policy, dict):
             package_policy = {}
+        remediation_evidence = [
+            entry["remediation"] for entry in item["vulnerabilities"]
+        ]
+        identity_verified = bool(
+            apt_supported
+            and remediation_evidence
+            and all(entry.get("apt_identity_verified") is True for entry in remediation_evidence)
+        )
+        item["apt_identity_verified"] = identity_verified
+        item["apt_identity_status"] = (
+            "verified"
+            if identity_verified
+            else next(
+                (
+                    entry.get("apt_identity_status")
+                    for entry in remediation_evidence
+                    if entry.get("apt_identity_status") not in {"unsupported_os", None}
+                ),
+                "unsupported_os" if not apt_supported else "unverified",
+            )
+        )
         item["apt_installed_version"] = str(package_policy.get("installed_version") or "")
-        item["apt_candidate_version"] = str(package_policy.get("candidate_version") or "")
+        item["apt_candidate_version"] = (
+            str(package_policy.get("candidate_version") or "") if identity_verified else ""
+        )
         item["apt_policy_status"] = str(
-            package_policy.get("status") or apt_policy.get("status") or "unknown"
+            package_policy.get("status")
+            if identity_verified
+            else item["apt_identity_status"]
         )
         item["apt_policy_checked_at"] = str(apt_policy.get("checked_at") or "")
+        item["apt_identity_reason"] = next(
+            (
+                entry.get("reason", "")
+                for entry in remediation_evidence
+                if entry.get("apt_identity_verified") is not True
+                and entry.get("reason")
+            ),
+            "",
+        )
 
         if statuses and all(status == "not_applicable" for status in statuses):
             item["remediation_status"] = "not_applicable"
@@ -503,7 +649,7 @@ def create_draft_plan(asset_key: str, finding_keys: list[str]) -> dict[str, Any]
         plan_id = str(uuid.uuid4())
         plan = {
             "plan_id": plan_id,
-            "planner_version": 2,
+            "planner_version": 3,
             "status": "draft",
             "created_at": now,
             "updated_at": now,
@@ -531,6 +677,8 @@ def create_draft_plan(asset_key: str, finding_keys: list[str]) -> dict[str, Any]
             "execution_enabled": False,
             "warnings": [
                 "This plan is advisory only. Creating it does not run commands or modify the host.",
+                "APT candidates are used only when the Grype artifact is identified as a Debian package and the host architecture and exact installed version match the host dpkg/APT record.",
+                "The Host Agent excludes common Docker, containerd and Podman storage directories from its host OS scan; container images require a separate image-scanning workflow.",
                 "APT candidate versions are read from the host's cached package lists; repository freshness, dependency changes and service restart impact still require review.",
                 "Curated advisory overrides are source-backed snapshots and must be reviewed as vendor data changes.",
                 "Every item requires administrator review; no remediation executor is available in this release.",

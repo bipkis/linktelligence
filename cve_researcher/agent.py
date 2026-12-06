@@ -26,6 +26,27 @@ from urllib.parse import urlparse
 from . import __version__
 
 DEFAULT_TIMEOUT = 1800
+MAX_APT_PACKAGES = 128
+DEFAULT_GRYPE_EXCLUDES = (
+    "./var/lib/docker",
+    "./var/lib/docker/**",
+    "./var/lib/containerd",
+    "./var/lib/containerd/**",
+    "./var/lib/containers",
+    "./var/lib/containers/**",
+    "./root/.local/share/containers/storage/**",
+    "./root/.local/share/docker/**",
+    "./home/**/.local/share/containers/storage/**",
+    "./home/**/.local/share/docker/**",
+)
+_GRYPE_SEVERITY_RANK = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "negligible": 4,
+    "unknown": 5,
+}
 
 
 def _now() -> str:
@@ -169,32 +190,79 @@ def _parse_apt_policy_output(
     return parsed
 
 
+def _is_deb_artifact(finding: dict[str, Any]) -> bool:
+    """Return whether Grype identified this artifact as a Debian package."""
+    package_type = str(finding.get("package_type") or "").strip().lower()
+    purl = str(finding.get("purl") or "").strip().lower()
+    return package_type in {"deb", "debian"} or (
+        package_type in {"", "unknown"} and purl.startswith("pkg:deb/")
+    )
+
+
+def _select_apt_packages(
+    findings: list[dict[str, Any]],
+    limit: int = MAX_APT_PACKAGES,
+) -> tuple[list[str], int]:
+    """Select Debian package names, prioritizing the highest-risk findings."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for finding in findings:
+        if not isinstance(finding, dict) or not _is_deb_artifact(finding):
+            continue
+        package = str(finding.get("package") or "").strip()
+        if not _APT_PACKAGE_RE.fullmatch(package):
+            continue
+        severity = str(finding.get("severity") or "unknown").strip().lower()
+        rank = _GRYPE_SEVERITY_RANK.get(severity, _GRYPE_SEVERITY_RANK["unknown"])
+        entry = grouped.setdefault(
+            package,
+            {"severity_rank": rank, "finding_count": 0, "has_fixed_version": False},
+        )
+        entry["severity_rank"] = min(entry["severity_rank"], rank)
+        entry["finding_count"] += 1
+        entry["has_fixed_version"] = entry["has_fixed_version"] or bool(
+            finding.get("fixed_versions")
+        )
+
+    ordered = sorted(
+        grouped.items(),
+        key=lambda item: (
+            item[1]["severity_rank"],
+            0 if item[1]["has_fixed_version"] else 1,
+            -item[1]["finding_count"],
+            item[0],
+        ),
+    )
+    selected = [name for name, _ in ordered[:max(0, int(limit))]]
+    return selected, len(ordered)
+
+
 def _apt_policy_for_packages(
-    packages: list[str],
+    findings: list[dict[str, Any]],
     *,
     host_root: str,
     os_id: str,
     architecture: str,
 ) -> dict[str, Any]:
-    """Read candidate versions from the target host's APT cache without changing it."""
+    """Read candidate versions for host Debian packages without changing APT state."""
     checked_at = _now()
+    safe_packages, requested_package_count = _select_apt_packages(findings)
+    base = {
+        "source": "apt-cache",
+        "checked_at": checked_at,
+        "architecture": architecture,
+        "packages": {},
+        "requested_package_count": requested_package_count,
+        "checked_package_count": 0,
+        "truncated": requested_package_count > len(safe_packages),
+    }
     if os_id not in {"debian", "ubuntu"}:
-        return {
-            "status": "unsupported_os",
-            "source": "apt-cache",
-            "checked_at": checked_at,
-            "architecture": architecture,
-            "packages": {},
-        }
+        return {**base, "status": "unsupported_os"}
 
     apt_cache = shutil.which("apt-cache")
     if not apt_cache:
         return {
+            **base,
             "status": "unavailable",
-            "source": "apt-cache",
-            "checked_at": checked_at,
-            "architecture": architecture,
-            "packages": {},
             "detail": "apt-cache executable is unavailable in the agent container",
         }
 
@@ -203,27 +271,13 @@ def _apt_policy_for_packages(
     lists_dir = root / "var/lib/apt/lists"
     if not status_file.is_file() or not lists_dir.is_dir():
         return {
+            **base,
             "status": "unavailable",
-            "source": "apt-cache",
-            "checked_at": checked_at,
-            "architecture": architecture,
-            "packages": {},
             "detail": "Target host dpkg status or cached APT lists are not mounted",
         }
 
-    safe_packages = sorted({
-        str(package).strip()
-        for package in packages
-        if _APT_PACKAGE_RE.fullmatch(str(package).strip())
-    })[:128]
     if not safe_packages:
-        return {
-            "status": "not_needed",
-            "source": "apt-cache",
-            "checked_at": checked_at,
-            "architecture": architecture,
-            "packages": {},
-        }
+        return {**base, "status": "not_needed"}
 
     # Dir points every relative APT path at the read-only host-root bind mount.
     # No apt-get update/install command is invoked.
@@ -254,11 +308,9 @@ def _apt_policy_for_packages(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {
+            **base,
             "status": "error",
-            "source": "apt-cache",
-            "checked_at": checked_at,
-            "architecture": architecture,
-            "packages": {},
+            "checked_package_count": len(safe_packages),
             "detail": str(exc)[:500],
         }
 
@@ -270,9 +322,11 @@ def _apt_policy_for_packages(
         candidate = versions.get("candidate_version", "")
         if not versions:
             status = "not_found"
+        elif not installed:
+            status = "not_installed"
         elif not candidate:
             status = "no_candidate"
-        elif installed and candidate == installed:
+        elif candidate == installed:
             status = "current"
         else:
             status = "candidate_available"
@@ -283,15 +337,12 @@ def _apt_policy_for_packages(
         }
 
     return {
+        **base,
         "status": "checked" if result.returncode == 0 else "error",
-        "source": "apt-cache",
-        "checked_at": checked_at,
-        "architecture": architecture,
         "packages": package_results,
+        "checked_package_count": len(safe_packages),
         "detail": (result.stderr or "")[-1000:] if result.returncode else "",
-        "truncated": len(set(packages)) > len(safe_packages),
     }
-
 
 def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:
     vulnerability = match.get("vulnerability") or {}
@@ -306,6 +357,8 @@ def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:
         "vulnerability_id": str(vulnerability_id)[:128],
         "severity": str(vulnerability.get("severity") or "unknown").lower()[:32],
         "package": str(package)[:512],
+        "package_type": str(artifact.get("type") or "").strip().lower()[:64] or "unknown",
+        "purl": str(artifact.get("purl") or "")[:2048],
         "installed_version": str(artifact.get("version") or "unknown")[:128],
         "fixed_versions": [str(value)[:128] for value in (fix.get("versions") or [])[:100]],
         "fix_state": str(fix.get("state") or "unknown").lower()[:32],
@@ -322,6 +375,7 @@ def build_report(
     host_root: str = "/",
     hostname: str | None = None,
     scan_root: str = "/",
+    scan_excludes: list[str] | None = None,
 ) -> dict[str, Any]:
     matches = grype_json.get("matches") or []
     # Grype emits one match per package occurrence (one per docker layer under
@@ -353,7 +407,7 @@ def build_report(
     architecture = _canonical_architecture(platform.machine())
     package_manager = "apt" if os_id in {"debian", "ubuntu"} else ""
     apt_policy = _apt_policy_for_packages(
-        [item["package"] for item in findings],
+        findings,
         host_root=host_root,
         os_id=os_id,
         architecture=architecture,
@@ -384,6 +438,7 @@ def build_report(
             Path(scan_root).resolve() == Path(host_root).resolve()
             or Path(scan_root).resolve() == Path("/").resolve()
         ),
+        "scan_excludes": list(DEFAULT_GRYPE_EXCLUDES if scan_excludes is None else scan_excludes),
         "scan_started_at": started_at,
         "scan_finished_at": _now(),
         "vulnerable_package_count": len(vulnerable_packages),
@@ -392,12 +447,24 @@ def build_report(
     }
 
 
+def _grype_scan_command(
+    executable: str,
+    root: str,
+    excludes: tuple[str, ...] | list[str] = DEFAULT_GRYPE_EXCLUDES,
+) -> list[str]:
+    """Build a host filesystem scan while excluding container image stores."""
+    command = [executable, f"dir:{root}", "-o", "json"]
+    for path in excludes:
+        command.extend(["--exclude", str(path)])
+    return command
+
+
 def scan_local_host(root: str = "/", grype_bin: str = "grype", timeout: int = DEFAULT_TIMEOUT, host_root: str = "/", hostname: str | None = None) -> dict[str, Any]:
     executable = shutil.which(grype_bin)
     if not executable:
         raise FileNotFoundError(f"Grype executable not found: {grype_bin}")
     started_at = _now()
-    command = [executable, f"dir:{root}", "-o", "json"]
+    command = _grype_scan_command(executable, root)
     result = subprocess.run(
         command,
         capture_output=True,
@@ -428,6 +495,7 @@ def scan_local_host(root: str = "/", grype_bin: str = "grype", timeout: int = DE
         host_root=host_root,
         hostname=hostname,
         scan_root=root,
+        scan_excludes=list(DEFAULT_GRYPE_EXCLUDES),
     )
 
 

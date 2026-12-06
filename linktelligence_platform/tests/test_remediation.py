@@ -25,6 +25,8 @@ def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
         "os_name": os_name,
         "os_version": "13",
         "architecture": "x86_64",
+        "os_id": "debian" if "debian" in os_name.lower() else "",
+        "os_codename": "trixie" if "debian" in os_name.lower() else "",
         "apt_policy": {
             "status": "checked",
             "source": "apt-cache",
@@ -48,6 +50,8 @@ def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
                 "vulnerability_id": "CVE-2025-1111",
                 "severity": "High",
                 "package": "openssl",
+                "package_type": "deb",
+                "purl": "pkg:deb/debian/openssl@3.0.14-1",
                 "installed_version": "3.0.14-1",
                 "fixed_versions": ["3.0.15-1"],
             },
@@ -62,6 +66,8 @@ def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
                 "vulnerability_id": "CVE-2025-3333",
                 "severity": "Medium",
                 "package": "curl",
+                "package_type": "deb",
+                "purl": "pkg:deb/debian/curl@8.5.0-1",
                 "installed_version": "8.5.0-1",
                 "fixed_versions": [],
             },
@@ -162,6 +168,7 @@ def test_debian_trixie_pyjwt_is_vendor_fix_pending(tmp_path, monkeypatch):
         "apt_policy": {
             "status": "checked",
             "checked_at": "2026-12-06T00:00:00+00:00",
+            "architecture": "arm64",
             "packages": {
                 "python3-jwt": {
                     "installed_version": "2.10.1-2+deb13u1",
@@ -174,6 +181,8 @@ def test_debian_trixie_pyjwt_is_vendor_fix_pending(tmp_path, monkeypatch):
             "vulnerability_id": "CVE-2026-102267",
             "severity": "Critical",
             "package": "python3-jwt",
+            "package_type": "deb",
+            "purl": "pkg:deb/debian/python3-jwt@2.10.1-2+deb13u1",
             "installed_version": "2.10.1-2+deb13u1",
             "fixed_versions": [],
             "fix_state": "unknown",
@@ -212,10 +221,24 @@ def test_arm64_kernel_cve_is_not_applicable_by_curated_architecture_scope(
         "os_id": "debian",
         "os_codename": "trixie",
         "architecture": "arm64",
+        "apt_policy": {
+            "status": "checked",
+            "architecture": "arm64",
+            "checked_at": "2026-12-06T00:00:00+00:00",
+            "packages": {
+                "linux-image-6.18.50+rpt-rpi-2712": {
+                    "installed_version": "1:6.18.50-1+rpt1",
+                    "candidate_version": "1:6.18.50-1+rpt1",
+                    "status": "current",
+                }
+            },
+        },
         "findings": [{
             "vulnerability_id": "CVE-2026-143211",
             "severity": "Critical",
             "package": "linux-image-6.18.50+rpt-rpi-2712",
+            "package_type": "deb",
+            "purl": "pkg:deb/debian/linux-image-6.18.50+rpt-rpi-2712@1:6.18.50-1+rpt1",
             "installed_version": "1:6.18.50-1+rpt1",
             "fixed_versions": [],
         }],
@@ -277,3 +300,154 @@ def test_external_inventory_preserves_latest_agent_apt_policy(tmp_path, monkeypa
     assert asset is not None
     assert asset["metadata"]["os_codename"] == "trixie"
     assert asset["metadata"]["apt_policy"]["packages"]["python3-jwt"]["candidate_version"] == "2.10.1-2+deb13u1"
+
+
+
+def test_apt_candidate_is_not_used_when_installed_version_differs_from_grype(
+    tmp_path, monkeypatch
+):
+    db = tmp_path / "remediation-version-mismatch.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    asset_key = record_agent_report("apt-version-mismatch", {
+        "hostname": "debian-host",
+        "machine_id": "debian-mismatch-machine",
+        "ip_addresses": ["192.0.2.50"],
+        "os_name": "Debian GNU/Linux",
+        "os_version": "13",
+        "os_id": "debian",
+        "os_codename": "trixie",
+        "architecture": "amd64",
+        "apt_policy": {
+            "status": "checked",
+            "architecture": "amd64",
+            "checked_at": "2026-12-06T00:00:00+00:00",
+            "packages": {
+                "openssl": {
+                    "installed_version": "3.0.13-1",
+                    "candidate_version": "3.0.16-1",
+                    "status": "candidate_available",
+                }
+            },
+        },
+        "findings": [{
+            "vulnerability_id": "CVE-2025-1111",
+            "severity": "Critical",
+            "package": "openssl",
+            "package_type": "deb",
+            "installed_version": "3.0.14-1",
+            "fixed_versions": ["3.0.15-1"],
+        }],
+    })
+    findings, total = list_findings_page(asset_key=asset_key, source="grype", status="open")
+    assert total == 1
+
+    plan = create_draft_plan(asset_key, [findings[0]["finding_key"]])
+    item = plan["items"][0]
+    assessment = item["vulnerabilities"][0]["remediation"]
+
+    assert assessment["status"] == "unknown"
+    assert assessment["apt_identity_verified"] is False
+    assert assessment["apt_identity_status"] == "installed_version_mismatch"
+    assert assessment["apt_candidate_version"] == ""
+    assert item["apt_candidate_version"] == ""
+    assert item["proposed_operation"] == "manual_review"
+    assert "does not match" in assessment["reason"]
+
+
+def test_apt_candidate_is_not_used_for_non_deb_grype_artifact(tmp_path, monkeypatch):
+    db = tmp_path / "remediation-non-deb.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    asset_key = record_agent_report("apt-non-deb", {
+        "hostname": "debian-host",
+        "machine_id": "debian-non-deb-machine",
+        "ip_addresses": ["192.0.2.51"],
+        "os_name": "Debian GNU/Linux",
+        "os_version": "13",
+        "os_id": "debian",
+        "os_codename": "trixie",
+        "architecture": "amd64",
+        "apt_policy": {
+            "status": "checked",
+            "architecture": "amd64",
+            "checked_at": "2026-12-06T00:00:00+00:00",
+            "packages": {
+                "openssl": {
+                    "installed_version": "3.0.14-1",
+                    "candidate_version": "3.0.16-1",
+                    "status": "candidate_available",
+                }
+            },
+        },
+        "findings": [{
+            "vulnerability_id": "CVE-2025-1111",
+            "severity": "Critical",
+            "package": "openssl",
+            "package_type": "apk",
+            "installed_version": "3.0.14-1",
+            "fixed_versions": ["3.0.15-1"],
+        }],
+    })
+    findings, total = list_findings_page(asset_key=asset_key, source="grype", status="open")
+    assert total == 1
+
+    plan = create_draft_plan(asset_key, [findings[0]["finding_key"]])
+    item = plan["items"][0]
+    assessment = item["vulnerabilities"][0]["remediation"]
+
+    assert assessment["status"] == "unknown"
+    assert assessment["apt_identity_verified"] is False
+    assert assessment["apt_identity_status"] == "not_a_deb_package"
+    assert item["proposed_operation"] == "manual_review"
+    assert item["apt_candidate_version"] == ""
+
+
+def test_curated_advisory_requires_verified_host_package_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr("linktelligence_platform.remediation.date", _AdvisorySnapshotDate)
+    db = tmp_path / "remediation-advisory-identity.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    asset_key = record_agent_report("pyjwt-mismatch-report", {
+        "hostname": "debian-pi",
+        "machine_id": "pyjwt-mismatch-machine",
+        "ip_addresses": ["192.0.2.52"],
+        "os_name": "Debian GNU/Linux",
+        "os_version": "13",
+        "os_id": "debian",
+        "os_codename": "trixie",
+        "architecture": "arm64",
+        "apt_policy": {
+            "status": "checked",
+            "architecture": "arm64",
+            "checked_at": "2026-12-06T00:00:00+00:00",
+            "packages": {
+                "python3-jwt": {
+                    "installed_version": "2.10.1-2+deb13u2",
+                    "candidate_version": "2.10.1-2+deb13u2",
+                    "status": "current",
+                }
+            },
+        },
+        "findings": [{
+            "vulnerability_id": "CVE-2026-102267",
+            "severity": "Critical",
+            "package": "python3-jwt",
+            "package_type": "deb",
+            "installed_version": "2.10.1-2+deb13u1",
+            "fixed_versions": [],
+        }],
+    })
+    findings, total = list_findings_page(asset_key=asset_key, source="grype", status="open")
+    assert total == 1
+
+    plan = create_draft_plan(asset_key, [findings[0]["finding_key"]])
+    assessment = plan["items"][0]["vulnerabilities"][0]["remediation"]
+
+    assert assessment["status"] == "unknown"
+    assert assessment["apt_identity_verified"] is False
+    assert assessment["apt_identity_status"] == "installed_version_mismatch"
+    assert assessment["source"] == "Grype + host APT package identity"

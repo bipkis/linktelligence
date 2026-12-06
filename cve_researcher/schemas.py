@@ -16,6 +16,8 @@ class AgentFinding(StrictModel):
     vulnerability_id: str = Field(min_length=1, max_length=128)
     severity: str = Field(default="unknown", max_length=32)
     package: str = Field(min_length=1, max_length=512)
+    package_type: str = Field(default="unknown", max_length=64)
+    purl: str = Field(default="", max_length=2048)
     installed_version: str = Field(default="unknown", max_length=128)
     fixed_versions: list[str] = Field(default_factory=list, max_length=100)
     fix_state: str = Field(default="unknown", max_length=32)
@@ -40,6 +42,8 @@ class AptPolicy(StrictModel):
     checked_at: str = Field(default="", max_length=64)
     architecture: str = Field(default="unknown", max_length=64)
     packages: dict[str, AptPackagePolicy] = Field(default_factory=dict)
+    requested_package_count: int = Field(default=0, ge=0)
+    checked_package_count: int = Field(default=0, ge=0)
     detail: str = Field(default="", max_length=1000)
     truncated: bool = False
 
@@ -61,6 +65,7 @@ class AgentReport(StrictModel):
     # Older agents default to false so their reports cannot close findings outside known scope.
     scan_root: str = Field(default="unknown", max_length=1024)
     scan_is_full_host: bool = Field(default=False)
+    scan_excludes: list[str] = Field(default_factory=list, max_length=32)
     scan_started_at: str = Field(min_length=10, max_length=64)
     scan_finished_at: str = Field(min_length=10, max_length=64)
     vulnerable_package_count: int = Field(default=0, ge=0)

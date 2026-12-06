@@ -125,3 +125,51 @@ def test_agent_report_accepts_inventory_above_previous_api_limit():
 
     assert MAX_AGENT_FINDINGS == 50_000
     assert len(report.findings) == 21_392
+
+
+
+def test_normalize_grype_match_captures_debian_package_identity():
+    from cve_researcher.agent import _normalize_grype_match
+
+    normalized = _normalize_grype_match({
+        "vulnerability": {"id": "CVE-2026-1234"},
+        "artifact": {
+            "name": "openssl",
+            "version": "3.0.14-1",
+            "type": "deb",
+            "purl": "pkg:deb/debian/openssl@3.0.14-1",
+        },
+    })
+
+    assert normalized is not None
+    assert normalized["package_type"] == "deb"
+    assert normalized["purl"] == "pkg:deb/debian/openssl@3.0.14-1"
+
+
+def test_apt_package_selection_filters_non_deb_and_prioritizes_severity():
+    from cve_researcher.agent import _select_apt_packages
+
+    findings = [
+        {"package": "zlib1g", "package_type": "deb", "severity": "high", "fixed_versions": ["1.2.3"]},
+        {"package": "container-openssl", "package_type": "apk", "severity": "critical", "fixed_versions": ["3.0.0"]},
+        {"package": "openssl", "package_type": "deb", "severity": "critical", "fixed_versions": ["3.0.15"]},
+        {"package": "openssl", "package_type": "deb", "severity": "high", "fixed_versions": ["3.0.16"]},
+        {"package": "python3-jwt", "purl": "pkg:deb/debian/python3-jwt@2.10.1", "severity": "medium"},
+    ]
+
+    selected, requested = _select_apt_packages(findings, limit=2)
+
+    assert requested == 3
+    assert selected == ["openssl", "zlib1g"]
+
+
+def test_grype_scan_command_excludes_container_storage():
+    from cve_researcher.agent import DEFAULT_GRYPE_EXCLUDES, _grype_scan_command
+
+    command = _grype_scan_command("/usr/bin/grype", "/host")
+
+    assert command[:4] == ["/usr/bin/grype", "dir:/host", "-o", "json"]
+    assert len([value for value in command if value == "--exclude"]) == len(DEFAULT_GRYPE_EXCLUDES)
+    assert "--exclude" in command
+    assert "./var/lib/docker/**" in command
+    assert "./var/lib/containerd/**" in command
