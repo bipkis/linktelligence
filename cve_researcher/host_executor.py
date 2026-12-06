@@ -6,6 +6,8 @@ package state and invokes apt-get exclusively with simulation mode enabled.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import fcntl
 import ipaddress
 import json
@@ -32,7 +34,7 @@ MAX_CONFIG_BYTES = 16_384
 MAX_PACKAGES_PER_JOB = 20
 MAX_TRANSACTION_ENTRIES = 100
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
-DEFAULT_APT_LIST_MAX_AGE_SECONDS = 7 * 86400
+DEFAULT_APT_LIST_MAX_AGE_SECONDS = 30 * 86400
 PACKAGE_MANAGER_LOCK_PATHS = (
     "/var/lib/dpkg/lock-frontend",
     "/var/lib/dpkg/lock",
@@ -416,38 +418,150 @@ def _check_supported_host(
     return machine_id, "amd64"
 
 
+def _parse_apt_release_date(value: str, field_name: str, path: Path) -> float:
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        # A few repositories emit the asctime form instead of RFC 2822.
+        try:
+            parsed = datetime.strptime(value, "%a %b %d %H:%M:%S %Y")
+        except ValueError as exc:
+            raise ExecutorBlocked(
+                f"APT Release metadata has an invalid {field_name} field: {path.name}"
+            ) from exc
+    if parsed.tzinfo is None:
+        # APT repository Date fields are UTC; tolerate legacy asctime dates as UTC too.
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _apt_release_fields(path: Path) -> dict[str, str]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ExecutorBlocked(
+            f"Cannot read APT Release metadata: {path.name}"
+        ) from exc
+
+    # InRelease is an OpenPGP clear-signed file. Its Release payload ends before
+    # the signature block; detached Release files contain the payload directly.
+    payload = raw.split("-----BEGIN PGP SIGNATURE-----", 1)[0]
+    fields: dict[str, str] = {}
+    for line in payload.splitlines():
+        if not line or line[0].isspace() or ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        key = name.strip().lower()
+        if key in {"date", "valid-until"}:
+            if key in fields:
+                raise ExecutorBlocked(
+                    f"APT Release metadata contains duplicate {name} fields: {path.name}"
+                )
+            fields[key] = value.strip()
+    return fields
+
+
 def _check_apt_lists_fresh(
     lists_dir: str | Path,
     max_age_seconds: int,
     now: float | None = None,
+    *,
+    apt_get: str = "/usr/bin/apt-get",
+    timeout: int = 20,
 ) -> None:
     root = Path(lists_dir)
     if not root.is_dir():
         raise ExecutorBlocked("APT package-list directory is unavailable")
-    relevant: list[Path] = []
-    for path in root.iterdir():
-        if not path.is_file() or path.name in {"lock", "partial"}:
+
+    # Ask APT which binary Package indexes are actually active/downloaded. Do not
+    # infer their state from filenames or mtimes: unchanged signed indexes can
+    # legitimately remain untouched across successful apt-get update runs.
+    target_output = _run_command(
+        apt_get,
+        [
+            "indextargets",
+            "--format",
+            "$(FILENAME)\\t$(TRUSTED)\\t$(IDENTIFIER)",
+            "Identifier: Packages",
+        ],
+        timeout=min(timeout, 20),
+    ).output
+    targets: list[Path] = []
+    root_resolved = root.resolve()
+    for line in target_output.splitlines():
+        if not line.strip():
             continue
-        if path.name.startswith("auxfiles"):
+        parts = line.split("\\t")
+        if len(parts) != 3:
+            raise ExecutorBlocked("APT returned a malformed binary Package index target")
+        filename, trusted, identifier = (part.strip() for part in parts)
+        if identifier.lower() != "packages":
             continue
-        relevant.append(path)
-    if not relevant:
-        raise ExecutorBlocked("APT package lists are empty; refresh them through normal maintenance")
-    timestamp = time.time() if now is None else now
-    stale = []
-    for path in relevant:
+        if trusted.lower() != "yes":
+            raise ExecutorBlocked(
+                f"APT Package index is not authenticated by a trusted key: {filename}"
+            )
+        target = Path(filename)
         try:
-            age = timestamp - path.stat().st_mtime
-        except OSError:
-            stale.append(path.name)
-            continue
-        if age < -60 or age > max_age_seconds:
-            stale.append(path.name)
-    if stale:
-        preview = ", ".join(sorted(stale)[:5])
+            resolved = target.resolve(strict=True)
+            resolved.relative_to(root_resolved)
+        except (OSError, ValueError) as exc:
+            raise ExecutorBlocked(
+                f"APT Package index is missing or outside the package-list directory: {filename}"
+            ) from exc
+        if not resolved.is_file():
+            raise ExecutorBlocked(f"APT Package index is not a regular file: {filename}")
+        targets.append(resolved)
+
+    if not targets:
         raise ExecutorBlocked(
-            f"APT package lists are stale or have invalid timestamps: {preview}"
+            "APT has no downloaded binary Package indexes; refresh package metadata"
         )
+
+    release_files = sorted(
+        path for path in root.iterdir()
+        if path.is_file()
+        and (path.name.endswith("_InRelease") or path.name.endswith("_Release"))
+    )
+    if not release_files:
+        raise ExecutorBlocked("APT Release metadata is missing; refresh package metadata")
+
+    timestamp = time.time() if now is None else now
+    for release_path in release_files:
+        fields = _apt_release_fields(release_path)
+        raw_date = fields.get("date")
+        if not raw_date:
+            raise ExecutorBlocked(
+                f"APT Release metadata has no Date field: {release_path.name}"
+            )
+        release_date = _parse_apt_release_date(raw_date, "Date", release_path)
+        if release_date > timestamp + 10:
+            raise ExecutorBlocked(
+                f"APT Release metadata Date is in the future: {release_path.name}"
+            )
+
+        # APT's Valid-Until is authoritative when present. For repositories that
+        # omit it, this worker applies an explicit 30-day maximum-age policy to
+        # reduce long-lived replay risk (stricter than APT's default Max-ValidTime=0).
+        expiry = release_date + max_age_seconds
+        raw_valid_until = fields.get("valid-until")
+        if raw_valid_until:
+            valid_until = _parse_apt_release_date(
+                raw_valid_until, "Valid-Until", release_path
+            )
+            if valid_until < release_date:
+                raise ExecutorBlocked(
+                    f"APT Release metadata Valid-Until precedes Date: {release_path.name}"
+                )
+            expiry = min(expiry, valid_until)
+
+        if timestamp > expiry:
+            reason = "Valid-Until has expired" if raw_valid_until and expiry == valid_until else (
+                f"Release Date exceeds the {max_age_seconds}-second maximum age"
+            )
+            raise ExecutorBlocked(
+                f"APT Release metadata is stale ({reason}): {release_path.name}"
+            )
 
 
 def _installed_package(
@@ -646,6 +760,8 @@ class AptSimulator:
             _check_apt_lists_fresh(
                 self.apt_lists_dir,
                 self.apt_list_max_age_seconds,
+                apt_get=self.paths.apt_get,
+                timeout=self.command_timeout_seconds,
             )
 
             packages_raw = request.get("packages")
