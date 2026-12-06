@@ -37,6 +37,7 @@ def _executable(path: Path, source: str) -> str:
 def _fake_host(
     tmp_path: Path,
     *,
+    architecture: str = "amd64",
     apt_candidate: str = "2.0-1",
     apt_output: str | None = None,
     held_packages: tuple[str, ...] = (),
@@ -48,11 +49,11 @@ def _fake_host(
 
     dpkg = _executable(
         bin_dir / "dpkg",
-        """
+        f"""
 import re, sys
 args = sys.argv[1:]
 if args == ["--print-architecture"]:
-    print("amd64")
+    print({architecture!r})
 elif args == ["--audit"]:
     pass
 elif len(args) == 4 and args[0] == "--compare-versions":
@@ -75,7 +76,7 @@ package = args[-1]
 if any("Essential" in value for value in args):
     print("yes" if package in {list(essential_packages)!r} else "no")
 else:
-    print("ii \\t1.0-1\\tamd64")
+    print(f"ii \\t1.0-1\\t{architecture}")
 """,
     )
     apt_cache = _executable(
@@ -93,11 +94,11 @@ print("  Version table:")
         f"print({held_output!r})" if held_packages else "pass\n",
     )
     output = apt_output or (
-        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\n"
-        "Conf openssl (2.0-1 Debian:testing [amd64])\n"
+        f"Inst openssl [1.0-1] (2.0-1 Debian:testing [{architecture}])\n"
+        f"Conf openssl (2.0-1 Debian:testing [{architecture}])\n"
     )
     lists_dir = tmp_path / "apt-lists"
-    index_file = lists_dir / "deb.debian.org_debian_dists_trixie_main_binary-amd64_Packages"
+    index_file = lists_dir / f"deb.debian.org_debian_dists_trixie_main_binary-{architecture}_Packages"
     apt_get = _executable(
         bin_dir / "apt-get",
         f"""
