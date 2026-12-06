@@ -195,7 +195,7 @@ The scanner defaults to TCP connect/service detection and a capped top-port set;
 
 The Remediation Planner stores advisory plans after checking Grype fixed-version evidence
 against identity-verified host APT metadata. Phase 1 adds a mock control-plane workflow;
-Phase 2 adds a native Debian 13 amd64 worker that performs APT simulation only; Phase 3
+Phase 2 adds a native Debian 13 amd64/arm64 worker that performs APT simulation only; Phase 3
 adds administrator approval/rejection bound to the exact simulation. All modes remain
 disabled by default. Phase 3 still has no package installation executor or executable
 approval scope.
@@ -330,7 +330,7 @@ source before installing it.
 
 ### Install files (do not start the service yet)
 
-From the repository checkout on the Debian 13 amd64 host:
+From the repository checkout on the Debian 13 amd64 or arm64 target host:
 
 ```bash
 sudo install -d -o root -g root -m 0755 /opt/linktelligence/cve_researcher
