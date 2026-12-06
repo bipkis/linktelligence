@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,9 @@ from cve_researcher.host_executor import (
     ExecutorConfig,
     ExecutorError,
     HostExecutor,
+    _acquire_package_manager_read_locks,
     _check_apt_lists_fresh,
+    _release_package_manager_read_locks,
     load_config,
     parse_apt_simulation,
 )
@@ -115,6 +118,18 @@ print({output!r}, end="")
     (lists_dir / "deb.debian.org_debian_dists_trixie_InRelease").write_text(
         "fake index metadata", encoding="utf-8"
     )
+    lock_dir = tmp_path / "package-manager-locks"
+    lock_dir.mkdir()
+    lock_paths = []
+    for name in (
+        "dpkg-lock-frontend",
+        "dpkg-lock",
+        "apt-lists-lock",
+        "apt-archives-lock",
+    ):
+        lock_path = lock_dir / name
+        lock_path.write_text("", encoding="ascii")
+        lock_paths.append(lock_path)
     paths = CommandPaths(
         dpkg=dpkg,
         dpkg_query=dpkg_query,
@@ -129,6 +144,7 @@ print({output!r}, end="")
         apt_lists_dir=lists_dir,
         command_timeout_seconds=30,
         apt_list_max_age_seconds=86400,
+        package_manager_lock_paths=lock_paths,
     )
     return simulator, capture, machine_id_path
 
@@ -320,3 +336,43 @@ def test_apt_simulator_blocks_held_dependency_upgrade(tmp_path):
     result = simulator.simulate(_request(), MACHINE_ID)
     assert result.result_status == "blocked"
     assert any("held package curl" in reason for reason in result.blocked_reasons)
+
+def test_apt_simulator_refuses_to_run_while_package_manager_lock_is_held(tmp_path):
+    lock_path = tmp_path / "dpkg-lock"
+    lock_path.write_text("", encoding="ascii")
+    lock_process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, os, sys; "
+                "fd=os.open(sys.argv[1], os.O_RDWR); "
+                "fcntl.lockf(fd, fcntl.LOCK_EX); "
+                "print('locked', flush=True); "
+                "sys.stdin.readline(); os.close(fd)"
+            ),
+            str(lock_path),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert lock_process.stdout is not None
+        assert lock_process.stdout.readline().strip() == "locked"
+        with pytest.raises(ExecutorBlocked, match="Another APT/DPKG operation"):
+            _acquire_package_manager_read_locks([lock_path])
+    finally:
+        if lock_process.stdin is not None:
+            lock_process.stdin.write("stop\\n")
+            lock_process.stdin.flush()
+        lock_process.wait(timeout=5)
+
+
+def test_apt_simulator_holds_package_manager_read_locks_during_command(tmp_path):
+    simulator, capture, _ = _fake_host(tmp_path)
+    result = simulator.simulate(_request(), MACHINE_ID)
+    assert result.result_status == "passed"
+    assert capture.exists()
+
