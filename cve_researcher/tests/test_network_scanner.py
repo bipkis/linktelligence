@@ -120,6 +120,7 @@ def test_http_scan_plan_groups_targets_by_exact_templates():
 def test_network_scan_runs_http_service_profiles_once_and_preserves_tcp_phase(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TYPES", "tcp,ssl")
     from pathlib import Path
 
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "192.0.2.0/24")
@@ -437,6 +438,7 @@ def test_parse_nuclei_jsonl_extracts_tcp_endpoint():
 
 
 def test_network_scan_runs_http_and_tcp_nuclei_phases(monkeypatch):
+    monkeypatch.setenv("CVE_NUCLEI_NETWORK_TYPES", "tcp,ssl")
     monkeypatch.delenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", raising=False)
     monkeypatch.setenv("CVE_ALLOWED_CIDRS", "10.20.0.15/32")
     monkeypatch.setenv("CVE_NUCLEI_NETWORK_MAX_TARGETS", "100")
