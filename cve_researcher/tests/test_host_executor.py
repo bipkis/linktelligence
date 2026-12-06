@@ -93,8 +93,8 @@ print("  Version table:")
         f"print({held_output!r})" if held_packages else "pass\n",
     )
     output = apt_output or (
-        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
-        "Conf openssl (2.0-1 Debian:testing [amd64])\\n"
+        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\n"
+        "Conf openssl (2.0-1 Debian:testing [amd64])\n"
     )
     lists_dir = tmp_path / "apt-lists"
     index_file = lists_dir / "deb.debian.org_debian_dists_trixie_main_binary-amd64_Packages"
@@ -121,10 +121,10 @@ else:
         encoding="utf-8",
     )
     lists_dir.mkdir()
-    index_file.write_text("Package: openssl\\nVersion: 2.0-1\\n", encoding="utf-8")
+    index_file.write_text("Package: openssl\nVersion: 2.0-1\n", encoding="utf-8")
     (lists_dir / "deb.debian.org_debian_dists_trixie_InRelease").write_text(
-        f"Date: {formatdate(time.time() - 60, usegmt=True)}\\n"
-        f"Valid-Until: {formatdate(time.time() + 86400, usegmt=True)}\\n",
+        f"Date: {formatdate(time.time() - 60, usegmt=True)}\n"
+        f"Valid-Until: {formatdate(time.time() + 86400, usegmt=True)}\n",
         encoding="utf-8",
     )
     lock_dir = tmp_path / "package-manager-locks"
@@ -271,7 +271,7 @@ def _write_release(
     if valid_until is not None:
         fields.append(f"Valid-Until: {formatdate(valid_until, usegmt=True)}")
     path = lists / name
-    path.write_text("\\n".join(fields) + "\\n", encoding="utf-8")
+    path.write_text("\n".join(fields) + "\n", encoding="utf-8")
     return path
 
 
@@ -288,7 +288,7 @@ def test_apt_lists_must_be_present_and_release_metadata_valid(tmp_path):
     lists = tmp_path / "lists"
     lists.mkdir()
     package_index = lists / "repo_main_binary-amd64_Packages"
-    package_index.write_text("Package: example\\n", encoding="utf-8")
+    package_index.write_text("Package: example\n", encoding="utf-8")
     apt_get = _fake_indextargets_command(tmp_path, filename=package_index)
     now = time.time()
     _write_release(lists, date=now - 7200)
@@ -301,7 +301,7 @@ def test_apt_release_valid_until_overrides_package_index_mtime(tmp_path):
     lists = tmp_path / "lists"
     lists.mkdir()
     package_index = lists / "repo_main_binary-amd64_Packages"
-    package_index.write_text("Package: example\\n", encoding="utf-8")
+    package_index.write_text("Package: example\n", encoding="utf-8")
     now = time.time()
     old_mtime = now - 20 * 86400
     os.utime(package_index, (old_mtime, old_mtime))
@@ -319,7 +319,7 @@ def test_apt_release_metadata_rejects_expired_valid_until(tmp_path):
     lists = tmp_path / "lists"
     lists.mkdir()
     package_index = lists / "repo_main_binary-amd64_Packages"
-    package_index.write_text("Package: example\\n", encoding="utf-8")
+    package_index.write_text("Package: example\n", encoding="utf-8")
     now = time.time()
     _write_release(
         lists,
@@ -336,7 +336,7 @@ def test_apt_lists_reject_untrusted_package_indexes(tmp_path):
     lists = tmp_path / "lists"
     lists.mkdir()
     package_index = lists / "repo_main_binary-amd64_Packages"
-    package_index.write_text("Package: example\\n", encoding="utf-8")
+    package_index.write_text("Package: example\n", encoding="utf-8")
     now = time.time()
     _write_release(
         lists,
