@@ -7,7 +7,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ValidationError
 
 from cve_researcher.api import require_admin, require_collector
-from .api_models import PlatformTopologyRequest, RemediationPlanRequest
+from .api_models import (
+    ExecutorClaimRequest,
+    ExecutorEnrollmentRequest,
+    ExecutorSimulationResultRequest,
+    PlatformTopologyRequest,
+    RemediationApprovalRequest,
+    RemediationPlanRequest,
+    RemediationSimulationRequest,
+)
 from .remediation import (
     create_draft_plan,
     get_remediation_plan,
@@ -20,6 +28,19 @@ from .storage import (
     list_findings_page,
     overview,
     save_topology,
+)
+from .remediation_jobs import (
+    RemediationJobError,
+    approve_simulation,
+    claim_simulation,
+    create_simulation,
+    enroll_executor,
+    get_execution,
+    get_simulation,
+    list_audit_events,
+    require_executor,
+    revoke_executor,
+    submit_simulation_result,
 )
 
 router = APIRouter(prefix="/api/v1/platform", tags=["Unified Platform"])
@@ -200,3 +221,122 @@ def remediation_plan_detail(plan_id: str) -> dict[str, Any]:
     if plan is None:
         raise HTTPException(status_code=404, detail="Remediation plan not found")
     return plan
+
+
+@router.post(
+    "/remediation/executors/enrollments",
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
+def remediation_executor_enroll(payload: ExecutorEnrollmentRequest) -> dict[str, Any]:
+    """Issue a one-time mock-mode token bound to one asset machine identity."""
+    try:
+        return enroll_executor(payload.asset_key)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post(
+    "/remediation/executors/enrollments/{executor_id}/revoke",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_executor_revoke(executor_id: str) -> dict[str, Any]:
+    try:
+        return revoke_executor(executor_id)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post(
+    "/remediation/plans/{plan_id}/simulate",
+    status_code=202,
+    dependencies=[Depends(require_admin)],
+)
+def remediation_plan_simulate(
+    plan_id: str,
+    payload: RemediationSimulationRequest,
+) -> dict[str, Any]:
+    try:
+        return create_simulation(plan_id, payload.idempotency_key)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get(
+    "/remediation/simulations/{simulation_id}",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_simulation_detail(simulation_id: str) -> dict[str, Any]:
+    item = get_simulation(simulation_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Remediation simulation not found")
+    return item
+
+
+@router.post(
+    "/remediation/simulations/{simulation_id}/approve",
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
+def remediation_simulation_approve(
+    simulation_id: str,
+    payload: RemediationApprovalRequest,
+) -> dict[str, Any]:
+    try:
+        return approve_simulation(simulation_id, payload.idempotency_key)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get(
+    "/remediation/executions/{execution_id}",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_detail(execution_id: str) -> dict[str, Any]:
+    item = get_execution(execution_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Remediation execution record not found")
+    return item
+
+
+@router.get("/remediation/audit", dependencies=[Depends(require_admin)])
+def remediation_audit(
+    asset_key: str = Query(default="", max_length=255),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> dict[str, Any]:
+    items = list_audit_events(asset_key=asset_key, limit=limit)
+    return {"items": items, "count": len(items)}
+
+
+executor_router = APIRouter(
+    prefix="/api/v1/executor",
+    tags=["Remediation Executor"],
+)
+
+
+@executor_router.post("/jobs/claim")
+def executor_job_claim(
+    payload: ExecutorClaimRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = claim_simulation(enrollment, payload.machine_id)
+        return {"job": job, "execution_enabled": False}
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/jobs/{simulation_id}/simulation-result")
+def executor_simulation_result(
+    simulation_id: str,
+    payload: ExecutorSimulationResultRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        return submit_simulation_result(
+            enrollment,
+            simulation_id,
+            payload.model_dump(),
+        )
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
