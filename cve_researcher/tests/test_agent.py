@@ -1,6 +1,14 @@
 from cve_researcher.agent import build_report
 
 
+def test_canonical_architecture_maps_aarch64_to_debian_arm64():
+    from cve_researcher.agent import _canonical_architecture
+
+    assert _canonical_architecture("aarch64") == "arm64"
+    assert _canonical_architecture("armv8l") == "arm64"
+    assert _canonical_architecture("x86_64") == "amd64"
+
+
 def test_build_report_normalizes_grype_matches(monkeypatch):
     monkeypatch.setattr("cve_researcher.agent._os_release", lambda: ("Debian GNU/Linux", "12"))
     monkeypatch.setattr("cve_researcher.agent._listening_ports", lambda: [22, 443])
