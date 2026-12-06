@@ -530,6 +530,7 @@ def _connect() -> sqlite3.Connection:
         )
 
     conn.commit()
+    return conn
 
 
 def _clean(value: Any, limit: int = 1024) -> str:
