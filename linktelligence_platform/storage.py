@@ -372,6 +372,87 @@ def _connect() -> sqlite3.Connection:
             (utc_now(),),
         )
 
+    # Protect plan snapshots and the immutable portions of simulation records.
+    # Only the documented Phase 1 lifecycle fields may change on a simulation.
+    if not conn.execute(
+        "SELECT 1 FROM schema_migrations WHERE version=2"
+    ).fetchone():
+        conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS remediation_plan_snapshot_no_update
+            BEFORE UPDATE ON remediation_plans
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation plan snapshots are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_plan_snapshot_no_delete
+            BEFORE DELETE ON remediation_plans
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation plan snapshots are immutable');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS executor_identity_no_update
+            BEFORE UPDATE OF executor_id, asset_key, machine_id, token_sha256, created_at
+            ON executor_enrollments
+            BEGIN
+                SELECT RAISE(ABORT, 'executor identity fields are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS executor_enrollment_no_delete
+            BEFORE DELETE ON executor_enrollments
+            BEGIN
+                SELECT RAISE(ABORT, 'executor enrollments must be revoked, not deleted');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS remediation_simulation_snapshot_no_update
+            BEFORE UPDATE OF simulation_id, plan_id, asset_key, executor_id,
+                simulation_mode, idempotency_key, plan_digest, request_json, created_at, expires_at
+            ON remediation_simulations
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation simulation request snapshots are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_simulation_no_delete
+            BEFORE DELETE ON remediation_simulations
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation simulations are immutable records');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_simulation_valid_transition
+            BEFORE UPDATE OF status ON remediation_simulations
+            WHEN OLD.status <> NEW.status AND NOT (
+                (OLD.status='queued' AND NEW.status IN ('running', 'expired', 'failed'))
+                OR
+                (OLD.status='running' AND NEW.status IN ('passed', 'blocked', 'stale', 'expired', 'failed'))
+                OR
+                (OLD.status='passed' AND NEW.status='expired')
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'invalid remediation simulation state transition');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS remediation_approval_no_update
+            BEFORE UPDATE ON remediation_approvals
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation approvals are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_approval_no_delete
+            BEFORE DELETE ON remediation_approvals
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation approvals are immutable');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_no_update
+            BEFORE UPDATE ON remediation_executions
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation execution records are immutable in Phase 1');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_no_delete
+            BEFORE DELETE ON remediation_executions
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation execution records are immutable');
+            END;
+        """)
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?)",
+            (utc_now(),),
+        )
+
     conn.commit()
     return conn
 
