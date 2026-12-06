@@ -3,6 +3,8 @@ Description=Linktelligence Debian APT Simulation Executor (simulation only)
 Documentation=https://github.com/bipkis/linktelligence/blob/feature/cve_autofixer/README_PLATFORM.md
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=10min
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -14,6 +16,7 @@ Environment=LINKTELLIGENCE_EXECUTOR_LOG_LEVEL=INFO
 ExecStart=/usr/bin/python3 /opt/linktelligence/cve_researcher/host_executor.py --config /etc/linktelligence-executor/credentials.json
 Restart=on-failure
 RestartSec=10s
+RestartPreventExitStatus=2
 UMask=0077
 
 # The worker needs root-readable package metadata. Host filesystems stay read-only;
