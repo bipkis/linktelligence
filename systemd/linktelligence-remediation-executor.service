@@ -21,7 +21,7 @@ UMask=0077
 
 # The worker needs root-readable package metadata. Host filesystems stay read-only;
 # only its isolated PrivateTmp is writable. No Linux capabilities are granted.
-# apt-get is only invoked with -s by the worker implementation.
+# apt-get is used for read-only indextargets inspection and -s simulation only.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
