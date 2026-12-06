@@ -186,3 +186,76 @@ def test_agent_schema_accepts_not_installed_apt_package_status():
     })
 
     assert policy.status == "not_installed"
+
+
+def test_host_apt_options_resolve_paths_from_the_host_root():
+    from pathlib import Path
+
+    from cve_researcher.agent import _host_apt_options
+
+    options = _host_apt_options(Path("/host"), "amd64")
+
+    assert "Dir=/host" in options
+    assert "Dir::Etc::sourcelist=sources.list" in options
+    assert "Dir::Etc::sourceparts=sources.list.d" in options
+    assert "Dir::Etc::main=apt.conf" in options
+    assert "Dir::Etc::parts=apt.conf.d" in options
+    assert "Dir::State::status=/var/lib/dpkg/status" in options
+    assert "Dir::State::lists=lists/" in options
+    assert not any(
+        value.startswith("Dir::Etc::") and "etc/apt/" in value
+        for value in options
+    )
+
+
+def test_apt_policy_reads_host_installed_package_metadata(monkeypatch, tmp_path):
+    import subprocess
+
+    from cve_researcher.agent import _apt_policy_for_packages
+
+    host_status = tmp_path / "var/lib/dpkg/status"
+    host_status.parent.mkdir(parents=True)
+    host_status.write_text("Package: openssl\nStatus: install ok installed\n")
+    (tmp_path / "var/lib/apt/lists").mkdir(parents=True)
+
+    monkeypatch.setattr("cve_researcher.agent.shutil.which", lambda _: "/usr/bin/apt-cache")
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "openssl:\\n"
+                "  Installed: 3.0.14-1\\n"
+                "  Candidate: 3.0.16-1\\n"
+                "  Version table:\\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("cve_researcher.agent.subprocess.run", fake_run)
+    report = _apt_policy_for_packages(
+        [{"package": "openssl", "package_type": "deb", "severity": "high"}],
+        host_root=str(tmp_path),
+        os_id="debian",
+        architecture="amd64",
+    )
+
+    assert report["status"] == "checked"
+    assert report["checked_package_count"] == 1
+    assert report["packages"]["openssl"] == {
+        "installed_version": "3.0.14-1",
+        "candidate_version": "3.0.16-1",
+        "status": "candidate_available",
+    }
+    command = captured["command"]
+    for option in (
+        "Dir::Etc::sourcelist=sources.list",
+        "Dir::Etc::sourceparts=sources.list.d",
+        "Dir::State::status=/var/lib/dpkg/status",
+        "Dir::State::lists=lists/",
+    ):
+        assert option in command
+

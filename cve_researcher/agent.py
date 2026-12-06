@@ -236,6 +236,24 @@ def _select_apt_packages(
     return selected, len(ordered)
 
 
+def _host_apt_options(root: Path, architecture: str) -> list[str]:
+    """Build APT options that resolve package metadata inside a host-root mount."""
+    return [
+        f"Dir={root}",
+        # Dir::Etc defaults to etc/apt, so these values are relative to that path.
+        "Dir::Etc::sourcelist=sources.list",
+        "Dir::Etc::sourceparts=sources.list.d",
+        "Dir::Etc::main=apt.conf",
+        "Dir::Etc::parts=apt.conf.d",
+        # Dir::State defaults to var/lib/apt; status is rooted at Dir itself.
+        "Dir::State::status=/var/lib/dpkg/status",
+        "Dir::State::lists=lists/",
+        "Dir::Cache::pkgcache=",
+        "Dir::Cache::srcpkgcache=",
+        f"APT::Architecture={architecture}",
+    ]
+
+
 def _apt_policy_for_packages(
     findings: list[dict[str, Any]],
     *,
@@ -281,18 +299,7 @@ def _apt_policy_for_packages(
 
     # Dir points every relative APT path at the read-only host-root bind mount.
     # No apt-get update/install command is invoked.
-    options = [
-        f"Dir={root}",
-        "Dir::Etc::sourcelist=etc/apt/sources.list",
-        "Dir::Etc::sourceparts=etc/apt/sources.list.d",
-        "Dir::Etc::main=etc/apt/apt.conf",
-        "Dir::Etc::parts=etc/apt/apt.conf.d",
-        "Dir::State::status=var/lib/dpkg/status",
-        "Dir::State::lists=var/lib/apt/lists",
-        "Dir::Cache::pkgcache=",
-        "Dir::Cache::srcpkgcache=",
-        f"APT::Architecture={architecture}",
-    ]
+    options = _host_apt_options(root, architecture)
     command = [apt_cache]
     for option in options:
         command.extend(["-o", option])
