@@ -1,6 +1,6 @@
 # Remediation Executor — design proposal
 
-**Status:** Phases 1–3 implemented on `feature/cve_autofixer`; Phase 4 not implemented  
+**Status:** design only; not implemented  
 **Branch:** `feature/cve_autofixer`  
 **Scope:** controlled Debian/Ubuntu APT upgrades proposed by the existing Remediation Planner
 
@@ -316,7 +316,6 @@ Admin/control plane:
 - `GET /api/v1/platform/remediation/simulations/{simulation_id}`
 - `POST /api/v1/platform/remediation/simulations/{simulation_id}/approve`
 - `POST /api/v1/platform/remediation/simulations/{simulation_id}/reject`
-- `POST /api/v1/platform/remediation/simulations/{simulation_id}/reject`
 - `GET /api/v1/platform/remediation/executions/{execution_id}`
 - `POST /api/v1/platform/remediation/executions/{execution_id}/cancel`
 
@@ -354,19 +353,12 @@ No new execution endpoint, worker, APT command or production behavior.
   unavailable versions, stale metadata and concurrent package-manager activity;
 - run against disposable Debian VMs, not the current working host.
 
-### Phase 3 — simulation-bound decisions (implemented)
+### Phase 3 — approval binding
 
-- native `apt_simulation` results can be approved or rejected only after revalidating the
-  immutable plan, current findings, asset machine identity, APT metadata and active
-  Executor enrollment;
-- decisions are immutable, idempotent, audited and bound to the exact normalized
-  transaction digest, plan digest and an expiry no later than the simulation;
-- dashboard review shows requested and dependency upgrades, transaction digest and the
-  warning that future package maintainer scripts would run as root;
-- native decisions use `approval_scope=simulation_only` and never create executable jobs;
-- `REMEDIATION_ADMIN_PRINCIPAL` labels the deployment's shared admin credential; it is
-  not per-user authentication or RBAC;
-- no installation command, execution endpoint or package-changing code path exists.
+- add human principal identity, simulation digest and expiry;
+- show full transaction and service-impact warning;
+- prove any plan, host, candidate, dependency or policy change invalidates approval;
+- still no installation.
 
 ### Phase 4 — explicitly gated execution in a disposable lab
 

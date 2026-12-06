@@ -227,7 +227,7 @@ def enroll_executor(asset_key: str) -> dict[str, Any]:
             event_type="executor.enrolled",
             actor_type="admin",
             actor_id="admin_api_key",
-            details={"credential_delivery": "one_time_response", "mode": MOCK_MODE},
+            details={"credential_delivery": "one_time_response", "mode": active_mode},
         )
         row = conn.execute(
             "SELECT * FROM executor_enrollments WHERE executor_id=?", (executor_id,)

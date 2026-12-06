@@ -193,29 +193,14 @@ The scanner defaults to TCP connect/service detection and a capped top-port set;
 
 ## Remediation Planner and Executor status
 
-The Remediation Planner stores advisory plans after checking Grype fixed-version evidence
-against identity-verified host APT metadata. Phase 1 adds a mock control-plane workflow;
-Phase 2 adds a native Debian 13 amd64 worker that performs APT simulation only; Phase 3
-adds administrator approval/rejection bound to the exact simulation. All modes remain
-disabled by default. Phase 3 still has no package installation executor or executable
-approval scope.
+The Remediation Planner remains **draft-only**. It stores advisory plans after checking
+Grype fixed-version evidence against identity-verified host APT metadata. Phase 1 adds a
+mock control-plane workflow; Phase 2 adds a native Debian 13 amd64 worker that performs
+APT simulation only. Both remain disabled by default, and `execution_enabled` remains
+`false`. No package installation executor is implemented.
 
 See [Remediation Executor design proposal](docs/REMEDIATION_EXECUTOR_DESIGN.md) for the
 security architecture, approval binding, audit trail and phased release gates.
-
-### Phase 3: simulation-only approval and rejection
-
-Native `apt_simulation` results can be approved or rejected only after the API revalidates
-the plan digest, current findings, asset machine identity, APT candidate evidence,
-active Executor enrollment and normalized transaction digest. Decisions are immutable,
-single-use, idempotent and expire no later than their source simulation. Native decisions
-are stored separately with `approval_scope=simulation_only`; they do not create an
-execution record and cannot be claimed by the Host Executor.
-
-Set `REMEDIATION_ADMIN_PRINCIPAL` to a stable deployment audit label. This labels the
-shared administrator API credential; it is not per-user authentication or RBAC.
-The dashboard displays the requested and dependency upgrades, digests and maintainer-script
-warning before allowing approve/reject. No package is installed in Phase 3.
 
 ### Phase 1: mock-only job workflow
 
@@ -263,8 +248,7 @@ host token):
 | GET | `/api/v1/platform/remediation/simulations/{simulation_id}` | Read simulation state |
 | POST | `/api/v1/executor/jobs/claim` | Claim a job matching the API's active executor mode |
 | POST | `/api/v1/executor/jobs/{simulation_id}/simulation-result` | Submit a synthetic or native APT simulation result |
-| POST | `/api/v1/platform/remediation/simulations/{simulation_id}/approve` | Approve mock workflow or native simulation-only result |
-| POST | `/api/v1/platform/remediation/simulations/{simulation_id}/reject` | Reject a passed simulation |
+| POST | `/api/v1/platform/remediation/simulations/{simulation_id}/approve` | Record mock-only approval |
 | GET | `/api/v1/platform/remediation/executions/{execution_id}` | Read the permanently disabled execution record |
 | GET | `/api/v1/platform/remediation/audit` | Read append-only remediation audit events |
 
