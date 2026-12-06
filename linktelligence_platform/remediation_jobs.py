@@ -1,8 +1,8 @@
-"""Mock-only remediation job workflow for Phase 1.
+"""Remediation simulation job workflow for mock and native APT simulation modes.
 
-This module deliberately contains no subprocess, APT, DPKG or shell execution.
-The mock executor accepts synthetic transaction records so API state, host
-binding, idempotency and audit behavior can be tested before a real worker exists.
+This control-plane module never launches subprocesses or runs APT/DPKG. Host-side
+simulation is performed by the separate native worker in cve_researcher.host_executor.
+No package-install execution capability exists in this release.
 """
 from __future__ import annotations
 
@@ -1104,7 +1104,7 @@ def _execution_public(approval: Any, execution: Any) -> dict[str, Any]:
             "result": _load_json(execution["result_json"], {}),
         },
         "execution_enabled": False,
-        "note": "Workflow approval is mock-only. No package execution endpoint or implementation exists in Phase 1.",
+        "note": "Workflow approval is mock-only. No package-install endpoint or implementation exists in Phases 1–2.",
     }
 
 

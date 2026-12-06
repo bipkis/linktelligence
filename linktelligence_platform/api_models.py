@@ -54,14 +54,14 @@ class RemediationSimulationRequest(BaseModel):
 
 
 class ExecutorClaimRequest(BaseModel):
-    """Host identity asserted by the enrolled executor when claiming a mock job."""
+    """Host identity asserted by the enrolled executor when claiming a simulation job."""
 
     model_config = ConfigDict(extra="forbid")
     machine_id: str = Field(min_length=1, max_length=128)
 
 
 class ExecutorPackageChange(BaseModel):
-    """Normalized synthetic APT transaction item; never a command or shell fragment."""
+    """Normalized simulation transaction item; never a command or shell fragment."""
 
     model_config = ConfigDict(extra="forbid")
     package: str = Field(min_length=1, max_length=255)

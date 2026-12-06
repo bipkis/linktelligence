@@ -229,7 +229,7 @@ def remediation_plan_detail(plan_id: str) -> dict[str, Any]:
     dependencies=[Depends(require_admin)],
 )
 def remediation_executor_enroll(payload: ExecutorEnrollmentRequest) -> dict[str, Any]:
-    """Issue a one-time mock-mode token bound to one asset machine identity."""
+    """Issue a one-time token bound to one asset machine identity in the active executor mode."""
     try:
         return enroll_executor(payload.asset_key)
     except RemediationJobError as exc:
