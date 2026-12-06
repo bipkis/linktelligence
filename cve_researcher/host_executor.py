@@ -481,7 +481,7 @@ def _check_apt_lists_fresh(
         [
             "indextargets",
             "--format",
-            "$(FILENAME)\\t$(TRUSTED)\\t$(IDENTIFIER)",
+            "$(FILENAME)|$(TRUSTED)|$(IDENTIFIER)",
             "Identifier: Packages",
         ],
         timeout=min(timeout, 20),
@@ -491,7 +491,7 @@ def _check_apt_lists_fresh(
     for line in target_output.splitlines():
         if not line.strip():
             continue
-        parts = line.split("\\t")
+        parts = line.split("|")
         if len(parts) != 3:
             raise ExecutorBlocked("APT returned a malformed binary Package index target")
         filename, trusted, identifier = (part.strip() for part in parts)
