@@ -242,11 +242,11 @@ host token):
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/v1/platform/remediation/executors/enrollments` | Enroll a host in mock mode; token is returned once |
+| POST | `/api/v1/platform/remediation/executors/enrollments` | Enroll a host in the active executor mode; token is returned once |
 | POST | `/api/v1/platform/remediation/executors/enrollments/{executor_id}/revoke` | Revoke a host token |
 | POST | `/api/v1/platform/remediation/plans/{plan_id}/simulate` | Queue an eligible, fresh plan for mock or APT simulation, depending on server mode |
 | GET | `/api/v1/platform/remediation/simulations/{simulation_id}` | Read simulation state |
-| POST | `/api/v1/executor/jobs/claim` | Claim a job for the enrolled host |
+| POST | `/api/v1/executor/jobs/claim` | Claim a job matching the API's active executor mode |
 | POST | `/api/v1/executor/jobs/{simulation_id}/simulation-result` | Submit a synthetic or native APT simulation result |
 | POST | `/api/v1/platform/remediation/simulations/{simulation_id}/approve` | Record mock-only approval |
 | GET | `/api/v1/platform/remediation/executions/{execution_id}` | Read the permanently disabled execution record |
@@ -362,6 +362,11 @@ Run worker unit tests without invoking host APT:
 ```bash
 python -m pytest -v cve_researcher/tests/test_host_executor.py
 ```
+
+The worker checks all top-level APT list metadata files and blocks if any are older than
+the configured `apt_list_max_age_seconds` (default seven days). It also runs
+`dpkg --audit` read-only, rejects held or Essential packages anywhere in the proposed
+transaction, and sends at most 500 normalized transaction entries to the API.
 
 ## Tests
 

@@ -309,7 +309,7 @@ def test_apt_simulator_blocks_essential_package_changes(tmp_path):
 
 def test_apt_simulator_blocks_held_dependency_upgrade(tmp_path):
     output = (
-        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
+        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\n"
         "Inst curl [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
     )
     simulator, _, _ = _fake_host(
