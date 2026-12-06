@@ -1,7 +1,8 @@
 """Native, simulation-only host executor for Debian 13 amd64.
 
 This worker has no installation or package-writing code path. It reads local
-package state and invokes apt-get exclusively with simulation mode enabled.
+package state, inspects downloaded APT index targets, and uses apt-get simulation
+mode for package transaction planning.
 """
 from __future__ import annotations
 
