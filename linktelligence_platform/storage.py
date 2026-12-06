@@ -426,6 +426,19 @@ def _connect() -> sqlite3.Connection:
                 SELECT RAISE(ABORT, 'invalid remediation simulation state transition');
             END;
 
+            CREATE TRIGGER IF NOT EXISTS remediation_simulation_result_immutable
+            BEFORE UPDATE OF result_json, transaction_digest ON remediation_simulations
+            WHEN OLD.result_json <> '{}' OR OLD.transaction_digest <> ''
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation simulation results are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_simulation_claim_immutable
+            BEFORE UPDATE OF claimed_at ON remediation_simulations
+            WHEN OLD.claimed_at IS NOT NULL AND NEW.claimed_at <> OLD.claimed_at
+            BEGIN
+                SELECT RAISE(ABORT, 'remediation simulation claim is immutable');
+            END;
+
             CREATE TRIGGER IF NOT EXISTS remediation_approval_no_update
             BEFORE UPDATE ON remediation_approvals
             BEGIN

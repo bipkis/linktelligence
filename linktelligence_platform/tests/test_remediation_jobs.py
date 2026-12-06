@@ -228,6 +228,16 @@ def test_mock_executor_workflow_is_host_bound_idempotent_and_non_executable(
             "SELECT COUNT(*) FROM remediation_executions WHERE status='not_enabled' "
             "AND execution_enabled=0"
         ).fetchone()[0] == 1
+        simulation_row = conn.execute(
+            "SELECT simulation_id FROM remediation_simulations WHERE plan_id=?",
+            (plan["plan_id"],),
+        ).fetchone()
+        with pytest.raises(sqlite3.IntegrityError, match="simulation results are immutable"):
+            conn.execute(
+                "UPDATE remediation_simulations SET result_json='{}' WHERE simulation_id=?",
+                (simulation_row["simulation_id"],),
+            )
+        conn.rollback()
         assert conn.execute(
             "SELECT COUNT(*) FROM schema_migrations WHERE version=1"
         ).fetchone()[0] == 1
@@ -375,3 +385,44 @@ def test_remediation_snapshots_and_simulation_transitions_are_guarded(
                 (simulation["simulation_id"],),
             )
         conn.rollback()
+
+def test_remediation_mock_workflow_is_disabled_without_explicit_opt_in(
+    tmp_path, monkeypatch
+):
+    _, asset_key, _ = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "disabled")
+    with TestClient(server.app) as client:
+        response = client.post(
+            "/api/v1/platform/remediation/executors/enrollments",
+            headers=_admin_headers(),
+            json={"asset_key": asset_key},
+        )
+        assert response.status_code == 503
+        assert "disabled" in response.json()["detail"].lower()
+
+
+def test_mock_simulation_rejects_changed_grype_fix_state(tmp_path, monkeypatch):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    finding_key = plan["items"][0]["finding_keys"][0]
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT raw_json FROM platform_findings WHERE finding_key=?",
+            (finding_key,),
+        ).fetchone()
+        raw = json.loads(row["raw_json"])
+        raw["fix_state"] = "wont-fix"
+        conn.execute(
+            "UPDATE platform_findings SET raw_json=? WHERE finding_key=?",
+            (json.dumps(raw), finding_key),
+        )
+        conn.commit()
+
+    with TestClient(server.app) as client:
+        _enroll(client, asset_key)
+        response = client.post(
+            f"/api/v1/platform/remediation/plans/{plan['plan_id']}/simulate",
+            headers=_admin_headers(),
+            json={"idempotency_key": "simulation-key-fix-state-changed"},
+        )
+        assert response.status_code == 409
+        assert "Grype fix state changed" in response.json()["detail"]
