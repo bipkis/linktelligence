@@ -408,6 +408,19 @@ def _held_packages(paths: CommandPaths, timeout: int) -> set[str]:
     return {line.strip().lower() for line in result.output.splitlines() if line.strip()}
 
 
+def _is_essential(paths: CommandPaths, package: str, timeout: int) -> bool:
+    format_string = r"${Essential}\\n"
+    result = _run_command(
+        paths.dpkg_query,
+        ["-W", f"-f={format_string}", "--", package],
+        timeout=min(timeout, 20),
+    )
+    value = result.output.strip().lower()
+    if value not in {"", "yes", "no"}:
+        raise ExecutorBlocked(f"dpkg returned an unknown Essential status for {package}")
+    return value == "yes"
+
+
 def parse_apt_simulation(
     output: str,
     *,
@@ -514,6 +527,15 @@ class AptSimulator:
             )
             if machine_id != str(expected_machine_id or "").strip().lower():
                 raise ExecutorBlocked("Local machine-id does not match the enrolled asset")
+            dpkg_audit = _run_command(
+                self.paths.dpkg,
+                ["--audit"],
+                timeout=min(self.command_timeout_seconds, 20),
+            )
+            if dpkg_audit.output.strip():
+                raise ExecutorBlocked(
+                    "dpkg reports incomplete package state; repair it through normal maintenance"
+                )
             _check_apt_lists_fresh(
                 self.apt_lists_dir,
                 self.apt_list_max_age_seconds,
@@ -585,6 +607,12 @@ class AptSimulator:
                 timeout=self.command_timeout_seconds,
             )
             reasons = list(parse_reasons)
+            for change in transaction:
+                package = change["package"]
+                if package in held or f"{package}:{architecture}" in held:
+                    reasons.append(f"APT transaction includes held package {package}")
+                if _is_essential(self.paths, package, self.command_timeout_seconds):
+                    reasons.append(f"APT transaction includes Essential package {package}")
             by_package = {item["package"]: item for item in transaction}
             for target in packages:
                 change = by_package.get(target["package"])
