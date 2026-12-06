@@ -6,6 +6,7 @@ package state and invokes apt-get exclusively with simulation mode enabled.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import ipaddress
 import json
 import logging
@@ -31,6 +32,12 @@ MAX_COMMAND_OUTPUT_BYTES = 4_000_000
 MAX_PACKAGES_PER_JOB = 100
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
 DEFAULT_APT_LIST_MAX_AGE_SECONDS = 7 * 86400
+PACKAGE_MANAGER_LOCK_PATHS = (
+    "/var/lib/dpkg/lock-frontend",
+    "/var/lib/dpkg/lock",
+    "/var/lib/apt/lists/lock",
+    "/var/cache/apt/archives/lock",
+)
 
 PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$")
 VERSION_RE = re.compile(r"^[0-9A-Za-z.+:~_-]+$")
@@ -299,6 +306,56 @@ def _compare_versions(
     return result.returncode == 0
 
 
+def _acquire_package_manager_read_locks(
+    lock_paths: Sequence[str | Path] = PACKAGE_MANAGER_LOCK_PATHS,
+) -> list[int]:
+    """Hold POSIX shared locks so APT/DPKG writers cannot change host state mid-simulation."""
+    descriptors: list[int] = []
+    try:
+        for raw_path in lock_paths:
+            lock_path = Path(raw_path)
+            try:
+                fd = os.open(
+                    lock_path,
+                    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                )
+            except OSError as exc:
+                raise ExecutorBlocked(
+                    f"Cannot safely open package-manager lock {lock_path}: {exc}"
+                ) from exc
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ExecutorBlocked(f"Package-manager lock is not a regular file: {lock_path}")
+                fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(fd)
+                raise ExecutorBlocked(
+                    f"Another APT/DPKG operation holds {lock_path}"
+                ) from exc
+            except OSError as exc:
+                os.close(fd)
+                raise ExecutorBlocked(
+                    f"Cannot acquire read lock for {lock_path}: {exc}"
+                ) from exc
+            descriptors.append(fd)
+        return descriptors
+    except Exception:
+        for fd in reversed(descriptors):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
+def _release_package_manager_read_locks(descriptors: Sequence[int]) -> None:
+    for fd in reversed(descriptors):
+        try:
+            os.close(fd)
+        except OSError:
+            LOG.warning("Could not close a package-manager lock descriptor")
+
+
 def _check_supported_host(
     paths: CommandPaths,
     machine_id_path: str | Path,
@@ -507,6 +564,7 @@ class AptSimulator:
         apt_lists_dir: str | Path = "/var/lib/apt/lists",
         command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
         apt_list_max_age_seconds: int = DEFAULT_APT_LIST_MAX_AGE_SECONDS,
+        package_manager_lock_paths: Sequence[str | Path] = PACKAGE_MANAGER_LOCK_PATHS,
     ) -> None:
         self.paths = paths or CommandPaths()
         self.machine_id_path = machine_id_path
@@ -514,9 +572,14 @@ class AptSimulator:
         self.apt_lists_dir = apt_lists_dir
         self.command_timeout_seconds = command_timeout_seconds
         self.apt_list_max_age_seconds = apt_list_max_age_seconds
+        self.package_manager_lock_paths = tuple(package_manager_lock_paths)
 
     def simulate(self, request: dict[str, Any], expected_machine_id: str) -> SimulationResult:
+        lock_descriptors: list[int] = []
         try:
+            lock_descriptors = _acquire_package_manager_read_locks(
+                self.package_manager_lock_paths
+            )
             machine_id, architecture = _check_supported_host(
                 self.paths,
                 self.machine_id_path,
@@ -651,6 +714,8 @@ class AptSimulator:
                 result_status="failed",
                 blocked_reasons=[str(exc)[:1000]],
             )
+        finally:
+            _release_package_manager_read_locks(lock_descriptors)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
