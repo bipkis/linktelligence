@@ -474,6 +474,29 @@ def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, A
             if current_fixed != planned_fixed:
                 raise RemediationJobError(409, "Grype fixed-version evidence changed; create a fresh plan")
 
+            raw_finding = _load_json(row["raw_json"], {})
+            package_type = str(raw_finding.get("package_type") or "").strip().lower()
+            purl = str(raw_finding.get("purl") or "").strip()
+            is_deb = package_type in {"deb", "debian"} or (
+                package_type in {"", "unknown"} and purl.lower().startswith("pkg:deb/")
+            )
+            if not is_deb or not purl.lower().startswith("pkg:deb/"):
+                raise RemediationJobError(409, "Grype package type changed; APT identity is no longer verified")
+
+            purl_arch = ""
+            for qualifier in purl.partition("?")[2].split("&"):
+                name, separator, value = qualifier.partition("=")
+                if separator and name.lower() == "arch":
+                    purl_arch = value.strip().lower()
+                    break
+            if not purl_arch or purl_arch not in {"all", current_arch}:
+                raise RemediationJobError(409, "Grype package architecture changed; APT identity is no longer verified")
+
+            current_fix_state = str(raw_finding.get("fix_state") or "unknown").strip().lower()
+            planned_fix_state = str(remediation.get("grype_fix_state") or "unknown").strip().lower()
+            if current_fix_state != planned_fix_state:
+                raise RemediationJobError(409, "Grype fix state changed; create a fresh plan")
+
     enrollment = conn.execute(
         "SELECT * FROM executor_enrollments WHERE asset_key=? AND machine_id=? AND status='active'",
         (asset_key, machine_id),
