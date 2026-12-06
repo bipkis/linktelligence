@@ -111,13 +111,17 @@ def _validate_server_url(value: str) -> str:
 def load_config(path: str | Path) -> ExecutorConfig:
     config_path = Path(path)
     try:
+        link_info = config_path.lstat()
         info = config_path.stat()
     except OSError as exc:
         raise ExecutorError(f"Cannot stat executor config: {exc}") from exc
-    if not stat.S_ISREG(info.st_mode):
-        raise ExecutorError("Executor config must be a regular file")
-    if os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077:
-        raise ExecutorError("Executor config permissions must be 0600 or stricter")
+    if stat.S_ISLNK(link_info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ExecutorError("Executor config must be a regular, non-symlink file")
+    if os.name == "posix":
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ExecutorError("Executor config permissions must be 0600 or stricter")
+        if os.geteuid() == 0 and info.st_uid != 0:
+            raise ExecutorError("Root-run executor config must be owned by root")
 
     try:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -599,6 +603,9 @@ class AptSimulator:
                     )
             if not transaction:
                 reasons.append("APT simulation produced an empty transaction")
+            if len(transaction) > 500:
+                reasons.append("APT transaction exceeds the API limit of 500 package changes")
+                transaction = []
             return SimulationResult(
                 result_status="blocked" if reasons else "passed",
                 transaction=transaction,
@@ -727,7 +734,7 @@ class HostExecutor:
                 "executor_mode": "apt_simulation",
                 "result_status": result.result_status,
                 "blocked_reasons": result.blocked_reasons[:20],
-                "transaction": result.transaction[:500],
+                "transaction": result.transaction,
             },
         )
         LOG.info(
