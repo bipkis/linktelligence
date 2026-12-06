@@ -409,7 +409,7 @@ def _held_packages(paths: CommandPaths, timeout: int) -> set[str]:
 
 
 def _is_essential(paths: CommandPaths, package: str, timeout: int) -> bool:
-    format_string = r"${Essential}\\n"
+    format_string = r"${Essential}\n"
     result = _run_command(
         paths.dpkg_query,
         ["-W", f"-f={format_string}", "--", package],

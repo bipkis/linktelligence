@@ -31,7 +31,14 @@ def _executable(path: Path, source: str) -> str:
     return str(path)
 
 
-def _fake_host(tmp_path: Path, *, apt_candidate: str = "2.0-1", apt_output: str | None = None):
+def _fake_host(
+    tmp_path: Path,
+    *,
+    apt_candidate: str = "2.0-1",
+    apt_output: str | None = None,
+    held_packages: tuple[str, ...] = (),
+    essential_packages: tuple[str, ...] = (),
+):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     capture = tmp_path / "apt-get-argv.json"
@@ -43,6 +50,8 @@ import re, sys
 args = sys.argv[1:]
 if args == ["--print-architecture"]:
     print("amd64")
+elif args == ["--audit"]:
+    pass
 elif len(args) == 4 and args[0] == "--compare-versions":
     def key(value):
         return tuple(int(part) for part in re.split(r"[^0-9]+", value) if part)
@@ -56,9 +65,14 @@ else:
     )
     dpkg_query = _executable(
         bin_dir / "dpkg-query",
-        """
+        f"""
 import sys
-print("ii \t1.0-1\tamd64")
+args = sys.argv[1:]
+package = args[-1]
+if any("Essential" in value for value in args):
+    print("yes" if package in {list(essential_packages)!r} else "no")
+else:
+    print("ii \\t1.0-1\\tamd64")
 """,
     )
     apt_cache = _executable(
@@ -70,7 +84,11 @@ print("  Candidate: {apt_candidate}")
 print("  Version table:")
 """,
     )
-    apt_mark = _executable(bin_dir / "apt-mark", "pass\n")
+    held_output = "\n".join(held_packages)
+    apt_mark = _executable(
+        bin_dir / "apt-mark",
+        f"print({held_output!r})" if held_packages else "pass\n",
+    )
     output = apt_output or (
         "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\n"
         "Conf openssl (2.0-1 Debian:testing [amd64])\n"
@@ -114,7 +132,6 @@ print({output!r}, end="")
         apt_list_max_age_seconds=86400,
     )
     return simulator, capture, machine_id_path
-
 
 def _request():
     return {
@@ -283,3 +300,24 @@ def test_host_executor_refuses_mock_or_execution_enabled_jobs(tmp_path):
 
     with pytest.raises(ExecutorAPIError, match="not apt_simulation"):
         worker.run_once()
+
+def test_apt_simulator_blocks_essential_package_changes(tmp_path):
+    simulator, _, _ = _fake_host(tmp_path, essential_packages=("openssl",))
+    result = simulator.simulate(_request(), MACHINE_ID)
+    assert result.result_status == "blocked"
+    assert any("Essential package openssl" in reason for reason in result.blocked_reasons)
+
+
+def test_apt_simulator_blocks_held_dependency_upgrade(tmp_path):
+    output = (
+        "Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
+        "Inst curl [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
+    )
+    simulator, _, _ = _fake_host(
+        tmp_path,
+        apt_output=output,
+        held_packages=("curl",),
+    )
+    result = simulator.simulate(_request(), MACHINE_ID)
+    assert result.result_status == "blocked"
+    assert any("held package curl" in reason for reason in result.blocked_reasons)
