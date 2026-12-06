@@ -227,10 +227,10 @@ def test_apt_policy_reads_host_installed_package_metadata(monkeypatch, tmp_path)
             command,
             0,
             stdout=(
-                "openssl:\\n"
-                "  Installed: 3.0.14-1\\n"
-                "  Candidate: 3.0.16-1\\n"
-                "  Version table:\\n"
+                "openssl:\n"
+                "  Installed: 3.0.14-1\n"
+                "  Candidate: 3.0.16-1\n"
+                "  Version table:\n"
             ),
             stderr="",
         )
