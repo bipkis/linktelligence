@@ -886,12 +886,25 @@ def approve_simulation(
         stored_result = _load_json(simulation["result_json"], {})
         stored_transaction = stored_result.get("transaction") if isinstance(stored_result, dict) else None
         if (
-            stored_result.get("status") != "passed"
+            not isinstance(stored_result, dict)
+            or stored_result.get("status") != "passed"
             or not isinstance(stored_transaction, list)
             or not simulation["transaction_digest"]
             or _digest(stored_transaction) != simulation["transaction_digest"]
         ):
             raise RemediationJobError(409, "Simulation result digest is invalid; approval is blocked")
+
+        active_executor = conn.execute(
+            """
+            SELECT 1 FROM executor_enrollments
+            WHERE executor_id=? AND asset_key=? AND status='active'
+            """,
+            (simulation["executor_id"], simulation["asset_key"]),
+        ).fetchone()
+        if active_executor is None:
+            raise RemediationJobError(
+                409, "The executor that submitted this simulation is revoked or inactive"
+            )
         now = _now()
         expiry = _parse_time(simulation["expires_at"])
         if expiry is None or expiry <= now:
