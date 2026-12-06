@@ -219,6 +219,15 @@ def _is_deb_finding(raw: dict[str, Any]) -> bool:
     )
 
 
+def _purl_qualifier(purl: str, key: str) -> str:
+    query = str(purl or "").partition("?")[2]
+    for part in query.split("&"):
+        name, separator, value = part.partition("=")
+        if separator and name.lower() == key.lower():
+            return value.strip().lower()
+    return ""
+
+
 def _verify_apt_package_identity(
     *,
     row: Any,
@@ -251,6 +260,21 @@ def _verify_apt_package_identity(
             False,
             "architecture_mismatch",
             "The APT metadata architecture does not match the host architecture; the candidate is ignored.",
+        )
+
+    purl_architecture = _purl_qualifier(str(raw.get("purl") or ""), "arch")
+    normalized_purl_architecture = _normalize_architecture(purl_architecture)
+    if not purl_architecture:
+        return (
+            False,
+            "purl_architecture_missing",
+            "The Grype package PURL does not identify a Debian architecture; the APT candidate is not trusted.",
+        )
+    if normalized_purl_architecture not in {"all", apt_architecture}:
+        return (
+            False,
+            "purl_architecture_mismatch",
+            f"Grype identifies the package as {purl_architecture}, but host APT uses {apt_architecture}; the candidate is ignored.",
         )
 
     if not package_policy:

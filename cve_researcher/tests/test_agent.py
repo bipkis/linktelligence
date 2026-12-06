@@ -173,3 +173,16 @@ def test_grype_scan_command_excludes_container_storage():
     assert "--exclude" in command
     assert "./var/lib/docker/**" in command
     assert "./var/lib/containerd/**" in command
+
+
+
+def test_agent_schema_accepts_not_installed_apt_package_status():
+    from cve_researcher.schemas import AptPackagePolicy
+
+    policy = AptPackagePolicy.model_validate({
+        "installed_version": "",
+        "candidate_version": "1.2.3-1",
+        "status": "not_installed",
+    })
+
+    assert policy.status == "not_installed"

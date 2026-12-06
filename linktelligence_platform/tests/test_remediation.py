@@ -51,7 +51,7 @@ def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
                 "severity": "High",
                 "package": "openssl",
                 "package_type": "deb",
-                "purl": "pkg:deb/debian/openssl@3.0.14-1",
+                "purl": "pkg:deb/debian/openssl@3.0.14-1?arch=amd64",
                 "installed_version": "3.0.14-1",
                 "fixed_versions": ["3.0.15-1"],
             },
@@ -60,7 +60,7 @@ def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
                 "severity": "Critical",
                 "package": "openssl",
                 "package_type": "deb",
-                "purl": "pkg:deb/debian/openssl@3.0.14-1",
+                "purl": "pkg:deb/debian/openssl@3.0.14-1?arch=amd64",
                 "installed_version": "3.0.14-1",
                 "fixed_versions": ["3.0.15-1", "3.0.16-1"],
             },
@@ -69,7 +69,7 @@ def _record_agent(db_label: str, os_name: str = "Debian GNU/Linux"):
                 "severity": "Medium",
                 "package": "curl",
                 "package_type": "deb",
-                "purl": "pkg:deb/debian/curl@8.5.0-1",
+                "purl": "pkg:deb/debian/curl@8.5.0-1?arch=amd64",
                 "installed_version": "8.5.0-1",
                 "fixed_versions": [],
             },
@@ -184,7 +184,7 @@ def test_debian_trixie_pyjwt_is_vendor_fix_pending(tmp_path, monkeypatch):
             "severity": "Critical",
             "package": "python3-jwt",
             "package_type": "deb",
-            "purl": "pkg:deb/debian/python3-jwt@2.10.1-2+deb13u1",
+            "purl": "pkg:deb/debian/python3-jwt@2.10.1-2+deb13u1?arch=arm64",
             "installed_version": "2.10.1-2+deb13u1",
             "fixed_versions": [],
             "fix_state": "unknown",
@@ -240,7 +240,7 @@ def test_arm64_kernel_cve_is_not_applicable_by_curated_architecture_scope(
             "severity": "Critical",
             "package": "linux-image-6.18.50+rpt-rpi-2712",
             "package_type": "deb",
-            "purl": "pkg:deb/debian/linux-image-6.18.50+rpt-rpi-2712@1:6.18.50-1+rpt1",
+            "purl": "pkg:deb/debian/linux-image-6.18.50+rpt-rpi-2712@1:6.18.50-1+rpt1?arch=arm64",
             "installed_version": "1:6.18.50-1+rpt1",
             "fixed_versions": [],
         }],
@@ -338,6 +338,7 @@ def test_apt_candidate_is_not_used_when_installed_version_differs_from_grype(
             "severity": "Critical",
             "package": "openssl",
             "package_type": "deb",
+            "purl": "pkg:deb/debian/openssl@3.0.14-1?arch=amd64",
             "installed_version": "3.0.14-1",
             "fixed_versions": ["3.0.15-1"],
         }],
@@ -439,6 +440,7 @@ def test_curated_advisory_requires_verified_host_package_identity(tmp_path, monk
             "severity": "Critical",
             "package": "python3-jwt",
             "package_type": "deb",
+            "purl": "pkg:deb/debian/python3-jwt@2.10.1-2+deb13u1?arch=arm64",
             "installed_version": "2.10.1-2+deb13u1",
             "fixed_versions": [],
         }],
@@ -453,3 +455,53 @@ def test_curated_advisory_requires_verified_host_package_identity(tmp_path, monk
     assert assessment["apt_identity_verified"] is False
     assert assessment["apt_identity_status"] == "installed_version_mismatch"
     assert assessment["source"] == "Grype + host APT package identity"
+
+
+
+def test_apt_candidate_is_not_used_when_purl_architecture_differs(tmp_path, monkeypatch):
+    db = tmp_path / "remediation-purl-architecture-mismatch.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    asset_key = record_agent_report("apt-purl-architecture-mismatch", {
+        "hostname": "debian-host",
+        "machine_id": "debian-purl-arch-machine",
+        "ip_addresses": ["192.0.2.53"],
+        "os_name": "Debian GNU/Linux",
+        "os_version": "13",
+        "os_id": "debian",
+        "os_codename": "trixie",
+        "architecture": "amd64",
+        "apt_policy": {
+            "status": "checked",
+            "architecture": "amd64",
+            "checked_at": "2026-12-06T00:00:00+00:00",
+            "packages": {
+                "openssl": {
+                    "installed_version": "3.0.14-1",
+                    "candidate_version": "3.0.16-1",
+                    "status": "candidate_available",
+                }
+            },
+        },
+        "findings": [{
+            "vulnerability_id": "CVE-2025-1111",
+            "severity": "Critical",
+            "package": "openssl",
+            "package_type": "deb",
+            "purl": "pkg:deb/debian/openssl@3.0.14-1?arch=i386",
+            "installed_version": "3.0.14-1",
+            "fixed_versions": ["3.0.15-1"],
+        }],
+    })
+    findings, total = list_findings_page(asset_key=asset_key, source="grype", status="open")
+    assert total == 1
+
+    plan = create_draft_plan(asset_key, [findings[0]["finding_key"]])
+    assessment = plan["items"][0]["vulnerabilities"][0]["remediation"]
+
+    assert assessment["status"] == "unknown"
+    assert assessment["apt_identity_status"] == "purl_architecture_mismatch"
+    assert assessment["apt_identity_verified"] is False
+    assert assessment["apt_candidate_version"] == ""
+    assert plan["items"][0]["proposed_operation"] == "manual_review"
