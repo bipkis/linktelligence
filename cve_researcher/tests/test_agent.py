@@ -173,6 +173,8 @@ def test_grype_scan_command_excludes_container_storage():
     assert "--exclude" in command
     assert "./var/lib/docker/**" in command
     assert "./var/lib/containerd/**" in command
+    assert "./var/cache/apt/archives" in command
+    assert "./var/cache/apt/archives/**" in command
 
 
 

@@ -32,6 +32,8 @@ DEFAULT_GRYPE_EXCLUDES = (
     "./var/lib/docker/**",
     "./var/lib/containerd",
     "./var/lib/containerd/**",
+    "./var/cache/apt/archives",
+    "./var/cache/apt/archives/**",
     "./var/lib/containers",
     "./var/lib/containers/**",
     "./root/.local/share/containers/storage/**",
