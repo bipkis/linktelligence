@@ -501,6 +501,8 @@ def test_revoked_executor_cannot_receive_approval_for_a_passed_simulation(
 def test_apt_simulation_mode_supports_simulation_only_approval(
     tmp_path, monkeypatch
 ):
+    # Keep the audit principal assertion independent of the developer's shell/.env.
+    monkeypatch.setenv("REMEDIATION_ADMIN_PRINCIPAL", "lab-admin")
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
 
