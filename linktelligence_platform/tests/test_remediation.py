@@ -1,6 +1,13 @@
 from __future__ import annotations
 
 import pytest
+from datetime import date
+
+
+class _AdvisorySnapshotDate(date):
+    @classmethod
+    def today(cls):
+        return cls(2026, 12, 6)
 
 from linktelligence_platform.remediation import (
     create_draft_plan,
@@ -137,6 +144,7 @@ def test_plan_rejects_nonexistent_or_cross_asset_findings(tmp_path, monkeypatch)
 
 
 def test_debian_trixie_pyjwt_is_vendor_fix_pending(tmp_path, monkeypatch):
+    monkeypatch.setattr("linktelligence_platform.remediation.date", _AdvisorySnapshotDate)
     db = tmp_path / "remediation-pyjwt.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
     monkeypatch.setenv("CVE_DB_PATH", str(db))
@@ -190,6 +198,7 @@ def test_debian_trixie_pyjwt_is_vendor_fix_pending(tmp_path, monkeypatch):
 def test_arm64_kernel_cve_is_not_applicable_by_curated_architecture_scope(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr("linktelligence_platform.remediation.date", _AdvisorySnapshotDate)
     db = tmp_path / "remediation-arm64-kernel.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
     monkeypatch.setenv("CVE_DB_PATH", str(db))

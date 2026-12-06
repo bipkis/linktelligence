@@ -5,7 +5,7 @@ CVE Researcher adds two complementary vulnerability-assessment paths to Linktell
 1. **External/network scan:** Nmap inventories open TCP services and performs lightweight version detection. Nuclei runs the existing constrained HTTP(S) checks plus service-aware TCP/SSL checks. Each discovered endpoint is matched to a service profile and only the exact YAML templates allowlisted for that profile are run.
 2. **Internal/host scan:** a small Python agent runs Grype on the local filesystem, normalizes package vulnerability matches and sends the report to the Linktelligence API.
 
-The module is an assessment/inventory tool; it does not contain a standalone exploit engine, credential guessing, or remediation/deployment logic. Nuclei HTTP templates send HTTP requests, while TCP/SSL templates establish connections and may send protocol-specific payloads. A template can still cause application-side effects even when intrusive/DoS tags are excluded. Review and pin the template set, test it against staging first, and run production scans only in an approved maintenance window.
+The scanner and Host Agent are assessment/inventory components; they do not contain a standalone exploit engine, credential guessing, or remediation executor. Linktelligence also provides a separate draft-only Remediation Planner: it evaluates Grype findings against host OS/architecture metadata, curated vendor advisories, and read-only APT candidate information. Creating a plan does not execute package-manager commands or modify a host. Nuclei HTTP templates send HTTP requests, while TCP/SSL templates establish connections and may send protocol-specific payloads. A template can still cause application-side effects even when intrusive/DoS tags are excluded. Review and pin the template set, test it against staging first, and run production scans only in an approved maintenance window.
 
 ## Components and data flow
 
@@ -105,7 +105,7 @@ curl -H "X-API-Key: $CVE_ADMIN_API_KEY" \
 
 ## 4. Install and run the internal host agent
 
-Install Grype on each Linux endpoint. Grype scans directory/filesystem targets and matches discovered packages against its vulnerability database. The agent uses Grype's JSON output and sends only normalized package/CVE metadata plus OS identity and listening TCP port numbers.
+Install Grype on each Linux endpoint. Grype scans directory/filesystem targets and matches discovered packages against its vulnerability database. The agent uses Grype's JSON output and sends normalized package/CVE metadata plus OS identity, architecture and listening TCP port numbers. For Debian/Ubuntu hosts it also runs read-only `apt-cache policy` against the mounted host's dpkg status and cached APT lists to report the installed and candidate version for up to 128 distinct packages. It does not run `apt-get update`, `apt-get install` or any package-changing command. APT candidates reflect the host's local cache and do not prove that the package indexes are fresh.
 
 - Grype installation: https://github.com/anchore/grype
 - Scan target documentation: https://oss.anchore.com/docs/guides/vulnerability/scan-targets/
@@ -131,7 +131,29 @@ python -m cve_researcher.agent --root / --no-upload
 
 The agent's default scan timeout is 30 minutes. Grype may need Internet access to update its vulnerability database; for isolated hosts, pre-populate/manage the Grype DB using your organization's approved offline process.
 
-## API routes
+## 5. Draft-only Remediation Planner
+
+The Platform API exposes administrator-authenticated endpoints for creating, listing and retrieving saved remediation plans:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/v1/platform/remediation/plans` | Create a draft from selected open Grype findings belonging to one asset |
+| GET | `/api/v1/platform/remediation/plans` | List saved plans |
+| GET | `/api/v1/platform/remediation/plans/{plan_id}` | Retrieve one plan |
+
+The Planner groups findings by package/version while retaining a separate assessment for every CVE. It distinguishes:
+
+- `fix_available`: the host APT candidate satisfies a Grype-reported fixed-version threshold using Debian version comparison;
+- `vendor_fix_pending`: a reviewed vendor/distribution advisory explicitly reports the package as vulnerable while the fix is not yet available for that release;
+- `not_applicable`: a source-backed applicability rule excludes the asset's architecture/platform, or Grype explicitly reports a not-affected state;
+- `unfixed`: Grype explicitly reports a `wont-fix` state;
+- `unknown`: evidence is insufficient, the APT candidate is unavailable, the candidate is older than a reported fix, or Grype data conflicts with the installed version.
+
+A package upgrade is only proposed when the APT candidate satisfies the fixed-version evidence for every selected, applicable CVE in that package. Mixed or incomplete evidence requires manual review. Curated advisory snapshots are stored in `linktelligence_platform/advisories.py`, include source URLs and a review date, and are ignored after 90 days until reviewed again. These entries are not a live vendor-advisory feed.
+
+Plans are persistent snapshots: a new Host Agent report updates asset metadata, but it does not rewrite existing plans. Create a new plan after the agent has sent fresh OS, architecture and APT metadata to refresh the assessment. Every plan remains `execution_enabled: false`; there is no package remediation executor in this version.
+
+## 6. API routes
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |

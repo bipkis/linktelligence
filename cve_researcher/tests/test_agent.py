@@ -22,7 +22,11 @@ def test_build_report_normalizes_grype_matches(monkeypatch):
     assert report["vulnerable_package_count"] == 1
     assert report["findings"][0]["vulnerability_id"] == "CVE-2024-1234"
     assert report["findings"][0]["fixed_versions"] == ["2.0.1"]
+    assert report["findings"][0]["fix_state"] == "unknown"
     assert report["listening_ports"] == [22, 443]
+
+    from cve_researcher.schemas import AgentReport
+    AgentReport.model_validate(report)
 
 
 
