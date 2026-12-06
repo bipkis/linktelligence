@@ -376,3 +376,32 @@ def test_apt_simulator_holds_package_manager_read_locks_during_command(tmp_path)
     assert result.result_status == "passed"
     assert capture.exists()
 
+def test_apt_simulation_keeps_shared_lock_while_apt_runs(tmp_path):
+    simulator, _, _ = _fake_host(tmp_path)
+    lock_path = simulator.package_manager_lock_paths[0]
+    apt_get = _executable(
+        tmp_path / "apt-get-check-lock",
+        f"""
+import fcntl, os, sys
+fd = os.open({str(lock_path)!r}, os.O_RDWR)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("Inst openssl [1.0-1] (2.0-1 Debian:testing [amd64])")
+    print("Conf openssl (2.0-1 Debian:testing [amd64])")
+else:
+    print("worker did not hold the package-manager lock")
+    raise SystemExit(99)
+""",
+    )
+    simulator.paths = CommandPaths(
+        dpkg=simulator.paths.dpkg,
+        dpkg_query=simulator.paths.dpkg_query,
+        apt_cache=simulator.paths.apt_cache,
+        apt_mark=simulator.paths.apt_mark,
+        apt_get=apt_get,
+    )
+
+    result = simulator.simulate(_request(), MACHINE_ID)
+    assert result.result_status == "passed"
+    assert result.transaction[0]["package"] == "openssl"
