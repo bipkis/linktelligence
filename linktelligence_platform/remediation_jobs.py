@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -173,15 +174,26 @@ def _get_machine_id(conn, asset_key: str) -> str:
 
 def enroll_executor(asset_key: str) -> dict[str, Any]:
     """Issue a one-time host-scoped token. Raw token material is never persisted."""
-    _require_executor_mode()
+    active_mode = _require_executor_mode()
     conn = storage._connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         asset = conn.execute(
-            "SELECT asset_key FROM assets WHERE asset_key=?", (asset_key,)
+            "SELECT asset_key, os_name, os_version, architecture, metadata_json "
+            "FROM assets WHERE asset_key=?",
+            (asset_key,),
         ).fetchone()
         if asset is None:
             raise RemediationJobError(404, "Asset not found")
+        if active_mode == APT_SIMULATION_MODE:
+            metadata = _load_json(asset["metadata_json"], {})
+            os_id = str(metadata.get("os_id") or "").strip().lower()
+            os_version = str(asset["os_version"] or "").strip()
+            architecture = str(asset["architecture"] or "").strip().lower()
+            if os_id != "debian" or os_version != "13" or architecture != "amd64":
+                raise RemediationJobError(
+                    422, "Native APT Executor enrollment supports Debian 13 amd64 only"
+                )
         machine_id = _get_machine_id(conn, asset_key)
         if not machine_id:
             raise RemediationJobError(
@@ -899,20 +911,319 @@ def get_simulation(simulation_id: str) -> dict[str, Any] | None:
     conn = storage._connect()
     try:
         row = conn.execute(
-            "SELECT * FROM remediation_simulations WHERE simulation_id=?",
-            (simulation_id,),
+            "SELECT * FROM remediation_simulations WHERE simulation_id=?", (simulation_id,)
         ).fetchone()
-        return _simulation_public(row) if row else None
+        if row is None:
+            return None
+        mode = row["executor_mode"] or MOCK_MODE
+        table = "remediation_native_approvals" if mode == APT_SIMULATION_MODE else "remediation_approvals"
+        decision = conn.execute(
+            f"SELECT * FROM {table} WHERE simulation_id=?", (simulation_id,)
+        ).fetchone()
+        return {**_simulation_public(row), "approval": _decision_public(decision) if decision else None}
     finally:
         conn.close()
 
 
+def get_latest_simulation_for_plan(plan_id: str) -> dict[str, Any] | None:
+    conn = storage._connect()
+    try:
+        row = conn.execute(
+            "SELECT simulation_id FROM remediation_simulations WHERE plan_id=? "
+            "ORDER BY created_at DESC, simulation_id DESC LIMIT 1",
+            (plan_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return get_simulation(row["simulation_id"]) if row else None
+
+
+
+def _decision_public(row: Any) -> dict[str, Any]:
+    expires_at = str(row["expires_at"] or "")
+    expiry = _parse_time(expires_at)
+    keys = set(row.keys())
+    return {
+        "approval_id": row["approval_id"],
+        "simulation_id": row["simulation_id"],
+        "plan_digest": row["plan_digest"],
+        "transaction_digest": row["transaction_digest"],
+        "decision": row["decision"],
+        "approval_scope": row["approval_scope"],
+        "actor_type": row["actor_type"],
+        "actor_id": row["actor_id"],
+        "comment": row["comment"] if "comment" in keys else "",
+        "created_at": row["created_at"],
+        "expires_at": expires_at,
+        "expired": expiry is None or expiry <= _now(),
+    }
+
+
+def configured_admin_principal() -> str:
+    """Deployment-level audit identity; deliberately not a caller-supplied username."""
+    value = os.getenv("REMEDIATION_ADMIN_PRINCIPAL", "admin_api_key").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.@:-]{1,128}", value):
+        raise RemediationJobError(503, "REMEDIATION_ADMIN_PRINCIPAL is invalid")
+    return value
+
+
+def _validate_simulation_for_decision(conn, simulation: Any, expected_mode: str) -> None:
+    if simulation["status"] != "passed":
+        raise RemediationJobError(409, "Only a passed simulation can be approved or rejected")
+    mode = simulation["executor_mode"] or MOCK_MODE
+    if mode != expected_mode:
+        raise RemediationJobError(409, "Simulation mode does not match the active Executor mode")
+
+    result = _load_json(simulation["result_json"], {})
+    transaction = result.get("transaction") if isinstance(result, dict) else None
+    if (
+        not isinstance(result, dict)
+        or result.get("mode") != expected_mode
+        or result.get("status") != "passed"
+        or result.get("worker_status") != "passed"
+        or result.get("blocked_reasons") not in ([], None)
+        or not isinstance(transaction, list)
+        or not transaction
+        or not simulation["transaction_digest"]
+        or _digest(transaction) != simulation["transaction_digest"]
+    ):
+        raise RemediationJobError(409, "Simulation result or transaction digest is invalid")
+
+    if expected_mode == APT_SIMULATION_MODE and len(transaction) > 100:
+        raise RemediationJobError(409, "Native APT transaction exceeds the approval limit")
+    changes: dict[str, dict[str, Any]] = {}
+    for item in transaction:
+        if not isinstance(item, dict):
+            raise RemediationJobError(409, "Simulation transaction contains a malformed entry")
+        package = str(item.get("package") or "")
+        if (
+            not package or package in changes or item.get("action") != "upgrade"
+            or not str(item.get("current_version") or "")
+            or not str(item.get("target_version") or "")
+        ):
+            raise RemediationJobError(409, "Only unique, fully versioned package upgrades can be approved")
+        changes[package] = item
+
+    request = _load_json(simulation["request_json"], {})
+    targets = request.get("packages") if isinstance(request, dict) else None
+    if not isinstance(targets, list) or not targets:
+        raise RemediationJobError(409, "Simulation package targets are missing")
+    for target in targets:
+        change = changes.get(str(target.get("package") or ""))
+        if (
+            change is None
+            or change.get("current_version") != target.get("installed_version")
+            or change.get("target_version") != target.get("target_version")
+        ):
+            raise RemediationJobError(409, "Requested package versions differ from the stored simulation")
+
+    active = conn.execute(
+        """SELECT 1 FROM executor_enrollments
+           WHERE executor_id=? AND asset_key=? AND machine_id=? AND status='active'""",
+        (simulation["executor_id"], simulation["asset_key"], request.get("machine_id")),
+    ).fetchone()
+    if active is None:
+        raise RemediationJobError(409, "The Executor enrollment is revoked or no longer matches the simulation")
+
+    plan_row = conn.execute(
+        "SELECT plan_json FROM remediation_plans WHERE plan_id=?", (simulation["plan_id"],)
+    ).fetchone()
+    if plan_row is None:
+        raise RemediationJobError(409, "Remediation plan no longer exists")
+    plan = _load_json(plan_row["plan_json"], {})
+    if _digest(plan) != simulation["plan_digest"]:
+        raise RemediationJobError(409, "Plan changed after simulation; request a new simulation")
+
+    machine_id, current_request = _validate_plan_current(conn, plan)
+    current_request["executor_mode"] = expected_mode
+    current_request["policy_version"] = (
+        "phase2-apt-simulation-v1" if expected_mode == APT_SIMULATION_MODE else "phase1-mock-v1"
+    )
+    if machine_id != request.get("machine_id") or _digest(current_request) != _digest(request):
+        raise RemediationJobError(
+            409, "Host identity, APT metadata, findings or remediation policy changed after simulation"
+        )
+
+
+def _record_native_decision(
+    simulation_id: str, idempotency_key: str, decision: str, actor_id: str, comment: str = ""
+) -> dict[str, Any]:
+    if not idempotency_key or len(idempotency_key) > 128:
+        raise RemediationJobError(422, "A non-empty idempotency key of at most 128 characters is required")
+    if len(comment) > 1000:
+        raise RemediationJobError(422, "Decision comment must not exceed 1000 characters")
+    conn = storage._connect()
+    try:
+        _ensure_plan_table(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT * FROM remediation_native_approvals WHERE idempotency_key=?", (idempotency_key,)
+        ).fetchone()
+        if existing:
+            if existing["simulation_id"] != simulation_id or existing["decision"] != decision:
+                raise RemediationJobError(409, "Decision idempotency key was already used for another decision")
+            conn.commit()
+            return {
+                "approval": _decision_public(existing),
+                "execution_enabled": False,
+                "note": "The decision applies to this exact simulation only. Package installation is not implemented.",
+            }
+
+        simulation = _get_simulation(conn, simulation_id)
+        if (simulation["executor_mode"] or MOCK_MODE) != APT_SIMULATION_MODE:
+            raise RemediationJobError(409, "Native decision requires an apt_simulation job")
+        _validate_simulation_for_decision(conn, simulation, APT_SIMULATION_MODE)
+
+        expiry = _parse_time(simulation["expires_at"])
+        now = _now()
+        if expiry is None or expiry <= now:
+            conn.execute(
+                "UPDATE remediation_simulations SET status='expired', updated_at=?, finished_at=? "
+                "WHERE simulation_id=? AND status='passed'",
+                (now.isoformat(), now.isoformat(), simulation_id),
+            )
+            _audit(
+                conn, aggregate_type="simulation", aggregate_id=simulation_id,
+                asset_key=simulation["asset_key"], event_type="remediation.simulation.expired",
+                actor_type="system", actor_id="remediation_jobs",
+            )
+            conn.commit()
+            raise RemediationJobError(409, "Simulation has expired; request a new simulation")
+
+        prior = conn.execute(
+            "SELECT approval_id FROM remediation_native_approvals WHERE simulation_id=?", (simulation_id,)
+        ).fetchone()
+        if prior:
+            raise RemediationJobError(409, "A decision has already been recorded for this simulation")
+
+        try:
+            ttl = int(os.getenv("REMEDIATION_APPROVAL_TTL_SECONDS", str(DEFAULT_APPROVAL_TTL_SECONDS)))
+        except ValueError as exc:
+            raise RemediationJobError(503, "REMEDIATION_APPROVAL_TTL_SECONDS is invalid") from exc
+        ttl = max(60, min(ttl, 3600))
+        expires_at = min(_add_seconds(now, ttl), expiry.isoformat())
+        approval_id = str(uuid.uuid4())
+        actor_type = "admin_service_principal"
+        conn.execute(
+            """INSERT INTO remediation_native_approvals(
+                   approval_id, simulation_id, plan_digest, transaction_digest, decision,
+                   approval_scope, actor_type, actor_id, idempotency_key, comment, created_at, expires_at
+               ) VALUES (?, ?, ?, ?, ?, 'simulation_only', ?, ?, ?, ?, ?, ?)""",
+            (
+                approval_id, simulation_id, simulation["plan_digest"], simulation["transaction_digest"],
+                decision, actor_type, actor_id, idempotency_key, comment.strip(), now.isoformat(), expires_at,
+            ),
+        )
+        _audit(
+            conn, aggregate_type="approval", aggregate_id=approval_id, asset_key=simulation["asset_key"],
+            event_type=("remediation.approval.native_created" if decision == "approved"
+                        else "remediation.approval.native_rejected"),
+            actor_type=actor_type, actor_id=actor_id,
+            details={
+                "simulation_id": simulation_id, "plan_digest": simulation["plan_digest"],
+                "transaction_digest": simulation["transaction_digest"],
+                "approval_scope": "simulation_only", "expires_at": expires_at,
+                "comment": comment.strip(), "execution_enabled": False,
+            },
+        )
+        row = conn.execute(
+            "SELECT * FROM remediation_native_approvals WHERE approval_id=?", (approval_id,)
+        ).fetchone()
+        conn.commit()
+        return {
+            "approval": _decision_public(row),
+            "execution_enabled": False,
+            "note": (
+                "Approval binds to this exact APT simulation only. No package was installed; "
+                "Phase 4 execution is not implemented."
+                if decision == "approved" else "The simulation was rejected. No package was installed."
+            ),
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _record_mock_rejection(
+    simulation_id: str, idempotency_key: str, actor_id: str, comment: str = ""
+) -> dict[str, Any]:
+    if not idempotency_key or len(idempotency_key) > 128:
+        raise RemediationJobError(422, "A non-empty idempotency key of at most 128 characters is required")
+    if len(comment) > 1000:
+        raise RemediationJobError(422, "Decision comment must not exceed 1000 characters")
+    conn = storage._connect()
+    try:
+        _ensure_plan_table(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT * FROM remediation_approvals WHERE idempotency_key=?", (idempotency_key,)
+        ).fetchone()
+        if existing:
+            if existing["simulation_id"] != simulation_id or existing["decision"] != "rejected":
+                raise RemediationJobError(409, "Decision idempotency key was already used for another decision")
+            conn.commit()
+            return {
+                "approval": _decision_public(existing), "execution_enabled": False,
+                "note": "The mock simulation was rejected. No package execution is available.",
+            }
+        simulation = _get_simulation(conn, simulation_id)
+        if (simulation["executor_mode"] or MOCK_MODE) != MOCK_MODE:
+            raise RemediationJobError(409, "Mock rejection requires a mock simulation")
+        _validate_simulation_for_decision(conn, simulation, MOCK_MODE)
+        if conn.execute(
+            "SELECT 1 FROM remediation_approvals WHERE simulation_id=?", (simulation_id,)
+        ).fetchone():
+            raise RemediationJobError(409, "A decision has already been recorded for this simulation")
+        now = _now()
+        approval_id = str(uuid.uuid4())
+        conn.execute(
+            """INSERT INTO remediation_approvals(
+                   approval_id, simulation_id, plan_digest, transaction_digest, decision,
+                   approval_scope, actor_type, actor_id, idempotency_key, created_at, expires_at
+               ) VALUES (?, ?, ?, ?, 'rejected', 'mock_only', 'admin', ?, ?, ?, ?)""",
+            (
+                approval_id, simulation_id, simulation["plan_digest"], simulation["transaction_digest"],
+                actor_id, idempotency_key, now.isoformat(), simulation["expires_at"],
+            ),
+        )
+        _audit(
+            conn, aggregate_type="approval", aggregate_id=approval_id, asset_key=simulation["asset_key"],
+            event_type="remediation.approval.mock_rejected", actor_type="admin", actor_id=actor_id,
+            details={"simulation_id": simulation_id, "comment": comment.strip(), "execution_enabled": False},
+        )
+        row = conn.execute(
+            "SELECT * FROM remediation_approvals WHERE approval_id=?", (approval_id,)
+        ).fetchone()
+        conn.commit()
+        return {
+            "approval": _decision_public(row), "execution_enabled": False,
+            "note": "The mock simulation was rejected. No package execution is available.",
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+
+
+
 def approve_simulation(
-    simulation_id: str, idempotency_key: str, actor_id: str = "admin_api_key"
+    simulation_id: str,
+    idempotency_key: str,
+    actor_id: str = "admin_api_key",
+    comment: str = "",
 ) -> dict[str, Any]:
     active_mode = _require_executor_mode()
+    if active_mode == APT_SIMULATION_MODE:
+        return _record_native_decision(simulation_id, idempotency_key, "approved", actor_id, comment)
     if active_mode != MOCK_MODE:
-        raise RemediationJobError(409, "Approval workflow is disabled outside mock mode in Phase 2")
+        raise RemediationJobError(409, "Approval workflow is unavailable in the active Executor mode")
     if not idempotency_key or len(idempotency_key) > 128:
         raise RemediationJobError(422, "A non-empty idempotency key of at most 128 characters is required")
     conn = storage._connect()
@@ -1087,6 +1398,20 @@ def approve_simulation(
         raise
     finally:
         conn.close()
+
+
+def reject_simulation(
+    simulation_id: str,
+    idempotency_key: str,
+    actor_id: str = "admin_api_key",
+    comment: str = "",
+) -> dict[str, Any]:
+    active_mode = _require_executor_mode()
+    if active_mode == APT_SIMULATION_MODE:
+        return _record_native_decision(simulation_id, idempotency_key, "rejected", actor_id, comment)
+    if active_mode == MOCK_MODE:
+        return _record_mock_rejection(simulation_id, idempotency_key, actor_id, comment)
+    raise RemediationJobError(409, "Rejection is unavailable in the active Executor mode")
 
 
 def _execution_public(approval: Any, execution: Any) -> dict[str, Any]:

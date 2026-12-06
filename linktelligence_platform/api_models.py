@@ -94,7 +94,8 @@ class ExecutorSimulationResultRequest(BaseModel):
 
 
 class RemediationApprovalRequest(BaseModel):
-    """Idempotency key for a workflow-only mock approval."""
+    """Idempotency key and optional audit comment for an administrator decision."""
 
     model_config = ConfigDict(extra="forbid")
     idempotency_key: str = Field(min_length=8, max_length=128)
+    comment: str = Field(default="", max_length=1000)

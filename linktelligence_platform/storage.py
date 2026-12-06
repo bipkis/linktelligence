@@ -494,6 +494,41 @@ def _connect() -> sqlite3.Connection:
             (utc_now(),),
         )
 
+    # Phase 3 stores native simulation-only decisions separately from mock execution records.
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=4").fetchone():
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS remediation_native_approvals (
+                approval_id TEXT PRIMARY KEY,
+                simulation_id TEXT NOT NULL UNIQUE REFERENCES remediation_simulations(simulation_id),
+                plan_digest TEXT NOT NULL,
+                transaction_digest TEXT NOT NULL,
+                decision TEXT NOT NULL CHECK(decision IN ('approved', 'rejected')),
+                approval_scope TEXT NOT NULL CHECK(approval_scope='simulation_only'),
+                actor_type TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                comment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_remediation_native_approvals_expiry
+                ON remediation_native_approvals(decision, expires_at);
+            CREATE TRIGGER IF NOT EXISTS remediation_native_approval_no_update
+            BEFORE UPDATE ON remediation_native_approvals
+            BEGIN
+                SELECT RAISE(ABORT, 'native simulation approvals are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_native_approval_no_delete
+            BEFORE DELETE ON remediation_native_approvals
+            BEGIN
+                SELECT RAISE(ABORT, 'native simulation approvals are immutable');
+            END;
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?)",
+            (utc_now(),),
+        )
+
     conn.commit()
 
 

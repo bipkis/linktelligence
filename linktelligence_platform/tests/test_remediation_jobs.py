@@ -498,7 +498,7 @@ def test_revoked_executor_cannot_receive_approval_for_a_passed_simulation(
                 (simulation_id,),
             ).fetchone()[0] == 0
 
-def test_apt_simulation_mode_is_separate_and_never_approvable(
+def test_apt_simulation_mode_supports_simulation_only_approval(
     tmp_path, monkeypatch
 ):
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
@@ -546,10 +546,39 @@ def test_apt_simulation_mode_is_separate_and_never_approvable(
         approval = client.post(
             f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
             headers=_admin_headers(),
+            json={
+                "idempotency_key": "apt-simulation-approval-0001",
+                "comment": "Reviewed requested and dependency upgrades",
+            },
+        )
+        assert approval.status_code == 201, approval.text
+        approved = approval.json()
+        assert approved["approval"]["decision"] == "approved"
+        assert approved["approval"]["approval_scope"] == "simulation_only"
+        assert approved["approval"]["plan_digest"] == job["plan_digest"]
+        assert approved["approval"]["transaction_digest"]
+        assert approved["approval"]["actor_id"] == "lab-admin"
+        assert approved["execution_enabled"] is False
+        assert "Phase 4 execution is not implemented" in approved["note"]
+
+        # A native approval cannot create a package-execution record.
+        with _connect() as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM remediation_executions WHERE simulation_id=?",
+                (simulation_id,),
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM remediation_native_approvals WHERE simulation_id=?",
+                (simulation_id,),
+            ).fetchone()[0] == 1
+
+        replay = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
+            headers=_admin_headers(),
             json={"idempotency_key": "apt-simulation-approval-0001"},
         )
-        assert approval.status_code == 409
-        assert "disabled outside mock mode" in approval.json()["detail"]
+        assert replay.status_code == 201
+        assert replay.json()["approval"]["approval_id"] == approved["approval"]["approval_id"]
 
         detail = client.get(
             f"/api/v1/platform/remediation/simulations/{simulation_id}",
@@ -558,6 +587,7 @@ def test_apt_simulation_mode_is_separate_and_never_approvable(
         assert detail.status_code == 200
         assert detail.json()["executor_mode"] == "apt_simulation"
         assert detail.json()["execution_enabled"] is False
+        assert detail.json()["approval"]["decision"] == "approved"
 
 
 def test_apt_simulation_worker_blocked_result_can_be_persisted_without_transaction(
@@ -596,6 +626,113 @@ def test_apt_simulation_worker_blocked_result_can_be_persisted_without_transacti
             "APT package lists are stale",
             "requested package openssl is missing from the simulation transaction",
         ]
+
+def test_native_simulation_can_be_rejected_and_decisions_are_exclusive(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        simulation = _queue_simulation(client, plan["plan_id"], "apt-simulation-reject-0001")
+        simulation_id = simulation["simulation_id"]
+        job = _claim(client, token).json()["job"]
+        submitted = client.post(
+            f"/api/v1/executor/jobs/{simulation_id}/simulation-result",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": enrollment["machine_id"], "plan_digest": job["plan_digest"],
+                "executor_mode": "apt_simulation", "result_status": "passed",
+                "transaction": [{
+                    "package": "openssl", "action": "upgrade",
+                    "current_version": "3.0.14-1", "target_version": "3.0.16-1",
+                }],
+            },
+        )
+        assert submitted.status_code == 200, submitted.text
+        rejected = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/reject",
+            headers=_admin_headers(),
+            json={"idempotency_key": "apt-simulation-reject-decision-0001",
+                  "comment": "Maintenance window not approved"},
+        )
+        assert rejected.status_code == 201, rejected.text
+        decision = rejected.json()["approval"]
+        assert decision["decision"] == "rejected"
+        assert decision["approval_scope"] == "simulation_only"
+        assert rejected.json()["execution_enabled"] is False
+
+        replay = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/reject",
+            headers=_admin_headers(),
+            json={"idempotency_key": "apt-simulation-reject-decision-0001"},
+        )
+        assert replay.status_code == 201
+        assert replay.json()["approval"]["approval_id"] == decision["approval_id"]
+
+        conflict = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
+            headers=_admin_headers(),
+            json={"idempotency_key": "apt-simulation-approve-after-reject"},
+        )
+        assert conflict.status_code == 409
+        assert "decision has already been recorded" in conflict.json()["detail"].lower()
+        detail = client.get(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}",
+            headers=_admin_headers(),
+        )
+        assert detail.json()["approval"]["decision"] == "rejected"
+
+
+def test_native_approval_is_blocked_when_apt_candidate_changes_after_simulation(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        simulation = _queue_simulation(client, plan["plan_id"], "apt-simulation-stale-approval")
+        simulation_id = simulation["simulation_id"]
+        job = _claim(client, token).json()["job"]
+        submitted = client.post(
+            f"/api/v1/executor/jobs/{simulation_id}/simulation-result",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": enrollment["machine_id"], "plan_digest": job["plan_digest"],
+                "executor_mode": "apt_simulation", "result_status": "passed",
+                "transaction": [{
+                    "package": "openssl", "action": "upgrade",
+                    "current_version": "3.0.14-1", "target_version": "3.0.16-1",
+                }],
+            },
+        )
+        assert submitted.status_code == 200, submitted.text
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT metadata_json FROM assets WHERE asset_key=?", (asset_key,)
+            ).fetchone()
+            metadata = json.loads(row["metadata_json"])
+            metadata["apt_policy"]["packages"]["openssl"]["candidate_version"] = "3.0.17-1"
+            conn.execute(
+                "UPDATE assets SET metadata_json=? WHERE asset_key=?",
+                (json.dumps(metadata), asset_key),
+            )
+            conn.commit()
+        approval = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
+            headers=_admin_headers(),
+            json={"idempotency_key": "apt-simulation-stale-approval-0001"},
+        )
+        assert approval.status_code == 409
+        assert "APT candidate changed" in approval.json()["detail"]
+        with _connect() as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM remediation_native_approvals WHERE simulation_id=?",
+                (simulation_id,),
+            ).fetchone()[0] == 0
+
 
 def test_executor_cannot_claim_a_second_job_while_one_is_running(
     tmp_path, monkeypatch

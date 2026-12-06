@@ -32,11 +32,14 @@ from .storage import (
 from .remediation_jobs import (
     RemediationJobError,
     approve_simulation,
+    configured_admin_principal,
+    reject_simulation,
     claim_simulation,
     create_simulation,
     enroll_executor,
     get_execution,
     get_simulation,
+    get_latest_simulation_for_plan,
     list_audit_events,
     require_executor,
     revoke_executor,
@@ -263,6 +266,17 @@ def remediation_plan_simulate(
 
 
 @router.get(
+    "/remediation/plans/{plan_id}/simulation",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_latest_simulation(plan_id: str) -> dict[str, Any]:
+    item = get_latest_simulation_for_plan(plan_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="No simulation found for this remediation plan")
+    return item
+
+
+@router.get(
     "/remediation/simulations/{simulation_id}",
     dependencies=[Depends(require_admin)],
 )
@@ -283,7 +297,28 @@ def remediation_simulation_approve(
     payload: RemediationApprovalRequest,
 ) -> dict[str, Any]:
     try:
-        return approve_simulation(simulation_id, payload.idempotency_key)
+        return approve_simulation(
+            simulation_id, payload.idempotency_key,
+            configured_admin_principal(), payload.comment,
+        )
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post(
+    "/remediation/simulations/{simulation_id}/reject",
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
+def remediation_simulation_reject(
+    simulation_id: str,
+    payload: RemediationApprovalRequest,
+) -> dict[str, Any]:
+    try:
+        return reject_simulation(
+            simulation_id, payload.idempotency_key,
+            configured_admin_principal(), payload.comment,
+        )
     except RemediationJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
