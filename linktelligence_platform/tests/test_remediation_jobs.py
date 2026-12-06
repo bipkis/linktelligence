@@ -596,3 +596,33 @@ def test_apt_simulation_worker_blocked_result_can_be_persisted_without_transacti
             "APT package lists are stale",
             "requested package openssl is missing from the simulation transaction",
         ]
+
+def test_executor_cannot_claim_a_second_job_while_one_is_running(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        first = _queue_simulation(
+            client, plan["plan_id"], "simulation-single-flight-0001"
+        )
+        second = _queue_simulation(
+            client, plan["plan_id"], "simulation-single-flight-0002"
+        )
+
+        first_claim = _claim(client, token)
+        assert first_claim.status_code == 200
+        assert first_claim.json()["job"]["simulation_id"] == first["simulation_id"]
+
+        second_claim = _claim(client, token)
+        assert second_claim.status_code == 200
+        assert second_claim.json()["job"] is None
+
+        with _connect() as conn:
+            states = conn.execute(
+                "SELECT status FROM remediation_simulations "
+                "WHERE simulation_id IN (?, ?) ORDER BY created_at",
+                (first["simulation_id"], second["simulation_id"]),
+            ).fetchall()
+            assert [row["status"] for row in states] == ["running", "queued"]

@@ -643,6 +643,18 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
                 actor_id="remediation_jobs",
             )
 
+        active = conn.execute(
+            """
+            SELECT simulation_id FROM remediation_simulations
+            WHERE executor_id=? AND status='running' AND expires_at>?
+            ORDER BY claimed_at LIMIT 1
+            """,
+            (enrollment["executor_id"], now_text),
+        ).fetchone()
+        if active is not None:
+            conn.commit()
+            return None
+
         row = conn.execute(
             """
             SELECT * FROM remediation_simulations
