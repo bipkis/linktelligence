@@ -102,3 +102,26 @@ openssl:
         "candidate_version": "2.10.1-2+deb13u1",
     }
     assert parsed["openssl"]["candidate_version"] == "3.0.16-1"
+
+
+
+def test_agent_report_accepts_inventory_above_previous_api_limit():
+    from cve_researcher.schemas import AgentReport, MAX_AGENT_FINDINGS
+
+    findings = [
+        {
+            "vulnerability_id": f"TEST-{index:06d}",
+            "package": "sample-package",
+            "installed_version": "1.0.0",
+        }
+        for index in range(21_392)
+    ]
+    report = AgentReport.model_validate({
+        "hostname": "large-inventory-host",
+        "scan_started_at": "2026-12-06T00:00:00+00:00",
+        "scan_finished_at": "2026-12-06T00:01:00+00:00",
+        "findings": findings,
+    })
+
+    assert MAX_AGENT_FINDINGS == 50_000
+    assert len(report.findings) == 21_392

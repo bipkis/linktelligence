@@ -326,8 +326,8 @@ def build_report(
     matches = grype_json.get("matches") or []
     # Grype emits one match per package occurrence (one per docker layer under
     # /var/lib/docker/overlay2), so the same (vuln, package, version) triple
-    # appears many times. Dedupe on that key to keep the vulnerability register
-    # meaningful and stay under the server-side max_length=20000.
+    # appears many times. Dedupe on that key to avoid repeating the same
+    # vulnerability/package/version while retaining distinct findings.
     seen: set[tuple[str, str, str]] = set()
     findings: list[dict[str, Any]] = []
     for match in matches:

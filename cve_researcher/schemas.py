@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+MAX_AGENT_FINDINGS = 50_000
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -63,4 +65,4 @@ class AgentReport(StrictModel):
     scan_finished_at: str = Field(min_length=10, max_length=64)
     vulnerable_package_count: int = Field(default=0, ge=0)
     listening_ports: list[int] = Field(default_factory=list, max_length=2048)
-    findings: list[AgentFinding] = Field(default_factory=list, max_length=20000)
+    findings: list[AgentFinding] = Field(default_factory=list, max_length=MAX_AGENT_FINDINGS)
