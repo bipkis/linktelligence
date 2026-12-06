@@ -16,6 +16,7 @@ class AgentFinding(StrictModel):
     package: str = Field(min_length=1, max_length=512)
     installed_version: str = Field(default="unknown", max_length=128)
     fixed_versions: list[str] = Field(default_factory=list, max_length=100)
+    fix_state: str = Field(default="unknown", max_length=32)
     description: str = Field(default="", max_length=12000)
     data_source: str = Field(default="", max_length=2048)
     urls: list[str] = Field(default_factory=list, max_length=30)

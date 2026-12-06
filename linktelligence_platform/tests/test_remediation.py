@@ -82,12 +82,12 @@ def test_debian_plan_groups_findings_by_package_and_never_executes(
     assert plan["requires_approval"] is True
     assert plan["execution_enabled"] is False
     assert plan["asset"]["package_manager"] == "apt"
-    assert plan["summary"] == {
-        "selected_findings": 3,
-        "packages": 2,
-        "apt_upgrade_candidates": 1,
-        "manual_review": 1,
-    }
+    assert plan["summary"]["selected_findings"] == 3
+    assert plan["summary"]["packages"] == 2
+    assert plan["summary"]["apt_upgrade_candidates"] == 1
+    assert plan["summary"]["manual_review"] == 1
+    assert plan["summary"]["fix_available"] == 2
+    assert plan["summary"]["unknown"] == 1
 
     openssl = next(item for item in plan["items"] if item["package"] == "openssl")
     assert set(openssl["vulnerability_ids"]) == {

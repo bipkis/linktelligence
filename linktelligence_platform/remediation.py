@@ -10,7 +10,7 @@ import json
 import shutil
 import subprocess
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from . import storage
@@ -143,6 +143,14 @@ def _advisory_assessment(
     advisory = CURATED_ADVISORIES.get(vulnerability_id.upper())
     if not advisory:
         return None
+    try:
+        reviewed = date.fromisoformat(str(advisory.get("reviewed_at") or ""))
+        age_days = (date.today() - reviewed).days
+    except ValueError:
+        return None
+    if age_days < 0 or age_days > 90:
+        # Never let an old curated snapshot drive a positive applicability/fix decision.
+        return None
 
     os_id = str(metadata.get("os_id") or "").strip().lower()
     codename = str(metadata.get("os_codename") or "").strip().lower()
@@ -236,10 +244,11 @@ def _assess_finding(
             )
             source = "Grype + host APT cache"
         elif comparisons and all(result is False for result in comparisons):
-            status = "vendor_fix_pending"
+            status = "unknown"
             reason = (
-                "Grype reports a fixed version, but the host APT candidate is older "
-                "than every reported fixed version."
+                "The host APT candidate is older than every Grype-reported fixed version. "
+                "APT lists may be stale, or the vendor package may not have been published; "
+                "refresh/check the vendor advisory before deciding."
             )
             source = "Grype + host APT cache"
         else:

@@ -158,7 +158,7 @@ def _parse_apt_policy_output(
             continue
         if not current:
             continue
-        match = re.match(r"^(Installed|Candidate):\\s*(.*?)\\s*$", stripped)
+        match = re.match(r"^(Installed|Candidate):\s*(.*?)\s*$", stripped)
         if not match:
             continue
         value = match.group(2).strip()
@@ -344,7 +344,7 @@ def build_report(
     vulnerable_packages = {
         (item["package"], item["installed_version"]) for item in findings
     }
-    os_name, os_version = _os_release(host_root)
+    os_name, os_version = _os_release() if host_root == "/" else _os_release(host_root)
     os_values = _read_os_release(host_root)
     os_id = str(os_values.get("ID") or "").strip().lower()[:64]
     os_codename = str(
