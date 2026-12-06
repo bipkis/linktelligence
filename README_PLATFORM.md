@@ -202,6 +202,53 @@ See [Remediation Executor design proposal](docs/REMEDIATION_EXECUTOR_DESIGN.md) 
 proposed host-side worker, APT simulation, approval binding, fail-closed policy, audit
 trail and phased release gates.
 
+### Phase 1: mock-only job workflow
+
+Phase 1 adds SQLite records for host-scoped executor enrollment, queued simulations,
+workflow-only approvals, disabled execution records and append-only audit events.
+
+The workflow is disabled by default. To exercise it in a development environment only,
+set:
+
+```dotenv
+REMEDIATION_EXECUTOR_MODE=mock
+REMEDIATION_APT_MAX_AGE_SECONDS=86400
+REMEDIATION_APPROVAL_TTL_SECONDS=900
+```
+
+The mock workflow does not launch a worker process or invoke APT/DPKG. An administrator
+enrolls an asset with a stable machine-id; the API returns a one-time host-scoped token.
+The executor uses `X-Executor-Token`, which is not interchangeable with
+`CVE_ADMIN_API_KEY`. It claims a synthetic simulation job and submits normalized
+package-change records. Installations, removals, downgrades and unknown operations are
+blocked.
+
+A mock simulation can be approved only to test control-plane transitions. The approval is
+marked `approval_scope=mock_only`; its associated execution record is always
+`status=not_enabled` and `execution_enabled=false`. There is no execution endpoint or
+code path in Phase 1. Do not treat mock approval as authorization to change a host.
+
+New routes (all admin routes require `X-API-Key`; executor routes require the enrolled
+host token):
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/platform/remediation/executors/enrollments` | Enroll a host in mock mode; token is returned once |
+| POST | `/api/v1/platform/remediation/executors/enrollments/{executor_id}/revoke` | Revoke a host token |
+| POST | `/api/v1/platform/remediation/plans/{plan_id}/simulate` | Queue an eligible, fresh plan for mock simulation |
+| GET | `/api/v1/platform/remediation/simulations/{simulation_id}` | Read simulation state |
+| POST | `/api/v1/executor/jobs/claim` | Claim a job for the enrolled host |
+| POST | `/api/v1/executor/jobs/{simulation_id}/simulation-result` | Submit a synthetic simulation result |
+| POST | `/api/v1/platform/remediation/simulations/{simulation_id}/approve` | Record mock-only approval |
+| GET | `/api/v1/platform/remediation/executions/{execution_id}` | Read the permanently disabled execution record |
+| GET | `/api/v1/platform/remediation/audit` | Read append-only remediation audit events |
+
+Run the Phase 1 tests:
+
+```bash
+python -m pytest -v linktelligence_platform/tests/test_remediation_jobs.py
+```
+
 ## Tests
 
 Run the GNN tests from their package directory so the existing `server` imports resolve:
