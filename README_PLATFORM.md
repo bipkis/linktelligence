@@ -223,6 +223,15 @@ The executor uses `X-Executor-Token`, which is not interchangeable with
 package-change records. Installations, removals, downgrades and unknown operations are
 blocked.
 
+**Mock identity is not host attestation.** The claim endpoint receives `machine_id` in
+the request body, so a caller holding the mock token can assert the enrolled value. This
+proves credential-to-asset binding in the control plane, not that the request originated
+from the physical machine. Do not expose mock mode to untrusted networks or use it to
+authorize real package changes. A real Executor requires host-held mTLS credentials,
+enrollment/revocation controls and a separate security review. Current admin audit
+records identify the shared admin API-key principal (`admin_api_key`), not an individual
+human; per-user authentication/RBAC is required before multi-user approval workflows.
+
 A mock simulation can be approved only to test control-plane transitions. The approval is
 marked `approval_scope=mock_only`; its associated execution record is always
 `status=not_enabled` and `execution_enabled=false`. There is no execution endpoint or
