@@ -15,7 +15,6 @@ from cve_researcher.host_executor import (
     ExecutorConfig,
     ExecutorError,
     HostExecutor,
-    SimulationResult,
     _check_apt_lists_fresh,
     load_config,
     parse_apt_simulation,

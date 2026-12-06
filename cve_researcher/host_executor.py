@@ -491,8 +491,6 @@ def parse_apt_simulation(
         elif line.startswith("Conf "):
             # Conf is the configure step for an Inst operation, not a separate package change.
             continue
-        elif line.startswith(("Purg ", "Remv ")):
-            reasons.append("APT emitted a package removal operation")
         elif line.startswith(("Inst", "Remv", "Purg", "Conf")):
             reasons.append("APT emitted a malformed package operation record")
 
@@ -611,7 +609,10 @@ class AptSimulator:
                 package = change["package"]
                 if package in held or f"{package}:{architecture}" in held:
                     reasons.append(f"APT transaction includes held package {package}")
-                if _is_essential(self.paths, package, self.command_timeout_seconds):
+                if (
+                    change["action"] == "upgrade"
+                    and _is_essential(self.paths, package, self.command_timeout_seconds)
+                ):
                     reasons.append(f"APT transaction includes Essential package {package}")
             by_package = {item["package"]: item for item in transaction}
             for target in packages:
