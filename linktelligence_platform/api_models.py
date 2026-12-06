@@ -71,12 +71,15 @@ class ExecutorPackageChange(BaseModel):
 
 
 class ExecutorSimulationResultRequest(BaseModel):
-    """Synthetic Phase 1 result accepted only from the enrolled mock executor."""
+    """Structured mock or local APT-simulation result; never accepts commands."""
 
     model_config = ConfigDict(extra="forbid")
     machine_id: str = Field(min_length=1, max_length=128)
     plan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    transaction: list[ExecutorPackageChange] = Field(min_length=1, max_length=500)
+    executor_mode: Literal["mock", "apt_simulation"] = "mock"
+    result_status: Literal["passed", "blocked", "failed"] = "passed"
+    blocked_reasons: list[str] = Field(default_factory=list, max_length=20)
+    transaction: list[ExecutorPackageChange] = Field(default_factory=list, max_length=500)
 
 
 class RemediationApprovalRequest(BaseModel):
