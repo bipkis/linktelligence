@@ -613,7 +613,7 @@ def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
 
 
 def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, Any] | None:
-    _require_executor_mode()
+    active_mode = _require_executor_mode()
     if str(machine_id or "") != str(enrollment.get("machine_id") or ""):
         raise RemediationJobError(403, "Executor machine_id does not match its enrolled host identity")
     conn = storage._connect()
@@ -646,10 +646,16 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
         row = conn.execute(
             """
             SELECT * FROM remediation_simulations
-            WHERE executor_id=? AND asset_key=? AND status='queued' AND expires_at>?
+            WHERE executor_id=? AND asset_key=? AND executor_mode=?
+              AND status='queued' AND expires_at>?
             ORDER BY created_at, simulation_id LIMIT 1
             """,
-            (enrollment["executor_id"], enrollment["asset_key"], now_text),
+            (
+                enrollment["executor_id"],
+                enrollment["asset_key"],
+                active_mode,
+                now_text,
+            ),
         ).fetchone()
         if row is None:
             conn.commit()

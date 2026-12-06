@@ -244,6 +244,19 @@ def test_mock_executor_workflow_is_host_bound_idempotent_and_non_executable(
         assert conn.execute(
             "SELECT COUNT(*) FROM schema_migrations WHERE version=2"
         ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version=3"
+        ).fetchone()[0] == 1
+        simulation_row = conn.execute(
+            "SELECT simulation_id FROM remediation_simulations WHERE plan_id=?",
+            (plan["plan_id"],),
+        ).fetchone()
+        with pytest.raises(sqlite3.IntegrityError, match="executor mode is immutable"):
+            conn.execute(
+                "UPDATE remediation_simulations SET executor_mode='apt_simulation' WHERE simulation_id=?",
+                (simulation_row["simulation_id"],),
+            )
+        conn.rollback()
         with pytest.raises(sqlite3.IntegrityError, match="immutable"):
             conn.execute(
                 "UPDATE remediation_approvals SET decision='rejected'"
@@ -484,3 +497,102 @@ def test_revoked_executor_cannot_receive_approval_for_a_passed_simulation(
                 "SELECT COUNT(*) FROM remediation_executions WHERE simulation_id=?",
                 (simulation_id,),
             ).fetchone()[0] == 0
+
+def test_apt_simulation_mode_is_separate_and_never_approvable(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        simulation = _queue_simulation(
+            client, plan["plan_id"], "apt-simulation-key-0001"
+        )
+        simulation_id = simulation["simulation_id"]
+        assert simulation["simulation_mode"] == "mock"
+        assert simulation["executor_mode"] == "apt_simulation"
+        assert simulation["execution_enabled"] is False
+
+        claimed = _claim(client, token)
+        assert claimed.status_code == 200, claimed.text
+        job = claimed.json()["job"]
+        assert job["executor_mode"] == "apt_simulation"
+        assert job["execution_enabled"] is False
+        assert job["request"]["executor_mode"] == "apt_simulation"
+
+        submitted = client.post(
+            f"/api/v1/executor/jobs/{simulation_id}/simulation-result",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": enrollment["machine_id"],
+                "plan_digest": job["plan_digest"],
+                "executor_mode": "apt_simulation",
+                "result_status": "passed",
+                "transaction": [{
+                    "package": "openssl",
+                    "action": "upgrade",
+                    "current_version": "3.0.14-1",
+                    "target_version": "3.0.16-1",
+                }],
+            },
+        )
+        assert submitted.status_code == 200, submitted.text
+        assert submitted.json()["status"] == "passed"
+        assert submitted.json()["result"]["mode"] == "apt_simulation"
+        assert "no package was downloaded" in submitted.json()["result"]["note"]
+
+        approval = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
+            headers=_admin_headers(),
+            json={"idempotency_key": "apt-simulation-approval-0001"},
+        )
+        assert approval.status_code == 409
+        assert "disabled outside mock mode" in approval.json()["detail"]
+
+        detail = client.get(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}",
+            headers=_admin_headers(),
+        )
+        assert detail.status_code == 200
+        assert detail.json()["executor_mode"] == "apt_simulation"
+        assert detail.json()["execution_enabled"] is False
+
+
+def test_apt_simulation_worker_blocked_result_can_be_persisted_without_transaction(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        simulation = _queue_simulation(
+            client, plan["plan_id"], "apt-simulation-blocked-0001"
+        )
+        simulation_id = simulation["simulation_id"]
+        claimed = _claim(client, token)
+        assert claimed.status_code == 200
+        job = claimed.json()["job"]
+
+        submitted = client.post(
+            f"/api/v1/executor/jobs/{simulation_id}/simulation-result",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": enrollment["machine_id"],
+                "plan_digest": job["plan_digest"],
+                "executor_mode": "apt_simulation",
+                "result_status": "blocked",
+                "blocked_reasons": ["APT package lists are stale"],
+                "transaction": [],
+            },
+        )
+        assert submitted.status_code == 200, submitted.text
+        assert submitted.json()["status"] == "blocked"
+        assert submitted.json()["result"]["transaction"] == []
+        assert submitted.json()["result"]["blocked_reasons"] == [
+            "APT package lists are stale",
+            "requested package openssl is missing from the simulation transaction",
+        ]
