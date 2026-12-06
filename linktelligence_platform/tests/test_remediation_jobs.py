@@ -21,9 +21,6 @@ from linktelligence_platform.storage import (
 
 
 ADMIN_KEY = "phase1-admin-test-key"
-ASSET_KEY_PLACEHOLDER = "machine:phase1-remediation-executor"
-
-
 def _prepare_plan(tmp_path, monkeypatch):
     db = tmp_path / "remediation-jobs.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))

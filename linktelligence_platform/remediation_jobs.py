@@ -324,7 +324,13 @@ def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, A
     checked_time = _parse_time(checked_at)
     if checked_time is None:
         raise RemediationJobError(409, "APT metadata timestamp is invalid")
-    max_age = int(os.getenv("REMEDIATION_APT_MAX_AGE_SECONDS", str(DEFAULT_APT_MAX_AGE_SECONDS)))
+    try:
+        max_age = int(os.getenv(
+            "REMEDIATION_APT_MAX_AGE_SECONDS", str(DEFAULT_APT_MAX_AGE_SECONDS)
+        ))
+    except ValueError:
+        raise RemediationJobError(503, "REMEDIATION_APT_MAX_AGE_SECONDS is invalid")
+    max_age = max(60, min(max_age, 7 * 86400))
     age_seconds = (_now() - checked_time).total_seconds()
     if age_seconds < -60 or age_seconds > max_age:
         raise RemediationJobError(409, "APT metadata is stale; refresh inventory and create a fresh plan")
@@ -645,6 +651,7 @@ def submit_simulation_result(
                 actor_type="system",
                 actor_id="remediation_jobs",
             )
+            conn.commit()
             raise RemediationJobError(409, "Simulation job has expired")
 
         if payload.get("plan_digest") != row["plan_digest"]:
@@ -824,6 +831,7 @@ def approve_simulation(
                 actor_type="system",
                 actor_id="remediation_jobs",
             )
+            conn.commit()
             raise RemediationJobError(409, "Simulation has expired; request a new simulation")
 
         plan_row = conn.execute(
