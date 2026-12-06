@@ -16,8 +16,9 @@ Restart=on-failure
 RestartSec=10s
 UMask=0077
 
-# The worker needs root-readable package metadata but has no write paths and no
-# Linux capabilities. apt-get is only invoked with -s by the worker implementation.
+# The worker needs root-readable package metadata. Host filesystems stay read-only;
+# only its isolated PrivateTmp is writable. No Linux capabilities are granted.
+# apt-get is only invoked with -s by the worker implementation.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

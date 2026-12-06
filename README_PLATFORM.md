@@ -193,14 +193,14 @@ The scanner defaults to TCP connect/service detection and a capped top-port set;
 
 ## Remediation Planner and Executor status
 
-The current Remediation Planner is **draft-only**. It stores advisory plans after checking
-Grype fixed-version evidence against identity-verified host APT metadata. Creating or
-reading a plan does not run package-manager commands; `execution_enabled` remains
-`false`. A future Executor is design-only and is not shipped or enabled.
+The Remediation Planner remains **draft-only**. It stores advisory plans after checking
+Grype fixed-version evidence against identity-verified host APT metadata. Phase 1 adds a
+mock control-plane workflow; Phase 2 adds a native Debian 13 amd64 worker that performs
+APT simulation only. Both remain disabled by default, and `execution_enabled` remains
+`false`. No package installation executor is implemented.
 
 See [Remediation Executor design proposal](docs/REMEDIATION_EXECUTOR_DESIGN.md) for the
-proposed host-side worker, APT simulation, approval binding, fail-closed policy, audit
-trail and phased release gates.
+security architecture, approval binding, audit trail and phased release gates.
 
 ### Phase 1: mock-only job workflow
 
@@ -244,10 +244,10 @@ host token):
 |---|---|---|
 | POST | `/api/v1/platform/remediation/executors/enrollments` | Enroll a host in mock mode; token is returned once |
 | POST | `/api/v1/platform/remediation/executors/enrollments/{executor_id}/revoke` | Revoke a host token |
-| POST | `/api/v1/platform/remediation/plans/{plan_id}/simulate` | Queue an eligible, fresh plan for mock simulation |
+| POST | `/api/v1/platform/remediation/plans/{plan_id}/simulate` | Queue an eligible, fresh plan for mock or APT simulation, depending on server mode |
 | GET | `/api/v1/platform/remediation/simulations/{simulation_id}` | Read simulation state |
 | POST | `/api/v1/executor/jobs/claim` | Claim a job for the enrolled host |
-| POST | `/api/v1/executor/jobs/{simulation_id}/simulation-result` | Submit a synthetic simulation result |
+| POST | `/api/v1/executor/jobs/{simulation_id}/simulation-result` | Submit a synthetic or native APT simulation result |
 | POST | `/api/v1/platform/remediation/simulations/{simulation_id}/approve` | Record mock-only approval |
 | GET | `/api/v1/platform/remediation/executions/{execution_id}` | Read the permanently disabled execution record |
 | GET | `/api/v1/platform/remediation/audit` | Read append-only remediation audit events |
@@ -304,9 +304,10 @@ credential is not forwarded to a different endpoint.
 
 The systemd unit is
 `systemd/linktelligence-remediation-executor.service`. It runs as root to read host
-package metadata accurately, but has no Linux capabilities, no writable filesystem paths,
-a private `/tmp`, and `NoNewPrivileges=yes`. Its worker implementation has no package
-installation command. Review the unit and worker source before installing it.
+package metadata accurately, has no Linux capabilities, makes the host filesystem
+read-only, isolates a private writable `/tmp`, and sets `NoNewPrivileges=yes`. Its
+worker implementation has no package installation command. Review the unit and worker
+source before installing it.
 
 ### Install files (do not start the service yet)
 
