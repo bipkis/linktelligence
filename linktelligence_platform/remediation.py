@@ -158,6 +158,9 @@ def _advisory_assessment(
     family = _architecture_family(architecture)
 
     if advisory.get("kind") == "exclusive_architecture_scope":
+        package_name = package.strip().lower()
+        if not package_name.startswith(("linux-image", "linux-kernel", "linux-source", "kernel")):
+            return None
         if family is None:
             return None
         affected = set(advisory.get("affected_architecture_families") or [])
@@ -500,6 +503,7 @@ def create_draft_plan(asset_key: str, finding_keys: list[str]) -> dict[str, Any]
         plan_id = str(uuid.uuid4())
         plan = {
             "plan_id": plan_id,
+            "planner_version": 2,
             "status": "draft",
             "created_at": now,
             "updated_at": now,

@@ -506,6 +506,7 @@ function renderRemediationPlans(items){
      '<p class="muted">'+esc(a.reason||"")+'</p>'+
      (a.apt_candidate_version?'<p class="muted">APT Candidate: '+esc(a.apt_candidate_version)+'</p>':'')+
      (a.upstream_fixed_version?'<p class="muted">Upstream fixed: '+esc(a.upstream_fixed_version)+'</p>':'')+
+     (a.fixed_version_other_release?'<p class="muted">Fixed package version in another release: '+esc(a.fixed_version_other_release)+'</p>':'')+
      (links?'<small>'+links+(a.reviewed_at?' · Проверено: '+esc(a.reviewed_at):'')+'</small>':'')+
      '</div>';
    }).join("");
@@ -518,8 +519,8 @@ function renderRemediationPlans(items){
     '<div class="remediation-items">'+vulnerabilityHtml+'</div></div>';
   }).join("");
   return '<article class="remediation-plan"><h3>'+esc(asset.hostname||asset.primary_ip||asset.asset_key||"Актив")+
-   ' · '+esc(plan.status)+'</h3><div class="muted">'+esc(asset.os_name||"OS неизвестна")+
-   ' '+esc(asset.os_version||"")+' · '+esc(asset.architecture||"")+' · '+fmtDate(plan.created_at)+'</div>'+
+   ' · '+esc(plan.status)+'</h3><div class="muted">'+esc(plan.planner_version?'Planner v'+plan.planner_version:'План старого формата — создайте новый для обновлённой оценки')+
+   ' · '+esc(asset.os_name||"OS неизвестна")+' '+esc(asset.os_version||"")+' · '+esc(asset.architecture||"")+' · '+fmtDate(plan.created_at)+'</div>'+
    '<p>Находок: '+Number(summary.selected_findings||0)+' · Пакетов: '+Number(summary.packages||0)+
    ' · APT-кандидатов: '+Number(summary.apt_upgrade_candidates||0)+
    ' · Исправление ожидается: '+Number(summary.vendor_fix_pending||0)+

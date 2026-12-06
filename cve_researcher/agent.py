@@ -48,7 +48,7 @@ def _read_os_release(root: str = "/") -> dict[str, str]:
 def _os_release(root: str = "/") -> tuple[str, str]:
     values = _read_os_release(root)
     return (
-        values.get("PRETTY_NAME") or values.get("NAME", platform.system()),
+        values.get("NAME", platform.system()),
         values.get("VERSION_ID", "unknown"),
     )
 
