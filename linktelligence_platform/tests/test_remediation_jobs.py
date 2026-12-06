@@ -1,0 +1,334 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gnn_prototype"))
+import server  # noqa: E402
+
+from linktelligence_platform.remediation import create_draft_plan
+from linktelligence_platform.storage import (
+    _connect,
+    list_findings_page,
+    record_agent_report,
+    utc_now,
+)
+
+
+ADMIN_KEY = "phase1-admin-test-key"
+ASSET_KEY_PLACEHOLDER = "machine:phase1-remediation-executor"
+
+
+def _prepare_plan(tmp_path, monkeypatch):
+    db = tmp_path / "remediation-jobs.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", ADMIN_KEY)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "mock")
+
+    asset_key = record_agent_report("phase1-executor-report", {
+        "hostname": "executor-test-host",
+        "machine_id": "phase1-machine-id-01",
+        "ip_addresses": ["192.0.2.90"],
+        "os_name": "Debian GNU/Linux",
+        "os_version": "13",
+        "os_id": "debian",
+        "os_codename": "trixie",
+        "architecture": "amd64",
+        "apt_policy": {
+            "status": "checked",
+            "source": "apt-cache",
+            "checked_at": utc_now(),
+            "architecture": "amd64",
+            "packages": {
+                "openssl": {
+                    "installed_version": "3.0.14-1",
+                    "candidate_version": "3.0.16-1",
+                    "status": "candidate_available",
+                }
+            },
+        },
+        "findings": [{
+            "vulnerability_id": "CVE-2025-1111",
+            "severity": "Critical",
+            "package": "openssl",
+            "package_type": "deb",
+            "purl": "pkg:deb/debian/openssl@3.0.14-1?arch=amd64",
+            "installed_version": "3.0.14-1",
+            "fixed_versions": ["3.0.15-1"],
+            "fix_state": "fixed",
+        }],
+    })
+    findings, total = list_findings_page(
+        asset_key=asset_key,
+        source="grype",
+        status="open",
+        limit=10,
+    )
+    assert total == 1
+    plan = create_draft_plan(asset_key, [findings[0]["finding_key"]])
+    assert plan["items"][0]["proposed_operation"] == "apt_package_upgrade"
+    return db, asset_key, plan
+
+
+def _admin_headers():
+    return {"X-API-Key": ADMIN_KEY}
+
+
+def _enroll(client: TestClient, asset_key: str) -> dict:
+    response = client.post(
+        "/api/v1/platform/remediation/executors/enrollments",
+        headers=_admin_headers(),
+        json={"asset_key": asset_key},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _queue_simulation(client: TestClient, plan_id: str, key: str = "simulation-key-0001") -> dict:
+    response = client.post(
+        f"/api/v1/platform/remediation/plans/{plan_id}/simulate",
+        headers=_admin_headers(),
+        json={"idempotency_key": key},
+    )
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+def _claim(client: TestClient, token: str, machine_id: str = "phase1-machine-id-01"):
+    return client.post(
+        "/api/v1/executor/jobs/claim",
+        headers={"X-Executor-Token": token},
+        json={"machine_id": machine_id},
+    )
+
+
+def test_mock_executor_workflow_is_host_bound_idempotent_and_non_executable(
+    tmp_path, monkeypatch
+):
+    db, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    with TestClient(server.app) as client:
+        # Admin and executor credentials are separate trust domains.
+        assert client.post(
+            "/api/v1/platform/remediation/executors/enrollments",
+            json={"asset_key": asset_key},
+        ).status_code == 401
+
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        executor_id = enrollment["executor_id"]
+        assert enrollment["machine_id"] == "phase1-machine-id-01"
+        assert "token_sha256" not in enrollment
+
+        assert _claim(client, ADMIN_KEY).status_code == 401
+        assert client.get(
+            "/api/v1/platform/remediation/plans",
+            headers={"X-Executor-Token": token},
+        ).status_code == 401
+
+        simulation = _queue_simulation(client, plan["plan_id"])
+        simulation_id = simulation["simulation_id"]
+        assert simulation["simulation_mode"] == "mock"
+        assert simulation["status"] == "queued"
+        assert simulation["execution_enabled"] is False
+
+        replay = _queue_simulation(client, plan["plan_id"])
+        assert replay["simulation_id"] == simulation_id
+
+        wrong_host = _claim(client, token, machine_id="some-other-machine")
+        assert wrong_host.status_code == 403
+
+        claimed = _claim(client, token)
+        assert claimed.status_code == 200, claimed.text
+        job = claimed.json()["job"]
+        assert job["simulation_id"] == simulation_id
+        assert job["asset_key"] == asset_key
+        assert job["status"] == "running"
+        assert job["request"]["packages"] == [{
+            "package": "openssl",
+            "installed_version": "3.0.14-1",
+            "target_version": "3.0.16-1",
+            "finding_keys": plan["items"][0]["finding_keys"],
+        }]
+
+        result = client.post(
+            f"/api/v1/executor/jobs/{simulation_id}/simulation-result",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": "phase1-machine-id-01",
+                "plan_digest": job["plan_digest"],
+                "transaction": [{
+                    "package": "openssl",
+                    "action": "upgrade",
+                    "current_version": "3.0.14-1",
+                    "target_version": "3.0.16-1",
+                }],
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["status"] == "passed"
+        assert result.json()["result"]["mode"] == "mock"
+        assert "no APT or DPKG command was executed" in result.json()["result"]["note"]
+
+        approval = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
+            headers=_admin_headers(),
+            json={"idempotency_key": "approval-key-0001"},
+        )
+        assert approval.status_code == 201, approval.text
+        approved = approval.json()
+        assert approved["approval"]["decision"] == "approved"
+        assert approved["approval"]["approval_scope"] == "mock_only"
+        assert approved["approval"]["actor_id"] == "admin_api_key"
+        assert approved["execution"]["status"] == "not_enabled"
+        assert approved["execution"]["execution_enabled"] is False
+        assert approved["execution_enabled"] is False
+
+        execution_id = approved["execution"]["execution_id"]
+        detail = client.get(
+            f"/api/v1/platform/remediation/executions/{execution_id}",
+            headers=_admin_headers(),
+        )
+        assert detail.status_code == 200
+        assert detail.json()["execution"]["status"] == "not_enabled"
+        assert detail.json()["execution_enabled"] is False
+
+        audit = client.get(
+            "/api/v1/platform/remediation/audit",
+            headers=_admin_headers(),
+            params={"asset_key": asset_key},
+        )
+        assert audit.status_code == 200
+        event_types = {item["event_type"] for item in audit.json()["items"]}
+        assert {
+            "executor.enrolled",
+            "remediation.simulation.queued",
+            "remediation.simulation.claimed",
+            "remediation.simulation.passed",
+            "remediation.approval.mock_created",
+            "remediation.execution.disabled",
+        }.issubset(event_types)
+
+        revoke = client.post(
+            f"/api/v1/platform/remediation/executors/enrollments/{executor_id}/revoke",
+            headers=_admin_headers(),
+        )
+        assert revoke.status_code == 200
+        assert revoke.json()["status"] == "revoked"
+        assert _claim(client, token).status_code == 401
+
+    with _connect() as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM remediation_simulations WHERE plan_id=?",
+            (plan["plan_id"],),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM remediation_executions WHERE status='not_enabled' "
+            "AND execution_enabled=0"
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version=1"
+        ).fetchone()[0] == 1
+
+
+def test_mock_executor_blocks_removals_and_cannot_approve_blocked_simulation(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        token = enrollment["token"]
+        simulation = _queue_simulation(client, plan["plan_id"], "simulation-key-unsafe")
+        simulation_id = simulation["simulation_id"]
+        claimed = _claim(client, token)
+        assert claimed.status_code == 200
+        job = claimed.json()["job"]
+
+        result = client.post(
+            f"/api/v1/executor/jobs/{simulation_id}/simulation-result",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": enrollment["machine_id"],
+                "plan_digest": job["plan_digest"],
+                "transaction": [
+                    {
+                        "package": "openssl",
+                        "action": "upgrade",
+                        "current_version": "3.0.14-1",
+                        "target_version": "3.0.16-1",
+                    },
+                    {
+                        "package": "unrelated-package",
+                        "action": "remove",
+                        "current_version": "1.0-1",
+                        "target_version": "",
+                    },
+                ],
+            },
+        )
+        assert result.status_code == 200, result.text
+        data = result.json()
+        assert data["status"] == "blocked"
+        assert any("not allowed" in value for value in data["result"]["blocked_reasons"])
+
+        approve = client.post(
+            f"/api/v1/platform/remediation/simulations/{simulation_id}/approve",
+            headers=_admin_headers(),
+            json={"idempotency_key": "approval-key-unsafe"},
+        )
+        assert approve.status_code == 409
+
+
+def test_mock_simulation_rejects_stale_apt_policy_snapshot(tmp_path, monkeypatch):
+    db, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT metadata_json FROM assets WHERE asset_key=?", (asset_key,)
+        ).fetchone()
+        metadata = json.loads(row["metadata_json"])
+        metadata["apt_policy"]["packages"]["openssl"]["candidate_version"] = "3.0.17-1"
+        metadata["apt_policy"]["checked_at"] = utc_now()
+        conn.execute(
+            "UPDATE assets SET metadata_json=? WHERE asset_key=?",
+            (json.dumps(metadata), asset_key),
+        )
+        conn.commit()
+
+    with TestClient(server.app) as client:
+        _enroll(client, asset_key)
+        response = client.post(
+            f"/api/v1/platform/remediation/plans/{plan['plan_id']}/simulate",
+            headers=_admin_headers(),
+            json={"idempotency_key": "simulation-key-stale"},
+        )
+        assert response.status_code == 409
+        assert "APT metadata changed" in response.json()["detail"]
+
+
+def test_remediation_audit_events_are_append_only(tmp_path, monkeypatch):
+    db, asset_key, _ = _prepare_plan(tmp_path, monkeypatch)
+    with TestClient(server.app) as client:
+        _enroll(client, asset_key)
+
+    with _connect() as conn:
+        event = conn.execute(
+            "SELECT event_id FROM remediation_audit_events LIMIT 1"
+        ).fetchone()
+        assert event is not None
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute(
+                "UPDATE remediation_audit_events SET actor_id='tampered' WHERE event_id=?",
+                (event["event_id"],),
+            )
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute(
+                "DELETE FROM remediation_audit_events WHERE event_id=?",
+                (event["event_id"],),
+            )
+        conn.rollback()
