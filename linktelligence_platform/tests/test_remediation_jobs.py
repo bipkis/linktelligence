@@ -21,7 +21,14 @@ from linktelligence_platform.storage import (
 
 
 ADMIN_KEY = "phase1-admin-test-key"
-def _prepare_plan(tmp_path, monkeypatch):
+def _prepare_plan(
+    tmp_path,
+    monkeypatch,
+    *,
+    host_architecture="amd64",
+    apt_architecture="amd64",
+    purl_architecture="amd64",
+):
     db = tmp_path / "remediation-jobs.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
     monkeypatch.setenv("CVE_DB_PATH", str(db))
@@ -36,12 +43,12 @@ def _prepare_plan(tmp_path, monkeypatch):
         "os_version": "13",
         "os_id": "debian",
         "os_codename": "trixie",
-        "architecture": "amd64",
+        "architecture": host_architecture,
         "apt_policy": {
             "status": "checked",
             "source": "apt-cache",
             "checked_at": utc_now(),
-            "architecture": "amd64",
+            "architecture": apt_architecture,
             "packages": {
                 "openssl": {
                     "installed_version": "3.0.14-1",
@@ -55,7 +62,7 @@ def _prepare_plan(tmp_path, monkeypatch):
             "severity": "Critical",
             "package": "openssl",
             "package_type": "deb",
-            "purl": "pkg:deb/debian/openssl@3.0.14-1?arch=amd64",
+            "purl": f"pkg:deb/debian/openssl@3.0.14-1?arch={purl_architecture}",
             "installed_version": "3.0.14-1",
             "fixed_versions": ["3.0.15-1"],
             "fix_state": "fixed",
@@ -103,6 +110,31 @@ def _claim(client: TestClient, token: str, machine_id: str = "phase1-machine-id-
         headers={"X-Executor-Token": token},
         json={"machine_id": machine_id},
     )
+
+
+def test_native_arm64_executor_accepts_legacy_aarch64_asset_architecture(
+    tmp_path, monkeypatch
+):
+    _, asset_key, plan = _prepare_plan(
+        tmp_path,
+        monkeypatch,
+        host_architecture="aarch64",
+        apt_architecture="arm64",
+        purl_architecture="arm64",
+    )
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+
+    with TestClient(server.app) as client:
+        enrollment = _enroll(client, asset_key)
+        assert enrollment["status"] == "active"
+
+        # Queueing validates the plan, APT architecture and Grype PURL again.
+        simulation = _queue_simulation(
+            client, plan["plan_id"], "arm64-simulation-key-0001"
+        )
+        assert simulation["executor_mode"] == "apt_simulation"
+        assert simulation["execution_enabled"] is False
+        assert simulation["status"] == "queued"
 
 
 def test_mock_executor_workflow_is_host_bound_idempotent_and_non_executable(
