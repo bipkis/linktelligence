@@ -405,3 +405,61 @@ else:
     result = simulator.simulate(_request(), MACHINE_ID)
     assert result.result_status == "passed"
     assert result.transaction[0]["package"] == "openssl"
+
+def test_host_executor_rejects_unsupported_host_before_claiming(tmp_path):
+    simulator, _, machine_id_path = _fake_host(tmp_path)
+    simulator.os_release_path.write_text(
+        'ID=debian\\nVERSION_ID="12"\\nVERSION_CODENAME=bookworm\\n',
+        encoding="utf-8",
+    )
+
+    class FakeAPI:
+        claim_called = False
+
+        def claim(self, machine_id):
+            self.claim_called = True
+            return None
+
+    api = FakeAPI()
+    worker = HostExecutor(
+        ExecutorConfig(
+            server_url="http://127.0.0.1:8000",
+            token="x" * 43,
+        ),
+        simulator=simulator,
+        api=api,
+        machine_id_path=machine_id_path,
+    )
+    with pytest.raises(ExecutorBlocked, match="Debian 13 only"):
+        worker.run_once()
+    assert api.claim_called is False
+
+
+def test_parser_caps_transaction_entries(tmp_path):
+    simulator, _, _ = _fake_host(tmp_path)
+    output = "".join(
+        f"Inst pkg{index} [1.0-1] (2.0-1 Debian:testing [amd64])\\n"
+        for index in range(101)
+    )
+    transaction, reasons = parse_apt_simulation(
+        output,
+        architecture="amd64",
+        dpkg=simulator.paths.dpkg,
+    )
+    assert len(transaction) == 100
+    assert any("100-entry simulation limit" in reason for reason in reasons)
+
+
+def test_executor_rejects_command_timeout_beyond_job_ttl_budget(tmp_path):
+    config_path = tmp_path / "executor.json"
+    config_path.write_text(
+        json.dumps({
+            "server_url": "https://linktelligence.example",
+            "token": "x" * 43,
+            "command_timeout_seconds": 901,
+        }),
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    with pytest.raises(ExecutorError, match="between 10 and 900"):
+        load_config(config_path)
