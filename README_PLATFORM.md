@@ -204,13 +204,13 @@ security architecture, approval binding, audit trail and release gates.
 
 ### Simulation approval versus execution authorization
 
-Native \`apt_simulation\` results can be approved or rejected only after the API revalidates
+Native `apt_simulation` results can be approved or rejected only after the API revalidates
 the plan digest, current findings, asset machine identity, APT candidate evidence,
 active Executor enrollment and normalized transaction digest. That decision is immutable
 and scoped to the simulation. It does not by itself start package installation.
 
 A separate authenticated administrator request to
-\`POST /api/v1/platform/remediation/approvals/{approval_id}/execution-jobs\` creates the
+`POST /api/v1/platform/remediation/approvals/{approval_id}/execution-jobs` creates the
 immutable execution authorization and queued job. This is the explicit second action before
 a host can claim an executable job. Its actor and comment are audited. Review the complete
 requested and dependency transaction, exact versions, target host and maintainer-script
@@ -222,44 +222,47 @@ The job lifecycle is host-bound and auditable:
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | \`/api/v1/platform/remediation/approvals/{approval_id}/execution-jobs\` | Create the separately authorized execution job |
-| GET | \`/api/v1/platform/remediation/execution-jobs\` | List jobs, optionally filtered by asset |
-| GET | \`/api/v1/platform/remediation/execution-jobs/{execution_id}\` | Read a job |
-| POST | \`/api/v1/platform/remediation/execution-jobs/{execution_id}/cancel\` | Cancel a queued job only |
-| POST | \`/api/v1/platform/remediation/execution-jobs/{execution_id}/reconcile\` | Admin resolves an interrupted job as succeeded or failed |
-| POST | \`/api/v1/executor/execution-jobs/claim\` | Host-scoped claim; executable claims request \`execution_requested=true\` |
-| POST | \`/api/v1/executor/execution-jobs/{execution_id}/heartbeat\` | Renew the active claim lease |
-| POST | \`/api/v1/executor/execution-jobs/{execution_id}/phase\` | Advance preflight, running and verifying phases |
-| POST | \`/api/v1/executor/execution-jobs/{execution_id}/result\` | Submit bounded package and DPKG verification evidence |
+| POST | `/api/v1/platform/remediation/approvals/{approval_id}/execution-jobs` | Create the separately authorized execution job |
+| GET | `/api/v1/platform/remediation/execution-jobs` | List jobs, optionally filtered by asset |
+| GET | `/api/v1/platform/remediation/execution-jobs/{execution_id}` | Read a job |
+| POST | `/api/v1/platform/remediation/execution-jobs/{execution_id}/cancel` | Cancel a queued job only |
+| POST | `/api/v1/platform/remediation/execution-jobs/{execution_id}/reconcile` | Admin resolves an interrupted job as succeeded or failed |
+| POST | `/api/v1/executor/execution-jobs/claim` | Host-scoped claim; executable claims request `execution_requested=true` |
+| POST | `/api/v1/executor/execution-jobs/{execution_id}/heartbeat` | Renew the active claim lease |
+| POST | `/api/v1/executor/execution-jobs/{execution_id}/phase` | Advance preflight, running and verifying phases |
+| POST | `/api/v1/executor/execution-jobs/{execution_id}/result` | Submit bounded package and DPKG verification evidence |
 
-The executor state sequence is \`queued → claimed → preflight → running → verifying\`.
-A successful result is accepted only from \`verifying\`, must match the approved transaction
+The executor state sequence is `queued → claimed → preflight → running → verifying`.
+A successful result is accepted only from `verifying`, must match the approved transaction
 digest, must report every approved package at its exact target version, and must include
-APT exit code 0 plus a clean \`dpkg --audit\`. A stale simulation requires a new review.
+APT exit code 0 plus a clean `dpkg --audit`. A stale simulation requires a new review.
 A lease or job TTL expiring during execution moves the job to
-\`interrupted_needs_reconciliation\`; it is never automatically requeued or retried.
+`interrupted_needs_reconciliation`; it is never automatically requeued or retried.
 The worker does not kill APT/DPKG to meet a network or heartbeat timeout.
 
 ### Independent installation gates
 
 The API/control-plane and package-installation flags are separate:
 
-\`\`\`dotenv
+```dotenv
 REMEDIATION_EXECUTOR_MODE=apt_simulation
 REMEDIATION_EXECUTION_MODE=control_plane
 REMEDIATION_APT_INSTALL_ENABLED=false
-\`\`\`
+```
 
-\`REMEDIATION_EXECUTION_MODE=control_plane\` enables job queueing, control-plane claims and
+`REMEDIATION_EXECUTION_MODE=control_plane` enables job queueing, control-plane claims and
 lease management. It does not authorize an executable claim. Setting
-\`REMEDIATION_APT_INSTALL_ENABLED=true\` is the independent server-side opt-in required
-before the API will accept \`execution_requested=true\`. Keep it false outside a disposable
-Debian 13 amd64/arm64 test environment.
+`REMEDIATION_APT_INSTALL_ENABLED=true` is the independent server-side opt-in required
+before the API will accept `execution_requested=true`. The API service receives
+`REMEDIATION_EXECUTION_MODE`, `REMEDIATION_EXECUTION_LEASE_SECONDS` and
+`REMEDIATION_APT_INSTALL_ENABLED` from `.env`; recreate the API container after changing
+them. Keep the installation flag false outside a disposable Debian 13 amd64/arm64 test
+environment.
 
 The native host credential file has a second, independent local opt-in. The default is
 false, and the ordinary simulation worker ignores it:
 
-\`\`\`json
+```json
 {
   "server_url": "https://linktelligence.example.internal",
   "token": "ONE_TIME_HOST_ENROLLMENT_TOKEN",
@@ -269,20 +272,20 @@ false, and the ordinary simulation worker ignores it:
   "apt_list_max_age_seconds": 2592000,
   "allow_package_installation": false
 }
-\`\`\`
+```
 
 The execution-only worker refuses to start unless this field is the JSON boolean
-\`true\`. The file must remain root-owned with mode \`0600\`. It also requires a valid
+`true`. The file must remain root-owned with mode `0600`. It also requires a valid
 host-scoped executor token and HTTPS for non-loopback API URLs.
 
 **Do not enable both gates or run the execution-only worker on the main Linktelligence
 host.** The current systemd unit
-\`systemd/linktelligence-remediation-executor.service\` remains simulation-only and keeps
+`systemd/linktelligence-remediation-executor.service` remains simulation-only and keeps
 the host filesystem read-only. It is not suitable for package installation and must not
 be repurposed for this worker. No install-capable systemd unit is provided in this stage;
 first validate the code on a disposable Debian VM, including interrupted DPKG, lock
 contention and reconciliation. The worker can be invoked separately with
-\`python -m cve_researcher.host_executor --execution-only\` only after both opt-ins and the
+`python -m cve_researcher.host_executor --execution-only` only after both opt-ins and the
 test-host safeguards have been deliberately configured.
 
 ### Phase 1: mock-only job workflow

@@ -1179,6 +1179,10 @@ def advance_execution_job(
         _assert_active_lease_locked(conn, row, now)
 
         previous = _EXECUTOR_PHASE_PREVIOUS[phase]
+        if row["status"] != previous:
+            raise ExecutionJobError(
+                409, f"Execution phase out of order: expected {previous}, found {row['status']}"
+            )
         if phase == "running":
             try:
                 authorization = conn.execute(
@@ -1210,9 +1214,13 @@ def advance_execution_job(
                     or approval["approval_scope"] != "simulation_only"
                     or approval["plan_digest"] != row["plan_digest"]
                     or approval["transaction_digest"] != row["transaction_digest"]
+                    or approval["simulation_id"] != row["simulation_id"]
                     or approval_expiry is None or approval_expiry <= now
                     or simulation["status"] != "passed"
                     or simulation["executor_mode"] != APT_SIMULATION_MODE
+                    or simulation["plan_id"] != row["plan_id"]
+                    or simulation["asset_key"] != row["asset_key"]
+                    or simulation["executor_id"] != row["executor_id"]
                     or simulation["plan_digest"] != row["plan_digest"]
                     or simulation["transaction_digest"] != row["transaction_digest"]
                     or simulation_expiry is None or simulation_expiry <= now
@@ -1231,10 +1239,6 @@ def advance_execution_job(
                 raise ExecutionJobError(
                     409, f"Execution authorization became stale before APT start: {reason}"
                 ) from exc
-        if row["status"] != previous:
-            raise ExecutionJobError(
-                409, f"Execution phase out of order: expected {previous}, found {row['status']}"
-            )
         now_text = now.isoformat()
         next_lease = (now + timedelta(seconds=_execution_lease_seconds())).isoformat()
         started_at = now_text if phase == "running" and not row["started_at"] else row["started_at"]

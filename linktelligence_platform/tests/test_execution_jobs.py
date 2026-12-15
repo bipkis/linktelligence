@@ -376,15 +376,15 @@ def test_interrupted_execution_requires_explicit_reconciliation(tmp_path, monkey
 def test_database_allows_prestart_expiry_but_rejects_claimed_cancellation(
     tmp_path, monkeypatch
 ):
-    _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
+    _, _, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
     job = create_execution_job(
         approval["approval_id"],
         "execution-db-transition-guard-0001",
         "execution-test-admin",
     )
-    enrollment = authenticate_executor(
-        _prepare_native_decision(tmp_path, monkeypatch, return_executor_token=True)[4]
-    )
+    enrollment = authenticate_executor(token)
     assert enrollment is not None
 
     with pytest.raises(sqlite3.IntegrityError, match="invalid execution job state transition"):
@@ -635,7 +635,7 @@ def test_execution_claim_lease_expiry_before_package_start_expires_safely(tmp_pa
         )
         conn.commit()
 
-    with pytest.raises(ExecutionJobError, match="lease expired"):
+    with pytest.raises(ExecutionJobError, match="expired before package changes began"):
         heartbeat_execution_job(
             enrollment,
             job["execution_id"],
