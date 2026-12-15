@@ -226,6 +226,8 @@ class AptInstaller:
         *,
         server_execution_enabled: bool,
         local_execution_enabled: bool,
+        phase_callback: Callable[[str], None] | None = None,
+        lease_expires_at_provider: Callable[[], Any] | None = None,
     ) -> AptInstallResult:
         """Execute only after dual opt-in and exact preflight transaction matching."""
         if server_execution_enabled is not True or local_execution_enabled is not True:
@@ -287,6 +289,11 @@ class AptInstaller:
             if architecture not in {"amd64", "arm64"}:
                 raise ExecutorBlocked("Package execution supports Debian amd64 and arm64 only")
 
+            # The API must acknowledge preflight before any further work. A lost
+            # lease or revoked credential therefore stops the job before APT changes state.
+            if phase_callback is not None:
+                phase_callback("preflight")
+
             # Re-run the exact original selection. APT's complete dependency transaction
             # must remain byte-for-byte equivalent at the canonical JSON level.
             preflight = self.simulator.simulate(
@@ -314,7 +321,12 @@ class AptInstaller:
             # expire. Re-check immediately before starting the package-changing process.
             now = datetime.now(timezone.utc)
             expires_at = _parse_aware_datetime(job.get("expires_at"))
-            lease_expires_at = _parse_aware_datetime(job.get("lease_expires_at"))
+            latest_lease = (
+                lease_expires_at_provider()
+                if lease_expires_at_provider is not None
+                else job.get("lease_expires_at")
+            )
+            lease_expires_at = _parse_aware_datetime(latest_lease)
             if expires_at is None or expires_at <= now:
                 raise ExecutorBlocked("Execution authorization expired during preflight")
             if lease_expires_at is None or lease_expires_at <= now:
@@ -339,6 +351,19 @@ class AptInstaller:
             ]
             if FORBIDDEN_APT_ARGUMENTS.intersection(arguments):
                 raise ExecutorBlocked("Internal APT argument policy rejected the transaction")
+
+            # Mark the exact package-changing boundary before starting dpkg.
+            if phase_callback is not None:
+                phase_callback("running")
+            now = datetime.now(timezone.utc)
+            latest_lease = (
+                lease_expires_at_provider()
+                if lease_expires_at_provider is not None
+                else job.get("lease_expires_at")
+            )
+            lease_expires_at = _parse_aware_datetime(latest_lease)
+            if lease_expires_at is None or lease_expires_at <= now:
+                raise ExecutorBlocked("Execution claim lease expired before APT could start")
 
         except ExecutorBlocked as exc:
             return AptInstallResult(
@@ -369,6 +394,15 @@ class AptInstaller:
             )
 
         bounded_output = str(install_result.output or "")[:MAX_RESULT_OUTPUT_CHARS]
+        phase_error = ""
+        if phase_callback is not None:
+            try:
+                phase_callback("verifying")
+            except Exception as exc:
+                # APT may already have changed packages. Continue local verification,
+                # but never report success if the control plane did not accept the phase.
+                phase_error = f"Could not record verifying phase: {type(exc).__name__}"
+
         if install_result.returncode != 0:
             return AptInstallResult(
                 status="interrupted_needs_reconciliation",
@@ -378,7 +412,7 @@ class AptInstaller:
                 error_summary=(
                     "APT returned a non-zero status after the package transaction started; "
                     "inspect dpkg state before any retry"
-                ),
+                ) + (f"; {phase_error}" if phase_error else ""),
             )
 
         try:
@@ -420,6 +454,16 @@ class AptInstaller:
                     "status": "updated",
                 })
 
+            if phase_error:
+                return AptInstallResult(
+                    status="interrupted_needs_reconciliation",
+                    transaction_digest=expected_digest,
+                    packages=verified,
+                    apt_exit_code=install_result.returncode,
+                    apt_output=bounded_output,
+                    dpkg_audit="clean",
+                    error_summary=phase_error,
+                )
             return AptInstallResult(
                 status="succeeded",
                 transaction_digest=expected_digest,
