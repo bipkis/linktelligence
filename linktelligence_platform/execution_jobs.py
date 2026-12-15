@@ -1141,9 +1141,15 @@ def advance_execution_job(
     phase: str,
 ) -> dict[str, Any]:
     """Advance the Executor through preflight -> running -> verifying."""
-    _require_execution_install_enabled()
     machine_id = str(machine_id or "").strip()
     phase = str(phase or "").strip()
+    # Only the transition that starts package changes requires the install gate.
+    # Once APT is running, verifying must remain available so an operator can
+    # disable new installs without stranding an active dpkg transaction.
+    if phase == "running":
+        _require_execution_install_enabled()
+    else:
+        _require_execution_control_plane()
     try:
         normalized_claim_id = str(uuid.UUID(str(claim_id)))
     except (TypeError, ValueError, AttributeError) as exc:

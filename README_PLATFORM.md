@@ -253,9 +253,13 @@ REMEDIATION_APT_INSTALL_ENABLED=false
 ```
 
 `REMEDIATION_EXECUTION_MODE=control_plane` enables job queueing, control-plane claims and
-lease management. It does not authorize an executable claim. Setting
-`REMEDIATION_APT_INSTALL_ENABLED=true` is the independent server-side opt-in required
-before the API will accept `execution_requested=true`. The API service receives
+lease management. Keep this mode enabled while any execution job is active so heartbeat,
+verification and result submission remain available. It does not authorize an executable
+claim by itself. Setting `REMEDIATION_APT_INSTALL_ENABLED=true` is the independent
+server-side opt-in required before the API will accept `execution_requested=true`. It
+blocks new transitions into `running`; setting it back to false after a job is already
+running does not interrupt APT and does not block verification/result submission. The API
+service receives
 `REMEDIATION_EXECUTION_MODE`, `REMEDIATION_EXECUTION_LEASE_SECONDS` and
 `REMEDIATION_APT_INSTALL_ENABLED` from `.env`; recreate the API container after changing
 them. Keep the installation flag false outside a disposable Debian 13 amd64/arm64 test

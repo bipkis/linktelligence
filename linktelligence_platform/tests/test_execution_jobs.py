@@ -832,6 +832,78 @@ def test_execution_lease_expiry_from_running_requires_admin_reconciliation(
         assert reconciled.json()["job"]["result"]["reconciled_by_admin"] is True
 
 
+def test_install_gate_can_be_disabled_after_running_without_stranding_dpkg(
+    tmp_path, monkeypatch
+):
+    _, _, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-gate-disable-after-running-0001",
+        "execution-test-admin",
+    )
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+    enrollment = authenticate_executor(token)
+    assert enrollment is not None
+    claim_id = str(uuid.uuid4())
+    claim_execution_job(
+        enrollment,
+        "execution-test-machine-id",
+        claim_id,
+        "test-execution-worker/0.1",
+        execution_requested=True,
+    )
+    advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "preflight"
+    )
+
+    # Disabling the server install gate before running must prevent APT start.
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "false")
+    with pytest.raises(ExecutionJobError, match="disabled on the server"):
+        advance_execution_job(
+            enrollment,
+            job["execution_id"],
+            "execution-test-machine-id",
+            claim_id,
+            "running",
+        )
+    assert get_execution_job(job["execution_id"])["status"] == "preflight"
+
+    # Re-enable the gate and explicitly allow it to enter running.
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+    running = advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "running"
+    )
+    assert running["status"] == "running"
+
+    # Once dpkg is running, disabling new installs must not prevent verifying/result.
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "false")
+    verifying = advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "verifying"
+    )
+    assert verifying["status"] == "verifying"
+    result = submit_execution_job_result(
+        enrollment,
+        job["execution_id"],
+        {
+            "machine_id": "execution-test-machine-id",
+            "claim_id": claim_id,
+            "status": "succeeded",
+            "transaction_digest": job["transaction_digest"],
+            "packages": [{
+                "package": item["package"],
+                "expected_version": item["target_version"],
+                "observed_version": item["target_version"],
+                "status": "updated",
+            } for item in job["transaction"]],
+            "apt_exit_code": 0,
+            "dpkg_audit": "clean",
+        },
+    )
+    assert result["status"] == "succeeded"
+
+
 def test_approval_expiry_after_running_does_not_interrupt_active_dpkg_job(
     tmp_path, monkeypatch
 ):
