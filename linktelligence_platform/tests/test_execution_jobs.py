@@ -22,6 +22,7 @@ from linktelligence_platform.execution_jobs import (
     get_execution_job,
     heartbeat_execution_job,
     list_execution_jobs,
+    submit_execution_job_result,
     transition_execution_job,
 )
 from linktelligence_platform.execution_models import ExecutionPackage
