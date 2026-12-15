@@ -1033,16 +1033,15 @@ def test_execution_revalidates_approval_and_findings_before_running(
 def test_execution_job_rejects_unknown_simulation_policy(tmp_path, monkeypatch):
     _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
     with _connect() as conn:
+        row = conn.execute(
+            "SELECT request_json FROM remediation_simulations WHERE simulation_id=?",
+            (approval["simulation_id"],),
+        ).fetchone()
+        simulation_request = json.loads(row["request_json"])
+        simulation_request["policy_version"] = "phase3-unknown-policy"
         conn.execute(
             "UPDATE remediation_simulations SET request_json=? WHERE simulation_id=?",
-            (
-                json.dumps({
-                    "asset_key": "test",
-                    "machine_id": "execution-test-machine-id",
-                    "policy_version": "phase3-unknown-policy",
-                }),
-                approval["simulation_id"],
-            ),
+            (json.dumps(simulation_request), approval["simulation_id"]),
         )
         conn.commit()
 
