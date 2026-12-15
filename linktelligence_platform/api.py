@@ -10,6 +10,12 @@ from cve_researcher.api import require_admin, require_collector
 from .api_models import (
     ExecutorClaimRequest,
     ExecutorEnrollmentRequest,
+    ExecutorExecutionClaimRequest,
+    ExecutorExecutionHeartbeatRequest,
+    ExecutorExecutionPhaseRequest,
+    ExecutorExecutionResultRequest,
+    ExecutionJobCreateRequest,
+    ExecutionReconciliationRequest,
     ExecutorSimulationResultRequest,
     PlatformTopologyRequest,
     RemediationApprovalRequest,
@@ -28,6 +34,20 @@ from .storage import (
     list_findings_page,
     overview,
     save_topology,
+)
+from .execution_jobs import (
+    ExecutionJobError,
+    _execution_install_enabled,
+    _require_execution_control_plane,
+    advance_execution_job,
+    cancel_execution_job,
+    claim_execution_job,
+    create_execution_job,
+    get_execution_job,
+    heartbeat_execution_job,
+    list_execution_jobs,
+    submit_execution_job_result,
+    transition_execution_job,
 )
 from .remediation_jobs import (
     RemediationJobError,
@@ -144,7 +164,11 @@ def topology_latest() -> dict[str, Any]:
 @router.get("/assets", dependencies=[Depends(require_admin)])
 def assets(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
     items = list_assets(limit=limit)
-    return {"items": items, "count": len(items)}
+    return {
+        "items": items,
+        "count": len(items),
+        "execution_enabled": _execution_install_enabled(),
+    }
 
 
 @router.get("/assets/{asset_key}", dependencies=[Depends(require_admin)])
@@ -334,6 +358,84 @@ def remediation_execution_detail(execution_id: str) -> dict[str, Any]:
     return item
 
 
+
+
+@router.post(
+    "/remediation/approvals/{approval_id}/execution-jobs",
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_create(
+    approval_id: str,
+    payload: ExecutionJobCreateRequest,
+) -> dict[str, Any]:
+    """Queue the separately authorized host-bound APT transaction.
+
+    This request does not run APT. Execution still requires the server-side and
+    host-local installation opt-ins plus successful host preflight.
+    """
+    try:
+        _require_execution_control_plane()
+        job = create_execution_job(
+            approval_id,
+            payload.idempotency_key,
+            configured_admin_principal(),
+            payload.comment,
+        )
+        return {
+            "job": job,
+            "execution_enabled": _execution_install_enabled(),
+            "note": (
+                "The job is queued. No package command is run by this request; "
+                "the enrolled worker may execute only when both server-side and "
+                "host-local installation opt-ins are enabled and preflight passes."
+            ),
+        }
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get(
+    "/remediation/execution-jobs",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_jobs_list(
+    asset_key: str = Query(default="", max_length=255),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    items = list_execution_jobs(asset_key=asset_key, limit=limit)
+    return {
+        "items": items,
+        "count": len(items),
+        "execution_enabled": _execution_install_enabled(),
+    }
+
+
+@router.get(
+    "/remediation/execution-jobs/{execution_id}",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_detail(execution_id: str) -> dict[str, Any]:
+    item = get_execution_job(execution_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Execution job not found")
+    return {"job": item, "execution_enabled": _execution_install_enabled()}
+
+
+@router.post(
+    "/remediation/execution-jobs/{execution_id}/cancel",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_cancel(execution_id: str) -> dict[str, Any]:
+    try:
+        job = cancel_execution_job(
+            execution_id,
+            actor_id=configured_admin_principal(),
+        )
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
 @router.get("/remediation/audit", dependencies=[Depends(require_admin)])
 def remediation_audit(
     asset_key: str = Query(default="", max_length=255),
@@ -375,3 +477,115 @@ def executor_simulation_result(
         )
     except RemediationJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+
+@executor_router.post("/execution-jobs/claim")
+def executor_execution_job_claim(
+    payload: ExecutorExecutionClaimRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = claim_execution_job(
+            enrollment,
+            payload.machine_id,
+            payload.claim_id,
+            payload.worker_version,
+            execution_requested=payload.execution_requested,
+        )
+        return {
+            "job": job,
+            "execution_enabled": bool(payload.execution_requested),
+            "note": (
+                "Server-side APT execution gate accepted this claim."
+                if payload.execution_requested
+                else "Control-plane claim only; package execution was not requested."
+            ),
+        }
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/execution-jobs/{execution_id}/heartbeat")
+def executor_execution_job_heartbeat(
+    execution_id: str,
+    payload: ExecutorExecutionHeartbeatRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = heartbeat_execution_job(
+            enrollment,
+            execution_id,
+            payload.machine_id,
+            payload.claim_id,
+        )
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/execution-jobs/{execution_id}/phase")
+def executor_execution_job_phase(
+    execution_id: str,
+    payload: ExecutorExecutionPhaseRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = advance_execution_job(
+            enrollment,
+            execution_id,
+            payload.machine_id,
+            payload.claim_id,
+            payload.phase,
+        )
+        return {
+            "job": job,
+            "phase_accepted": True,
+            "execution_enabled": _execution_install_enabled(),
+        }
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/execution-jobs/{execution_id}/result")
+def executor_execution_job_result(
+    execution_id: str,
+    payload: ExecutorExecutionResultRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = submit_execution_job_result(
+            enrollment,
+            execution_id,
+            payload.model_dump(),
+        )
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post(
+    "/remediation/execution-jobs/{execution_id}/reconcile",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_reconcile(
+    execution_id: str,
+    payload: ExecutionReconciliationRequest,
+) -> dict[str, Any]:
+    try:
+        job = transition_execution_job(
+            execution_id,
+            payload.status,
+            actor_type="admin",
+            actor_id=configured_admin_principal(),
+            result={
+                "status": payload.status,
+                "reconciled_by_admin": True,
+                "comment": payload.comment,
+            },
+            reconciliation=True,
+        )
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+

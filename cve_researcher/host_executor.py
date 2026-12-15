@@ -83,6 +83,7 @@ class ExecutorConfig:
     request_timeout_seconds: float = 15.0
     command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS
     apt_list_max_age_seconds: int = DEFAULT_APT_LIST_MAX_AGE_SECONDS
+    allow_package_installation: bool = False
 
 
 @dataclass
@@ -185,6 +186,7 @@ def load_config(path: str | Path) -> ExecutorConfig:
         "request_timeout_seconds",
         "command_timeout_seconds",
         "apt_list_max_age_seconds",
+        "allow_package_installation",
     }
     unexpected = set(raw) - allowed
     if unexpected:
@@ -193,6 +195,10 @@ def load_config(path: str | Path) -> ExecutorConfig:
     token = str(raw.get("token") or "")
     if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
         raise ExecutorError("Executor token has an invalid format or length")
+    allow_package_installation = raw.get("allow_package_installation", False)
+    if not isinstance(allow_package_installation, bool):
+        raise ExecutorError("allow_package_installation must be a JSON boolean")
+
     try:
         poll_interval = float(raw.get("poll_interval_seconds", 15))
         request_timeout = float(raw.get("request_timeout_seconds", 15))
@@ -216,6 +222,7 @@ def load_config(path: str | Path) -> ExecutorConfig:
         request_timeout_seconds=request_timeout,
         command_timeout_seconds=command_timeout,
         apt_list_max_age_seconds=apt_list_age,
+        allow_package_installation=allow_package_installation,
     )
 
 def read_machine_id(path: str | Path = "/etc/machine-id") -> str:
@@ -947,6 +954,78 @@ class ExecutorAPI:
         )
 
 
+    def claim_execution(
+        self,
+        machine_id: str,
+        claim_id: str,
+        worker_version: str,
+    ) -> dict[str, Any] | None:
+        payload = self._post(
+            "/api/v1/executor/execution-jobs/claim",
+            {
+                "machine_id": machine_id,
+                "claim_id": claim_id,
+                "worker_version": worker_version,
+                "execution_requested": True,
+            },
+        )
+        if payload.get("execution_enabled") is not True:
+            raise ExecutorAPIError(0, "API did not affirm the server-side APT execution gate")
+        job = payload.get("job")
+        if job is None:
+            return None
+        if not isinstance(job, dict):
+            raise ExecutorAPIError(0, "API returned a malformed execution job")
+        return job
+
+    def execution_phase(self, job: dict[str, Any], phase: str) -> dict[str, Any]:
+        execution_id = urllib.parse.quote(str(job.get("execution_id") or ""), safe="")
+        payload = self._post(
+            f"/api/v1/executor/execution-jobs/{execution_id}/phase",
+            {
+                "machine_id": job.get("machine_id"),
+                "claim_id": job.get("claim_id"),
+                "phase": phase,
+            },
+        )
+        if payload.get("phase_accepted") is not True or not isinstance(payload.get("job"), dict):
+            raise ExecutorAPIError(0, "API did not acknowledge the execution phase")
+        return payload["job"]
+
+    def heartbeat_execution(self, job: dict[str, Any]) -> dict[str, Any]:
+        execution_id = urllib.parse.quote(str(job.get("execution_id") or ""), safe="")
+        payload = self._post(
+            f"/api/v1/executor/execution-jobs/{execution_id}/heartbeat",
+            {
+                "machine_id": job.get("machine_id"),
+                "claim_id": job.get("claim_id"),
+            },
+        )
+        updated = payload.get("job")
+        if not isinstance(updated, dict):
+            raise ExecutorAPIError(0, "API returned a malformed execution heartbeat")
+        return updated
+
+    def submit_execution_result(
+        self,
+        job: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        execution_id = urllib.parse.quote(str(job.get("execution_id") or ""), safe="")
+        response = self._post(
+            f"/api/v1/executor/execution-jobs/{execution_id}/result",
+            {
+                "machine_id": job.get("machine_id"),
+                "claim_id": job.get("claim_id"),
+                **payload,
+            },
+        )
+        updated = response.get("job")
+        if not isinstance(updated, dict):
+            raise ExecutorAPIError(0, "API returned a malformed execution result response")
+        return updated
+
+
 class HostExecutor:
     def __init__(
         self,
@@ -1051,7 +1130,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Claim and process at most one simulation job, then exit",
+        help="Claim and process at most one job, then exit",
+    )
+    parser.add_argument(
+        "--execution-only",
+        action="store_true",
+        help=(
+            "Run the separately gated package execution worker. Requires "
+            "allow_package_installation=true in the root-owned config."
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -1061,7 +1148,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         config = load_config(args.config)
-        worker = HostExecutor(config)
+        if args.execution_only:
+            from cve_researcher.execution_worker import ExecutionHostWorker
+            worker = ExecutionHostWorker(config)
+        else:
+            worker = HostExecutor(config)
         if args.once:
             worker.run_once()
         else:

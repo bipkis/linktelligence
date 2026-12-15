@@ -640,3 +640,29 @@ def test_host_executor_submits_native_simulation_result(tmp_path, architecture):
         "current_version": "1.0-1",
         "target_version": "2.0-1",
     }]
+
+
+def test_executor_config_install_opt_in_must_be_boolean(tmp_path):
+    config_path = tmp_path / "executor-install.json"
+    config_path.write_text(
+        json.dumps({
+            "server_url": "https://linktelligence.example",
+            "token": "x" * 43,
+            "allow_package_installation": "true",
+        }),
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    with pytest.raises(ExecutorError, match="JSON boolean"):
+        load_config(config_path)
+
+    config_path.write_text(
+        json.dumps({
+            "server_url": "https://linktelligence.example",
+            "token": "x" * 43,
+            "allow_package_installation": True,
+        }),
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    assert config.allow_package_installation is True

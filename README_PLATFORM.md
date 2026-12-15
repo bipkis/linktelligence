@@ -194,28 +194,108 @@ The scanner defaults to TCP connect/service detection and a capped top-port set;
 ## Remediation Planner and Executor status
 
 The Remediation Planner stores advisory plans after checking Grype fixed-version evidence
-against identity-verified host APT metadata. Phase 1 adds a mock control-plane workflow;
-Phase 2 adds a native Debian 13 amd64/arm64 worker that performs APT simulation only; Phase 3
-adds administrator approval/rejection bound to the exact simulation. All modes remain
-disabled by default. Phase 3 still has no package installation executor or executable
-approval scope.
+against identity-verified host APT metadata. Native APT simulation is followed by a
+simulation approval. Creating an execution job is a distinct, second administrator action
+that creates an immutable, host-bound execution authorization. The execution worker and
+API lifecycle are now integrated, but package installation remains **disabled by default**.
 
 See [Remediation Executor design proposal](docs/REMEDIATION_EXECUTOR_DESIGN.md) for the
-security architecture, approval binding, audit trail and phased release gates.
+security architecture, approval binding, audit trail and release gates.
 
-### Phase 3: simulation-only approval and rejection
+### Simulation approval versus execution authorization
 
 Native `apt_simulation` results can be approved or rejected only after the API revalidates
 the plan digest, current findings, asset machine identity, APT candidate evidence,
-active Executor enrollment and normalized transaction digest. Decisions are immutable,
-single-use, idempotent and expire no later than their source simulation. Native decisions
-are stored separately with `approval_scope=simulation_only`; they do not create an
-execution record and cannot be claimed by the Host Executor.
+active Executor enrollment and normalized transaction digest. That decision is immutable
+and scoped to the simulation. It does not by itself start package installation.
 
-Set `REMEDIATION_ADMIN_PRINCIPAL` to a stable deployment audit label. This labels the
-shared administrator API credential; it is not per-user authentication or RBAC.
-The dashboard displays the requested and dependency upgrades, digests and maintainer-script
-warning before allowing approve/reject. No package is installed in Phase 3.
+A separate authenticated administrator request to
+`POST /api/v1/platform/remediation/approvals/{approval_id}/execution-jobs` creates the
+immutable execution authorization and queued job. This is the explicit second action before
+a host can claim an executable job. Its actor and comment are audited. Review the complete
+requested and dependency transaction, exact versions, target host and maintainer-script
+warning before taking that action.
+
+### Execution job API and opt-in worker
+
+The job lifecycle is host-bound and auditable:
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/platform/remediation/approvals/{approval_id}/execution-jobs` | Create the separately authorized execution job |
+| GET | `/api/v1/platform/remediation/execution-jobs` | List jobs, optionally filtered by asset |
+| GET | `/api/v1/platform/remediation/execution-jobs/{execution_id}` | Read a job |
+| POST | `/api/v1/platform/remediation/execution-jobs/{execution_id}/cancel` | Cancel a queued job only |
+| POST | `/api/v1/platform/remediation/execution-jobs/{execution_id}/reconcile` | Admin resolves an interrupted job as succeeded or failed |
+| POST | `/api/v1/executor/execution-jobs/claim` | Host-scoped claim; executable claims request `execution_requested=true` |
+| POST | `/api/v1/executor/execution-jobs/{execution_id}/heartbeat` | Renew the active claim lease |
+| POST | `/api/v1/executor/execution-jobs/{execution_id}/phase` | Advance preflight, running and verifying phases |
+| POST | `/api/v1/executor/execution-jobs/{execution_id}/result` | Submit bounded package and DPKG verification evidence |
+
+The executor state sequence is `queued → claimed → preflight → running → verifying`.
+A successful result is accepted only from `verifying`, must match the approved transaction
+digest, must report every approved package at its exact target version, and must include
+APT exit code 0 plus a clean `dpkg --audit`. A stale simulation requires a new review.
+A claim lease or authorization TTL expiring before the worker enters `running` safely
+expires the job without package changes.
+Once `running` begins, the approval TTL no longer interrupts an active DPKG transaction;
+a lost worker lease moves the job to `interrupted_needs_reconciliation`. Such jobs are never
+automatically requeued or retried. The worker does not kill APT/DPKG to meet a network or
+heartbeat timeout.
+
+### Independent installation gates
+
+The API/control-plane and package-installation flags are separate:
+
+```dotenv
+REMEDIATION_EXECUTOR_MODE=apt_simulation
+REMEDIATION_EXECUTION_MODE=control_plane
+REMEDIATION_APT_INSTALL_ENABLED=false
+```
+
+`REMEDIATION_EXECUTION_MODE=control_plane` enables job queueing, control-plane claims and
+lease management. Keep this mode enabled while any execution job is active so heartbeat,
+verification and result submission remain available. It does not authorize an executable
+claim by itself. Setting `REMEDIATION_APT_INSTALL_ENABLED=true` is the independent
+server-side opt-in required before the API will accept `execution_requested=true`. It
+blocks new transitions into `running`; setting it back to false after a job is already
+running does not interrupt APT and does not block verification/result submission. The API
+service receives
+`REMEDIATION_EXECUTION_MODE`, `REMEDIATION_EXECUTION_LEASE_SECONDS` and
+`REMEDIATION_APT_INSTALL_ENABLED` from `.env`; recreate the API container after changing
+them. Keep the installation flag false outside a disposable Debian 13 amd64/arm64 test
+environment.
+
+The native host credential file has a second, independent local opt-in. The default is
+false, and the ordinary simulation worker ignores it:
+
+```json
+{
+  "server_url": "https://linktelligence.example.internal",
+  "token": "ONE_TIME_HOST_ENROLLMENT_TOKEN",
+  "poll_interval_seconds": 15,
+  "request_timeout_seconds": 15,
+  "command_timeout_seconds": 300,
+  "apt_list_max_age_seconds": 2592000,
+  "allow_package_installation": false
+}
+```
+
+The execution-only worker refuses to start unless this field is the JSON boolean
+`true`. The file must remain root-owned with mode `0600`. It also requires a valid
+host-scoped executor token and HTTPS for non-loopback API URLs. The installer accepts
+only the `phase2-apt-simulation-v1` execution policy; unknown policy versions fail closed.
+Inline HTTP(S) URL userinfo is redacted from captured APT output before it is sent to the API.
+
+**Do not enable both gates or run the execution-only worker on the main Linktelligence
+host.** The current systemd unit
+`systemd/linktelligence-remediation-executor.service` remains simulation-only and keeps
+the host filesystem read-only. It is not suitable for package installation and must not
+be repurposed for this worker. No install-capable systemd unit is provided in this stage;
+first validate the code on a disposable Debian VM, including interrupted DPKG, lock
+contention and reconciliation. The worker can be invoked separately with
+`python -m cve_researcher.host_executor --execution-only` only after both opt-ins and the
+test-host safeguards have been deliberately configured.
 
 ### Phase 1: mock-only job workflow
 
