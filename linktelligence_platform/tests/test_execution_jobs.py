@@ -15,6 +15,7 @@ import server  # noqa: E402
 
 from linktelligence_platform.execution_jobs import (
     ExecutionJobError,
+    advance_execution_job,
     cancel_execution_job,
     claim_execution_job,
     create_execution_job,
@@ -599,3 +600,238 @@ def test_execution_claim_lease_expiry_requires_reconciliation(tmp_path, monkeypa
         )
     stored = get_execution_job(job["execution_id"])
     assert stored["status"] == "interrupted_needs_reconciliation"
+
+
+
+def test_execution_worker_api_requires_server_gate_and_accepts_verified_result(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
+    _, asset_key, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-worker-create-0001",
+        "execution-test-admin",
+    )
+    claim_id = str(uuid.uuid4())
+    executor_headers = {"X-Executor-Token": token}
+    claim_path = "/api/v1/executor/execution-jobs/claim"
+    claim_body = {
+        "machine_id": "execution-test-machine-id",
+        "claim_id": claim_id,
+        "worker_version": "test-execution-worker/0.1",
+        "execution_requested": True,
+    }
+
+    monkeypatch.delenv("REMEDIATION_APT_INSTALL_ENABLED", raising=False)
+    with TestClient(server.app) as client:
+        disabled = client.post(claim_path, headers=executor_headers, json=claim_body)
+        assert disabled.status_code == 503
+        assert get_execution_job(job["execution_id"])["status"] == "queued"
+
+        monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+        claimed = client.post(claim_path, headers=executor_headers, json=claim_body)
+        assert claimed.status_code == 200, claimed.text
+        assert claimed.json()["execution_enabled"] is True
+        assert claimed.json()["job"]["status"] == "claimed"
+        assert claimed.json()["job"]["asset_key"] == asset_key
+
+        phase_base = f"/api/v1/executor/execution-jobs/{job['execution_id']}"
+        preflight = client.post(
+            f"{phase_base}/phase",
+            headers=executor_headers,
+            json={
+                "machine_id": "execution-test-machine-id",
+                "claim_id": claim_id,
+                "phase": "preflight",
+            },
+        )
+        assert preflight.status_code == 200, preflight.text
+        assert preflight.json()["job"]["status"] == "preflight"
+
+        running = client.post(
+            f"{phase_base}/phase",
+            headers=executor_headers,
+            json={
+                "machine_id": "execution-test-machine-id",
+                "claim_id": claim_id,
+                "phase": "running",
+            },
+        )
+        assert running.status_code == 200, running.text
+        assert running.json()["job"]["status"] == "running"
+
+        heartbeat = client.post(
+            f"{phase_base}/heartbeat",
+            headers=executor_headers,
+            json={
+                "machine_id": "execution-test-machine-id",
+                "claim_id": claim_id,
+            },
+        )
+        assert heartbeat.status_code == 200, heartbeat.text
+        assert heartbeat.json()["job"]["status"] == "running"
+        assert heartbeat.json()["job"]["lease_expires_at"]
+
+        verifying = client.post(
+            f"{phase_base}/phase",
+            headers=executor_headers,
+            json={
+                "machine_id": "execution-test-machine-id",
+                "claim_id": claim_id,
+                "phase": "verifying",
+            },
+        )
+        assert verifying.status_code == 200, verifying.text
+        assert verifying.json()["job"]["status"] == "verifying"
+
+        transaction = job["transaction"]
+        result_body = {
+            "machine_id": "execution-test-machine-id",
+            "claim_id": claim_id,
+            "status": "succeeded",
+            "transaction_digest": job["transaction_digest"],
+            "packages": [
+                {
+                    "package": item["package"],
+                    "expected_version": item["target_version"],
+                    "observed_version": item["target_version"],
+                    "status": "updated",
+                }
+                for item in transaction
+            ],
+            "apt_exit_code": 0,
+            "dpkg_audit": "clean",
+        }
+        result = client.post(
+            f"{phase_base}/result",
+            headers=executor_headers,
+            json=result_body,
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["job"]["status"] == "succeeded"
+        assert result.json()["job"]["result"]["dpkg_audit"] == "clean"
+
+        replay = client.post(
+            f"{phase_base}/result",
+            headers=executor_headers,
+            json=result_body,
+        )
+        assert replay.status_code == 200
+        assert replay.json()["job"]["status"] == "succeeded"
+
+
+def test_execution_lease_expiry_from_running_requires_admin_reconciliation(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
+    db, _, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-running-expiry-0001",
+        "execution-test-admin",
+    )
+    enrollment = authenticate_executor(token)
+    assert enrollment is not None
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+    claim_id = str(uuid.uuid4())
+    claimed = claim_execution_job(
+        enrollment,
+        "execution-test-machine-id",
+        claim_id,
+        "test-execution-worker/0.1",
+        execution_requested=True,
+    )
+    assert claimed is not None
+
+    preflight = advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "preflight"
+    )
+    assert preflight["status"] == "preflight"
+    running = advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "running"
+    )
+    assert running["status"] == "running"
+
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE remediation_execution_jobs SET lease_expires_at=? WHERE execution_id=?",
+            ("2000-01-01T00:00:00+00:00", job["execution_id"]),
+        )
+        conn.commit()
+
+    with TestClient(server.app) as client:
+        heartbeat = client.post(
+            f"/api/v1/executor/execution-jobs/{job['execution_id']}/heartbeat",
+            headers={"X-Executor-Token": token},
+            json={
+                "machine_id": "execution-test-machine-id",
+                "claim_id": claim_id,
+            },
+        )
+        assert heartbeat.status_code == 409
+        assert get_execution_job(job["execution_id"])["status"] == "interrupted_needs_reconciliation"
+
+        reconciled = client.post(
+            f"/api/v1/platform/remediation/execution-jobs/{job['execution_id']}/reconcile",
+            headers=_api_admin_headers(),
+            json={"status": "failed", "comment": "Reviewed after interrupted test transaction"},
+        )
+        assert reconciled.status_code == 200, reconciled.text
+        assert reconciled.json()["job"]["status"] == "failed"
+        assert reconciled.json()["job"]["result"]["reconciled_by_admin"] is True
+
+
+def test_execution_phase_order_and_terminal_result_validation(
+    tmp_path, monkeypatch
+):
+    _, _, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-phase-order-0001",
+        "execution-test-admin",
+    )
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+    enrollment = authenticate_executor(token)
+    assert enrollment is not None
+    claim_id = str(uuid.uuid4())
+    claim_execution_job(
+        enrollment,
+        "execution-test-machine-id",
+        claim_id,
+        "test-execution-worker/0.1",
+        execution_requested=True,
+    )
+
+    with pytest.raises(ExecutionJobError, match="out of order"):
+        advance_execution_job(
+            enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "running"
+        )
+
+    advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "preflight"
+    )
+    advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "running"
+    )
+    with pytest.raises(ExecutionJobError, match="not valid"):
+        submit_execution_job_result(
+            enrollment,
+            job["execution_id"],
+            {
+                "machine_id": "execution-test-machine-id",
+                "claim_id": claim_id,
+                "status": "succeeded",
+                "transaction_digest": job["transaction_digest"],
+                "packages": [],
+                "apt_exit_code": 0,
+                "dpkg_audit": "clean",
+            },
+        )
+    assert get_execution_job(job["execution_id"])["status"] == "running"
