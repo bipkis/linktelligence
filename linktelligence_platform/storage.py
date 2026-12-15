@@ -529,6 +529,182 @@ def _connect() -> sqlite3.Connection:
             (utc_now(),),
         )
 
+    # Phase 4 introduces a separate, immutable authorization and mutable execution-job
+    # lifecycle. Legacy mock executions and simulation-only approvals remain untouched.
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=5").fetchone():
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS remediation_execution_authorizations (
+                authorization_id TEXT PRIMARY KEY,
+                approval_id TEXT NOT NULL UNIQUE
+                    REFERENCES remediation_native_approvals(approval_id),
+                simulation_id TEXT NOT NULL
+                    REFERENCES remediation_simulations(simulation_id),
+                plan_id TEXT NOT NULL
+                    REFERENCES remediation_plans(plan_id),
+                asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+                executor_id TEXT NOT NULL
+                    REFERENCES executor_enrollments(executor_id),
+                machine_id TEXT NOT NULL,
+                plan_digest TEXT NOT NULL,
+                transaction_digest TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                actor_type TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                comment TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_execution_authorizations_asset
+                ON remediation_execution_authorizations(asset_key, created_at);
+
+            CREATE TABLE IF NOT EXISTS remediation_execution_jobs (
+                execution_id TEXT PRIMARY KEY,
+                authorization_id TEXT NOT NULL UNIQUE
+                    REFERENCES remediation_execution_authorizations(authorization_id),
+                approval_id TEXT NOT NULL
+                    REFERENCES remediation_native_approvals(approval_id),
+                simulation_id TEXT NOT NULL
+                    REFERENCES remediation_simulations(simulation_id),
+                plan_id TEXT NOT NULL REFERENCES remediation_plans(plan_id),
+                asset_key TEXT NOT NULL REFERENCES assets(asset_key),
+                executor_id TEXT NOT NULL
+                    REFERENCES executor_enrollments(executor_id),
+                machine_id TEXT NOT NULL,
+                plan_digest TEXT NOT NULL,
+                transaction_digest TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                request_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN (
+                    'queued',
+                    'claimed',
+                    'preflight',
+                    'running',
+                    'verifying',
+                    'succeeded',
+                    'failed',
+                    'blocked',
+                    'stale',
+                    'cancelled',
+                    'expired',
+                    'interrupted_needs_reconciliation'
+                )),
+                claim_id TEXT UNIQUE,
+                worker_version TEXT NOT NULL DEFAULT '',
+                claimed_at TEXT,
+                heartbeat_at TEXT,
+                lease_expires_at TEXT,
+                expires_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                result_json TEXT NOT NULL DEFAULT '{}',
+                result_digest TEXT NOT NULL DEFAULT '',
+                error_summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_execution_jobs_executor_status
+                ON remediation_execution_jobs(executor_id, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_execution_jobs_asset_created
+                ON remediation_execution_jobs(asset_key, created_at);
+            CREATE INDEX IF NOT EXISTS idx_execution_jobs_expiry
+                ON remediation_execution_jobs(status, expires_at);
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_jobs_active_asset
+                ON remediation_execution_jobs(asset_key)
+                WHERE status IN (
+                    'queued',
+                    'claimed',
+                    'preflight',
+                    'running',
+                    'verifying',
+                    'interrupted_needs_reconciliation'
+                );
+
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_authorization_no_update
+            BEFORE UPDATE ON remediation_execution_authorizations
+            BEGIN
+                SELECT RAISE(ABORT, 'execution authorizations are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_authorization_no_delete
+            BEFORE DELETE ON remediation_execution_authorizations
+            BEGIN
+                SELECT RAISE(ABORT, 'execution authorizations are immutable');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_job_snapshot_no_update
+            BEFORE UPDATE OF
+                execution_id, authorization_id, approval_id, simulation_id, plan_id,
+                asset_key, executor_id, machine_id, plan_digest, transaction_digest,
+                policy_version, idempotency_key, request_json, expires_at, created_at
+            ON remediation_execution_jobs
+            BEGIN
+                SELECT RAISE(ABORT, 'execution job snapshots are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_job_no_delete
+            BEFORE DELETE ON remediation_execution_jobs
+            BEGIN
+                SELECT RAISE(ABORT, 'execution jobs are immutable records');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_job_claim_immutable
+            BEFORE UPDATE OF claim_id ON remediation_execution_jobs
+            WHEN OLD.claim_id IS NOT NULL AND NEW.claim_id <> OLD.claim_id
+            BEGIN
+                SELECT RAISE(ABORT, 'execution job claim is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_job_result_immutable
+            BEFORE UPDATE OF result_json, result_digest ON remediation_execution_jobs
+            WHEN OLD.result_json <> '{}' OR OLD.result_digest <> ''
+            BEGIN
+                SELECT RAISE(ABORT, 'execution job result is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_job_valid_transition
+            BEFORE UPDATE OF status ON remediation_execution_jobs
+            WHEN OLD.status <> NEW.status AND NOT (
+                (OLD.status='queued' AND NEW.status IN (
+                    'claimed', 'cancelled', 'expired', 'stale'
+                ))
+                OR
+                (OLD.status='claimed' AND NEW.status IN (
+                    'preflight', 'blocked', 'failed', 'stale', 'cancelled',
+                    'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='preflight' AND NEW.status IN (
+                    'running', 'blocked', 'failed', 'stale', 'cancelled',
+                    'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='running' AND NEW.status IN (
+                    'verifying', 'failed', 'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='verifying' AND NEW.status IN (
+                    'succeeded', 'failed', 'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='interrupted_needs_reconciliation' AND NEW.status IN (
+                    'succeeded', 'failed'
+                ))
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'invalid execution job state transition');
+            END;
+            CREATE TRIGGER IF NOT EXISTS remediation_execution_job_finished_immutable
+            BEFORE UPDATE OF finished_at ON remediation_execution_jobs
+            WHEN OLD.finished_at IS NOT NULL AND NEW.finished_at <> OLD.finished_at
+            BEGIN
+                SELECT RAISE(ABORT, 'execution job finish timestamp is immutable');
+            END;
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (5, ?)",
+            (utc_now(),),
+        )
+
     conn.commit()
     return conn
 
