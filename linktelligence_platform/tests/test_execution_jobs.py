@@ -205,6 +205,11 @@ def test_create_execution_job_is_host_bound_immutable_and_idempotent(tmp_path, m
         "current_version": "3.0.14-1",
         "target_version": "3.0.16-1",
     }]
+    assert job["requested_packages"] == [{
+        "package": "openssl",
+        "installed_version": "3.0.14-1",
+        "target_version": "3.0.16-1",
+    }]
 
     replay = create_execution_job(
         approval["approval_id"],

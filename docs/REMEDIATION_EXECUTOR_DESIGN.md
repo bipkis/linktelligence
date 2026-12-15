@@ -1,7 +1,7 @@
 # Remediation Executor — design proposal
 
 **Status:** Phases 1–3 implemented; Phase 4 installer core is being developed on `feature/remediation-execution-jobs`  
-**Branch:** `feature/cve_autofixer`  
+**Branch:** `feature/remediation-execution-jobs`  
 **Scope:** controlled Debian/Ubuntu APT upgrades proposed by the existing Remediation Planner
 
 > This document does not enable package execution. The current API remains draft-only:
