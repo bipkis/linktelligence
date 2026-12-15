@@ -224,9 +224,14 @@ separate immutable authorization and a host-bound execution job, with list/detai
 operations for administrators and claim/heartbeat operations for the enrolled Executor.
 
 Set `REMEDIATION_EXECUTION_MODE=control_plane` only in a development environment to
-exercise these API contracts. The default is `disabled`. This mode supports queueing,
-single-worker claims and lease renewal only: it does not expose an execution-result route,
-does not transition a job into package installation, and contains no APT install command.
+exercise these API contracts. The default is `disabled`. Keep
+`REMEDIATION_EXECUTOR_MODE=apt_simulation` as well when testing the enrolled Executor
+endpoints: the existing Executor authentication dependency still requires the native
+simulation mode. That mode performs APT simulation only.
+
+The execution control-plane mode supports queueing, single-worker claims and lease renewal
+only: it does not expose an execution-result route, does not transition a job into package
+installation, and contains no APT install command.
 
 New routes:
 
