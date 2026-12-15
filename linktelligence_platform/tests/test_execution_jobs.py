@@ -13,6 +13,8 @@ from pydantic import ValidationError
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gnn_prototype"))
 import server  # noqa: E402
 
+import linktelligence_platform.execution_jobs as execution_jobs_module
+
 from linktelligence_platform.execution_jobs import (
     ExecutionJobError,
     advance_execution_job,
@@ -1032,18 +1034,15 @@ def test_execution_revalidates_approval_and_findings_before_running(
 
 def test_execution_job_rejects_unknown_simulation_policy(tmp_path, monkeypatch):
     _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT request_json FROM remediation_simulations WHERE simulation_id=?",
-            (approval["simulation_id"],),
-        ).fetchone()
-        simulation_request = json.loads(row["request_json"])
-        simulation_request["policy_version"] = "phase3-unknown-policy"
-        conn.execute(
-            "UPDATE remediation_simulations SET request_json=? WHERE simulation_id=?",
-            (json.dumps(simulation_request), approval["simulation_id"]),
-        )
-        conn.commit()
+    original_load_json = execution_jobs_module._load_json
+
+    def load_with_unknown_policy(value, default):
+        parsed = original_load_json(value, default)
+        if isinstance(parsed, dict) and parsed.get("policy_version") == "phase2-apt-simulation-v1":
+            parsed["policy_version"] = "phase3-unknown-policy"
+        return parsed
+
+    monkeypatch.setattr(execution_jobs_module, "_load_json", load_with_unknown_policy)
 
     with pytest.raises(ExecutionJobError, match="unsupported APT execution policy"):
         create_execution_job(
@@ -1051,6 +1050,7 @@ def test_execution_job_rejects_unknown_simulation_policy(tmp_path, monkeypatch):
             "execution-unknown-policy-0001",
             "execution-test-admin",
         )
+
 
 
 def test_execution_phase_order_and_terminal_result_validation(
