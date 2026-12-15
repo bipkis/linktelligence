@@ -236,9 +236,10 @@ versions, the APT process exits successfully, and DPKG reports no incomplete/bro
 package state. Otherwise the result is `failed` or
 `interrupted_needs_reconciliation`; no automatic retry or rollback is performed.
 
-Record the exit code, bounded stdout/stderr (with secrets redacted), transaction digest,
-requested and observed package versions, DPKG audit result, timestamps, and references to
-APT/DPKG logs.
+Record the exit code, bounded stdout/stderr (with inline URL credentials redacted),
+transaction digest, requested and observed package versions, DPKG audit result, timestamps,
+and references to APT/DPKG logs. The native worker accepts only the explicitly supported
+`phase2-apt-simulation-v1` execution policy; unknown versions fail closed.
 
 ## 5. State model
 

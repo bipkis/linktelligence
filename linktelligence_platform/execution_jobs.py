@@ -45,6 +45,8 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 
 _FINAL_STATES = {"succeeded", "failed", "blocked", "stale", "cancelled", "expired"}
 SUPPORTED_APT_EXECUTION_POLICY_VERSION = "phase2-apt-simulation-v1"
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 

@@ -235,8 +235,9 @@ The job lifecycle is host-bound and auditable:
 The executor state sequence is `queued → claimed → preflight → running → verifying`.
 A successful result is accepted only from `verifying`, must match the approved transaction
 digest, must report every approved package at its exact target version, and must include
-APT exit code 0 plus a clean `dpkg --audit`. A stale simulation requires a new review. A claim lease or authorization TTL
-expiring before the worker enters `running` safely expires the job without package changes.
+APT exit code 0 plus a clean `dpkg --audit`. A stale simulation requires a new review.
+A claim lease or authorization TTL expiring before the worker enters `running` safely
+expires the job without package changes.
 Once `running` begins, the approval TTL no longer interrupts an active DPKG transaction;
 a lost worker lease moves the job to `interrupted_needs_reconciliation`. Such jobs are never
 automatically requeued or retried. The worker does not kill APT/DPKG to meet a network or
@@ -282,7 +283,9 @@ false, and the ordinary simulation worker ignores it:
 
 The execution-only worker refuses to start unless this field is the JSON boolean
 `true`. The file must remain root-owned with mode `0600`. It also requires a valid
-host-scoped executor token and HTTPS for non-loopback API URLs.
+host-scoped executor token and HTTPS for non-loopback API URLs. The installer accepts
+only the `phase2-apt-simulation-v1` execution policy; unknown policy versions fail closed.
+Inline HTTP(S) URL userinfo is redacted from captured APT output before it is sent to the API.
 
 **Do not enable both gates or run the execution-only worker on the main Linktelligence
 host.** The current systemd unit
