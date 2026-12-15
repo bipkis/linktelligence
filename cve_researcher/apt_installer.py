@@ -1,8 +1,8 @@
-"""Guarded APT package installer for explicitly approved execution jobs.
+"""Guarded APT package installer invoked only by the separate execution-only worker.
 
-This module is intentionally not wired into the current HostExecutor polling loop.
-A future worker integration must pass both independent opt-in flags from the
-server response and the root-owned local executor configuration.
+The installer requires independent server and root-owned local opt-ins, a fresh
+host-bound claim, current approval evidence, and an identical re-simulated APT
+transaction. The normal simulation-only worker never imports or invokes it.
 """
 from __future__ import annotations
 

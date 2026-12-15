@@ -148,7 +148,7 @@ def test_v5_migration_creates_execution_tables_without_changing_legacy_schema(tm
             row["version"]
             for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")
         ]
-        assert versions == [1, 2, 3, 4, 5, 6]
+        assert versions == [1, 2, 3, 4, 5, 6, 7]
 
         tables = {
             row["name"]
@@ -373,6 +373,49 @@ def test_interrupted_execution_requires_explicit_reconciliation(tmp_path, monkey
     assert job["result"]["reconciled"] is True
 
 
+def test_database_allows_prestart_expiry_but_rejects_claimed_cancellation(
+    tmp_path, monkeypatch
+):
+    _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-db-transition-guard-0001",
+        "execution-test-admin",
+    )
+    enrollment = authenticate_executor(
+        _prepare_native_decision(tmp_path, monkeypatch, return_executor_token=True)[4]
+    )
+    assert enrollment is not None
+
+    with pytest.raises(sqlite3.IntegrityError, match="invalid execution job state transition"):
+        with _connect() as conn:
+            conn.execute(
+                "UPDATE remediation_execution_jobs SET status='cancelled' WHERE execution_id=?",
+                (job["execution_id"],),
+            )
+
+    claim = claim_execution_job(
+        enrollment,
+        "execution-test-machine-id",
+        str(uuid.uuid4()),
+        "test-executor/0.1",
+    )
+    assert claim is not None
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE remediation_execution_jobs SET status='expired', finished_at=?, "
+            "result_json=?, result_digest=? WHERE execution_id=?",
+            (
+                utc_now(),
+                json.dumps({"status": "expired", "package_transaction_started": False}),
+                "f" * 64,
+                job["execution_id"],
+            ),
+        )
+        conn.commit()
+    assert get_execution_job(job["execution_id"])["status"] == "expired"
+
+
 def test_only_queued_execution_jobs_can_be_cancelled(tmp_path, monkeypatch):
     _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
     job = create_execution_job(
@@ -566,7 +609,7 @@ def test_executor_execution_claim_and_heartbeat_are_host_bound_and_idempotent(
         assert heartbeat.json()["job"]["lease_expires_at"]
 
 
-def test_execution_claim_lease_expiry_requires_reconciliation(tmp_path, monkeypatch):
+def test_execution_claim_lease_expiry_before_package_start_expires_safely(tmp_path, monkeypatch):
     _, _, _, approval, token = _prepare_native_decision(
         tmp_path, monkeypatch, return_executor_token=True
     )
@@ -600,7 +643,8 @@ def test_execution_claim_lease_expiry_requires_reconciliation(tmp_path, monkeypa
             claimed["claim_id"],
         )
     stored = get_execution_job(job["execution_id"])
-    assert stored["status"] == "interrupted_needs_reconciliation"
+    assert stored["status"] == "expired"
+    assert stored["result"]["package_transaction_started"] is False
 
 
 
@@ -861,6 +905,55 @@ def test_approval_expiry_after_running_does_not_interrupt_active_dpkg_job(
         },
     )
     assert result["status"] == "succeeded"
+
+
+def test_execution_revalidates_approval_and_findings_before_running(
+    tmp_path, monkeypatch
+):
+    db, _, plan, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-revalidate-before-running-0001",
+        "execution-test-admin",
+    )
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+    enrollment = authenticate_executor(token)
+    assert enrollment is not None
+    claim_id = str(uuid.uuid4())
+    claim_execution_job(
+        enrollment,
+        "execution-test-machine-id",
+        claim_id,
+        "test-execution-worker/0.1",
+        execution_requested=True,
+    )
+    preflight = advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "preflight"
+    )
+    assert preflight["status"] == "preflight"
+
+    finding_key = plan["items"][0]["finding_keys"][0]
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE platform_findings SET status='closed' WHERE finding_key=?",
+            (finding_key,),
+        )
+        conn.commit()
+
+    with pytest.raises(ExecutionJobError, match="became stale"):
+        advance_execution_job(
+            enrollment,
+            job["execution_id"],
+            "execution-test-machine-id",
+            claim_id,
+            "running",
+        )
+
+    stored = get_execution_job(job["execution_id"])
+    assert stored["status"] == "stale"
+    assert stored["result"]["reapproval_required"] is True
 
 
 def test_execution_phase_order_and_terminal_result_validation(

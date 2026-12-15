@@ -1,8 +1,8 @@
-"""Persistence and state transitions for remediation execution jobs.
+"""Persistence, authorization and lifecycle transitions for APT execution jobs.
 
-The control-plane model can create and track an execution job after a native
-APT simulation has been approved. This module deliberately contains no host
-claim endpoint, no worker loop, and no package-install subprocess.
+This module contains no package-manager subprocess. The separate native
+ExecutionHostWorker invokes the guarded installer only after the control plane
+and the host-local configuration independently opt in.
 """
 from __future__ import annotations
 
@@ -31,11 +31,11 @@ class ExecutionJobError(Exception):
 _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "queued": {"claimed", "cancelled", "expired", "stale"},
     "claimed": {
-        "preflight", "blocked", "failed", "stale",
+        "preflight", "blocked", "failed", "stale", "expired",
         "interrupted_needs_reconciliation",
     },
     "preflight": {
-        "running", "blocked", "failed", "stale",
+        "running", "blocked", "failed", "stale", "expired",
         "interrupted_needs_reconciliation",
     },
     "running": {"verifying", "failed", "interrupted_needs_reconciliation"},
@@ -44,12 +44,6 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 }
 
 _FINAL_STATES = {"succeeded", "failed", "blocked", "stale", "cancelled", "expired"}
-_ACTIVE_STATES = {
-    "queued", "claimed", "preflight", "running", "verifying",
-    "interrupted_needs_reconciliation",
-}
-
-
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -203,16 +197,56 @@ def _execution_lease_seconds() -> int:
     return value
 
 
-def _mark_interrupted_locked(
+def _handle_execution_lease_expiry_locked(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
     now: datetime,
     reason: str,
 ) -> None:
+    """Expire pre-install jobs; require reconciliation only after APT may have started."""
     previous_status = str(row["status"])
     if previous_status not in {"claimed", "preflight", "running", "verifying"}:
         return
+
     now_text = now.isoformat()
+    if previous_status in {"claimed", "preflight"}:
+        final_result = {
+            "status": "expired",
+            "reason": reason[:1000],
+            "package_transaction_started": False,
+        }
+        conn.execute(
+            """
+            UPDATE remediation_execution_jobs
+            SET status='expired', updated_at=?, finished_at=?,
+                result_json=?, result_digest=?, error_summary=?
+            WHERE execution_id=? AND status=?
+            """,
+            (
+                now_text,
+                now_text,
+                _canonical_json(final_result),
+                _digest(final_result),
+                reason[:1000],
+                row["execution_id"],
+                previous_status,
+            ),
+        )
+        _append_audit(
+            conn,
+            execution_id=row["execution_id"],
+            asset_key=row["asset_key"],
+            event_type="remediation.execution.expired",
+            actor_type="system",
+            actor_id="execution_job_api",
+            details={
+                "reason": reason[:1000],
+                "previous_status": previous_status,
+                "package_transaction_started": False,
+            },
+        )
+        return
+
     conn.execute(
         """
         UPDATE remediation_execution_jobs
@@ -229,7 +263,11 @@ def _mark_interrupted_locked(
         event_type="remediation.execution.lease_expired",
         actor_type="system",
         actor_id="execution_job_api",
-        details={"reason": reason[:1000], "previous_status": previous_status},
+        details={
+            "reason": reason[:1000],
+            "previous_status": previous_status,
+            "package_transaction_may_have_started": True,
+        },
     )
 
 
@@ -239,10 +277,10 @@ def create_execution_job(
     actor_id: str,
     comment: str = "",
 ) -> dict[str, Any]:
-    """Create one queued job from a current, approved native APT simulation.
+    """Create one immutable execution authorization from a current native approval.
 
-    This operation only persists an immutable execution request. There is no
-    route or worker that can claim it in this phase, and no package is changed.
+    Queue creation is a separate administrator action after simulation approval.
+    It does not itself execute or schedule a package-manager command.
     """
     _require_execution_control_plane()
     approval_id = str(approval_id or "").strip()
@@ -768,7 +806,7 @@ def claim_execution_job(
             (enrollment["executor_id"], now_text),
         ).fetchall()
         for row in expired_claims:
-            _mark_interrupted_locked(
+            _handle_execution_lease_expiry_locked(
                 conn, row, now, "Executor claim lease expired; reconciliation is required"
             )
 
@@ -961,13 +999,15 @@ def heartbeat_execution_job(
             and (job_expiry is None or job_expiry <= now)
         )
         if lease_expiry is None or lease_expiry <= now or job_expired_before_start:
-            _mark_interrupted_locked(
+            _handle_execution_lease_expiry_locked(
                 conn,
                 row,
                 now,
-                "Execution claim lease or pre-start authorization TTL expired; reconciliation is required",
+                "Execution claim lease or pre-start authorization TTL expired",
             )
             conn.commit()
+            if row["status"] in {"claimed", "preflight"}:
+                raise ExecutionJobError(409, "Execution job expired before package changes began")
             raise ExecutionJobError(409, "Execution claim lease expired; job requires reconciliation")
 
         next_lease = (now + timedelta(seconds=_execution_lease_seconds())).isoformat()
@@ -1042,14 +1082,55 @@ def _assert_active_lease_locked(
         and (job_expiry is None or job_expiry <= now)
     )
     if lease_expiry is None or lease_expiry <= now or job_expired_before_start:
-        _mark_interrupted_locked(
+        _handle_execution_lease_expiry_locked(
             conn,
             row,
             now,
-            "Execution claim lease or pre-start authorization TTL expired; reconciliation is required",
+            "Execution claim lease or pre-start authorization TTL expired",
         )
         conn.commit()
+        if row["status"] in {"claimed", "preflight"}:
+            raise ExecutionJobError(409, "Execution job expired before package changes began")
         raise ExecutionJobError(409, "Execution claim lease expired; job requires reconciliation")
+
+
+def _mark_execution_job_stale_locked(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    now: datetime,
+    reason: str,
+) -> None:
+    now_text = now.isoformat()
+    final_result = {
+        "status": "stale",
+        "reason": reason[:1000],
+        "reapproval_required": True,
+    }
+    conn.execute(
+        """
+        UPDATE remediation_execution_jobs
+        SET status='stale', updated_at=?, finished_at=?,
+            result_json=?, result_digest=?, error_summary=?
+        WHERE execution_id=? AND status='preflight'
+        """,
+        (
+            now_text,
+            now_text,
+            _canonical_json(final_result),
+            _digest(final_result),
+            reason[:1000],
+            row["execution_id"],
+        ),
+    )
+    _append_audit(
+        conn,
+        execution_id=row["execution_id"],
+        asset_key=row["asset_key"],
+        event_type="remediation.execution.stale",
+        actor_type="system",
+        actor_id="execution_job_api",
+        details={"reason": reason[:1000], "reapproval_required": True},
+    )
 
 
 def advance_execution_job(
@@ -1072,7 +1153,12 @@ def advance_execution_job(
     if machine_id != str(enrollment.get("machine_id") or ""):
         raise ExecutionJobError(403, "Executor machine_id does not match its enrolled host identity")
 
-    from .remediation_jobs import RemediationJobError, _assert_enrollment_active
+    from .remediation_jobs import (
+        APT_SIMULATION_MODE,
+        RemediationJobError,
+        _assert_enrollment_active,
+        _validate_simulation_for_decision,
+    )
 
     conn = storage._connect()
     try:
@@ -1093,6 +1179,58 @@ def advance_execution_job(
         _assert_active_lease_locked(conn, row, now)
 
         previous = _EXECUTOR_PHASE_PREVIOUS[phase]
+        if phase == "running":
+            try:
+                authorization = conn.execute(
+                    "SELECT * FROM remediation_execution_authorizations WHERE authorization_id=?",
+                    (row["authorization_id"],),
+                ).fetchone()
+                approval = conn.execute(
+                    "SELECT * FROM remediation_native_approvals WHERE approval_id=?",
+                    (row["approval_id"],),
+                ).fetchone()
+                simulation = conn.execute(
+                    "SELECT * FROM remediation_simulations WHERE simulation_id=?",
+                    (row["simulation_id"],),
+                ).fetchone()
+                if authorization is None or approval is None or simulation is None:
+                    raise ExecutionJobError(409, "Execution authorization, approval or simulation no longer exists")
+                for field in (
+                    "authorization_id", "approval_id", "simulation_id", "plan_id",
+                    "asset_key", "executor_id", "machine_id", "plan_digest",
+                    "transaction_digest", "policy_version", "expires_at",
+                ):
+                    if authorization[field] != row[field]:
+                        raise ExecutionJobError(409, f"Execution authorization binding changed: {field}")
+                approval_expiry = _parse_time(approval["expires_at"])
+                simulation_expiry = _parse_time(simulation["expires_at"])
+                authorization_expiry = _parse_time(authorization["expires_at"])
+                if (
+                    approval["decision"] != "approved"
+                    or approval["approval_scope"] != "simulation_only"
+                    or approval["plan_digest"] != row["plan_digest"]
+                    or approval["transaction_digest"] != row["transaction_digest"]
+                    or approval_expiry is None or approval_expiry <= now
+                    or simulation["status"] != "passed"
+                    or simulation["executor_mode"] != APT_SIMULATION_MODE
+                    or simulation["plan_digest"] != row["plan_digest"]
+                    or simulation["transaction_digest"] != row["transaction_digest"]
+                    or simulation_expiry is None or simulation_expiry <= now
+                    or authorization_expiry is None or authorization_expiry <= now
+                ):
+                    raise ExecutionJobError(409, "Approved execution authorization has expired or changed")
+                _validate_simulation_for_decision(
+                    conn,
+                    simulation,
+                    APT_SIMULATION_MODE,
+                )
+            except (ExecutionJobError, RemediationJobError) as exc:
+                reason = str(getattr(exc, "detail", "") or exc)
+                _mark_execution_job_stale_locked(conn, row, now, reason)
+                conn.commit()
+                raise ExecutionJobError(
+                    409, f"Execution authorization became stale before APT start: {reason}"
+                ) from exc
         if row["status"] != previous:
             raise ExecutionJobError(
                 409, f"Execution phase out of order: expected {previous}, found {row['status']}"
