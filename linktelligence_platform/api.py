@@ -404,7 +404,11 @@ def remediation_execution_jobs_list(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     items = list_execution_jobs(asset_key=asset_key, limit=limit)
-    return {"items": items, "count": len(items)}
+    return {
+        "items": items,
+        "count": len(items),
+        "execution_enabled": _execution_install_enabled(),
+    }
 
 
 @router.get(

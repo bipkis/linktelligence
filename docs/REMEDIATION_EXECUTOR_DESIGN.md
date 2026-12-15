@@ -2,7 +2,7 @@
 
 **Status:** Phases 1–3 implemented; Phase 4 execution lifecycle and opt-in worker implemented on `feature/remediation-execution-jobs`, not yet validated on a disposable host  
 **Branch:** `feature/remediation-execution-jobs`  
-**Scope:** controlled Debian/Ubuntu APT upgrades proposed by the existing Remediation Planner
+**Scope:** controlled Debian 13 amd64/arm64 APT upgrades proposed by the existing Remediation Planner
 
 > Package execution is disabled by default. Plan creation or reading never invokes APT,
 > DPKG, a shell, or a host-side command. Real package changes require a separate execution
@@ -302,8 +302,11 @@ separate tables in a versioned migration:
   cancellation and credential revocation.
 
 Use unique constraints/idempotency keys so duplicate POSTs or repeated job polling cannot
-create duplicate package transactions. A worker lease expiring while a job is `running`
-must not make it automatically executable again.
+create duplicate package transactions. An authorization TTL expiring while a job is still
+`claimed` or `preflight` safely expires it because no package transaction has started.
+Once the job reaches `running`, the authorization TTL no longer interrupts APT; a worker
+lease expiring in `running` or `verifying` moves the job to
+`interrupted_needs_reconciliation` and must not make it automatically executable again.
 
 SQLite is acceptable for the current single-node prototype, but migrations and atomic
 state transitions are required before execution is enabled. PostgreSQL is a later

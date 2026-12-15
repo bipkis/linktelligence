@@ -53,6 +53,7 @@ def _prepare_native_decision(
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
     monkeypatch.setenv("REMEDIATION_ADMIN_PRINCIPAL", "execution-test-admin")
     monkeypatch.setenv("REMEDIATION_EXECUTION_MODE", "control_plane")
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "false")
 
     asset_key = record_agent_report(
         f"execution-host-{decision}",

@@ -235,10 +235,12 @@ The job lifecycle is host-bound and auditable:
 The executor state sequence is `queued → claimed → preflight → running → verifying`.
 A successful result is accepted only from `verifying`, must match the approved transaction
 digest, must report every approved package at its exact target version, and must include
-APT exit code 0 plus a clean `dpkg --audit`. A stale simulation requires a new review.
-A lease or job TTL expiring during execution moves the job to
-`interrupted_needs_reconciliation`; it is never automatically requeued or retried.
-The worker does not kill APT/DPKG to meet a network or heartbeat timeout.
+APT exit code 0 plus a clean `dpkg --audit`. A stale simulation requires a new review. A claim lease or authorization TTL
+expiring before the worker enters `running` safely expires the job without package changes.
+Once `running` begins, the approval TTL no longer interrupts an active DPKG transaction;
+a lost worker lease moves the job to `interrupted_needs_reconciliation`. Such jobs are never
+automatically requeued or retried. The worker does not kill APT/DPKG to meet a network or
+heartbeat timeout.
 
 ### Independent installation gates
 
