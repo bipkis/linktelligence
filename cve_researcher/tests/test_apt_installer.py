@@ -50,6 +50,7 @@ def _job(**overrides):
         "policy_version": "phase2-apt-simulation-v1",
         "status": "claimed",
         "expires_at": (now + timedelta(minutes=5)).isoformat(),
+        "lease_expires_at": (now + timedelta(minutes=1)).isoformat(),
         "transaction": TRANSACTION,
         "requested_packages": REQUESTED,
     }
@@ -305,3 +306,18 @@ def test_installer_rejects_non_upgrade_operations_before_running_apt():
     assert result.status == "blocked"
     assert "non-upgrade operation" in result.blocked_reasons[0]
     assert runner_calls == []
+
+
+def test_installer_rejects_expired_claim_lease():
+    installer = AptInstaller(simulator=FakeSimulator())
+    job = _job(lease_expires_at="2000-01-01T00:00:00+00:00")
+
+    result = installer.execute(
+        job,
+        MACHINE_ID,
+        server_execution_enabled=True,
+        local_execution_enabled=True,
+    )
+
+    assert result.status == "blocked"
+    assert "claim lease" in result.blocked_reasons[0]

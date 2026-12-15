@@ -253,9 +253,13 @@ class AptInstaller:
             if str(job.get("machine_id") or "").strip().lower() != machine_id:
                 raise ExecutorBlocked("Execution job is not bound to this machine-id")
 
+            now = datetime.now(timezone.utc)
             expires_at = _parse_aware_datetime(job.get("expires_at"))
-            if expires_at is None or expires_at <= datetime.now(timezone.utc):
+            lease_expires_at = _parse_aware_datetime(job.get("lease_expires_at"))
+            if expires_at is None or expires_at <= now:
                 raise ExecutorBlocked("Execution authorization has expired")
+            if lease_expires_at is None or lease_expires_at <= now:
+                raise ExecutorBlocked("Execution claim lease is missing or has expired")
             if not re.fullmatch(r"[0-9a-f]{64}", str(job.get("plan_digest") or "")):
                 raise ExecutorBlocked("Execution job has an invalid plan digest")
             expected_digest = str(job.get("transaction_digest") or "")
@@ -291,7 +295,7 @@ class AptInstaller:
             )
             if preflight.result_status != "passed":
                 return AptInstallResult(
-                    status="stale" if preflight.result_status == "blocked" else "failed",
+                    status="blocked" if preflight.result_status == "blocked" else "failed",
                     transaction_digest=expected_digest,
                     blocked_reasons=list(preflight.blocked_reasons[:20]),
                 )
@@ -305,6 +309,16 @@ class AptInstaller:
                         "Current APT simulation differs from the approved transaction; a new approval is required"
                     ],
                 )
+
+            # Preflight may take long enough for either the approval or lease to
+            # expire. Re-check immediately before starting the package-changing process.
+            now = datetime.now(timezone.utc)
+            expires_at = _parse_aware_datetime(job.get("expires_at"))
+            lease_expires_at = _parse_aware_datetime(job.get("lease_expires_at"))
+            if expires_at is None or expires_at <= now:
+                raise ExecutorBlocked("Execution authorization expired during preflight")
+            if lease_expires_at is None or lease_expires_at <= now:
+                raise ExecutorBlocked("Execution claim lease expired during preflight")
 
             if os.name == "posix" and os.geteuid() != 0:
                 raise ExecutorBlocked("APT package execution requires the native root service")
