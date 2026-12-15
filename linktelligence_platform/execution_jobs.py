@@ -340,6 +340,12 @@ def create_execution_job(
             raise ExecutionJobError(409, "Approved simulation no longer exists")
         if simulation["status"] != "passed" or simulation["executor_mode"] != "apt_simulation":
             raise ExecutionJobError(409, "Execution requires a passed native APT simulation")
+        simulation_request = _load_json(simulation["request_json"], {})
+        if (
+            not isinstance(simulation_request, dict)
+            or simulation_request.get("policy_version") != SUPPORTED_APT_EXECUTION_POLICY_VERSION
+        ):
+            raise ExecutionJobError(409, "Simulation uses an unsupported APT execution policy version")
         if (
             approval["plan_digest"] != simulation["plan_digest"]
             or approval["transaction_digest"] != simulation["transaction_digest"]
