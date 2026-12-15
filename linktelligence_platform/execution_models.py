@@ -50,6 +50,28 @@ class ExecutionPackage(BaseModel):
     )
 
 
+class ExecutionTarget(BaseModel):
+    """One originally selected package target used for pre-install re-simulation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    package: str = Field(
+        min_length=1,
+        max_length=255,
+        pattern=r"^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?$",
+    )
+    installed_version: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[0-9A-Za-z.+:~_-]+$",
+    )
+    target_version: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[0-9A-Za-z.+:~_-]+$",
+    )
+
+
 class ExecutionJob(BaseModel):
     """Immutable job snapshot plus its separately tracked execution lifecycle."""
 
@@ -73,6 +95,8 @@ class ExecutionJob(BaseModel):
     status: ExecutionStatus
 
     transaction: list[ExecutionPackage] = Field(min_length=1, max_length=100)
+    # Empty only for backward-compatible rows created before this field existed.
+    requested_packages: list[ExecutionTarget] = Field(default_factory=list, max_length=20)
     claim_id: str | None = None
     worker_version: str = ""
 
@@ -94,4 +118,20 @@ class ExecutionJob(BaseModel):
         names = [item.package for item in self.transaction]
         if len(names) != len(set(names)):
             raise ValueError("execution transaction contains duplicate package names")
+        requested_names = [item.package for item in self.requested_packages]
+        if len(requested_names) != len(set(requested_names)):
+            raise ValueError("execution request contains duplicate package names")
+        if self.requested_packages:
+            by_package = {item.package: item for item in self.transaction}
+            for target in self.requested_packages:
+                approved = by_package.get(target.package)
+                if (
+                    approved is None
+                    or approved.action != "upgrade"
+                    or approved.current_version != target.installed_version
+                    or approved.target_version != target.target_version
+                ):
+                    raise ValueError(
+                        "requested package target is not present in the approved transaction"
+                    )
         return self

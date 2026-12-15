@@ -1,6 +1,6 @@
 # Remediation Executor — design proposal
 
-**Status:** Phases 1–3 implemented on `feature/cve_autofixer`; Phase 4 not implemented  
+**Status:** Phases 1–3 implemented; Phase 4 installer core is being developed on `feature/remediation-execution-jobs`  
 **Branch:** `feature/cve_autofixer`  
 **Scope:** controlled Debian/Ubuntu APT upgrades proposed by the existing Remediation Planner
 
@@ -369,6 +369,8 @@ No new execution endpoint, worker, APT command or production behavior.
 
 ### Phase 4 — explicitly gated execution in a disposable lab
 
+- The first standalone `AptInstaller` core is implemented: it requires independent server and local opt-in flags, validates the host/job/expiry, re-simulates the originally selected packages, compares the full transaction digest, applies only exact approved upgrades, and verifies DPKG/package state.
+- The installer is not yet wired to the API execution lifecycle or systemd worker. Therefore this commit does not make package installation reachable from the running service.
 - separate opt-in build/configuration, default disabled;
 - native Executor only, enrolled host only, exact approved simulation only;
 - test interrupted DPKG, reboots, lock contention, partial failures and reconciliation;

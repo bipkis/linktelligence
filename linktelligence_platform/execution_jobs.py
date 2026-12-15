@@ -139,6 +139,7 @@ def _public_job(row: sqlite3.Row) -> dict[str, Any]:
         "idempotency_key": row["idempotency_key"],
         "status": row["status"],
         "transaction": request.get("transaction") or [],
+        "requested_packages": request.get("requested_packages") or [],
         "claim_id": row["claim_id"],
         "worker_version": row["worker_version"],
         "created_at": row["created_at"],
@@ -314,6 +315,49 @@ def create_execution_job(
         if not isinstance(transaction, list) or not transaction:
             raise ExecutionJobError(409, "Approved simulation has no package transaction")
 
+        raw_requested_packages = request.get("packages")
+        if (
+            not isinstance(raw_requested_packages, list)
+            or not raw_requested_packages
+            or len(raw_requested_packages) > 20
+        ):
+            raise ExecutionJobError(409, "Approved simulation has no bounded original package selection")
+        requested_packages: list[dict[str, str]] = []
+        transaction_by_package = {
+            str(item.get("package") or ""): item
+            for item in transaction
+            if isinstance(item, dict)
+        }
+        try:
+            for item in raw_requested_packages:
+                if not isinstance(item, dict):
+                    raise ValueError("package target is not an object")
+                package = str(item.get("package") or "").strip().lower()
+                installed_version = str(item.get("installed_version") or "").strip()
+                target_version = str(item.get("target_version") or "").strip()
+                from .execution_models import ExecutionTarget
+                target = ExecutionTarget.model_validate({
+                    "package": package,
+                    "installed_version": installed_version,
+                    "target_version": target_version,
+                })
+                approved = transaction_by_package.get(target.package)
+                if (
+                    not isinstance(approved, dict)
+                    or approved.get("action") != "upgrade"
+                    or approved.get("current_version") != target.installed_version
+                    or approved.get("target_version") != target.target_version
+                ):
+                    raise ValueError(
+                        f"requested package {target.package} is not in the approved transaction"
+                    )
+                requested_packages.append(target.model_dump())
+        except (ValueError, ValidationError) as exc:
+            raise ExecutionJobError(
+                409, f"Approved simulation package selection is malformed: {exc}"
+            ) from exc
+        requested_packages.sort(key=lambda item: item["package"])
+
         machine_id = str(request.get("machine_id") or "")
         policy_version = str(request.get("policy_version") or "")
         if not machine_id or not policy_version:
@@ -349,6 +393,7 @@ def create_execution_job(
             "transaction_digest": simulation["transaction_digest"],
             "policy_version": policy_version,
             "transaction": transaction,
+            "requested_packages": requested_packages,
         }
 
         conn.execute(
