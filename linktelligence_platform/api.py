@@ -12,7 +12,10 @@ from .api_models import (
     ExecutorEnrollmentRequest,
     ExecutorExecutionClaimRequest,
     ExecutorExecutionHeartbeatRequest,
+    ExecutorExecutionPhaseRequest,
+    ExecutorExecutionResultRequest,
     ExecutionJobCreateRequest,
+    ExecutionReconciliationRequest,
     ExecutorSimulationResultRequest,
     PlatformTopologyRequest,
     RemediationApprovalRequest,
@@ -35,12 +38,15 @@ from .storage import (
 from .execution_jobs import (
     ExecutionJobError,
     _require_execution_control_plane,
+    advance_execution_job,
     cancel_execution_job,
     claim_execution_job,
     create_execution_job,
     get_execution_job,
     heartbeat_execution_job,
     list_execution_jobs,
+    submit_execution_job_result,
+    transition_execution_job,
 )
 from .remediation_jobs import (
     RemediationJobError,
@@ -471,11 +477,16 @@ def executor_execution_job_claim(
             payload.machine_id,
             payload.claim_id,
             payload.worker_version,
+            execution_requested=payload.execution_requested,
         )
         return {
             "job": job,
-            "execution_enabled": False,
-            "note": "Claim and heartbeat are enabled for control-plane testing only; no package command is available.",
+            "execution_enabled": bool(payload.execution_requested),
+            "note": (
+                "Server-side APT execution gate accepted this claim."
+                if payload.execution_requested
+                else "Control-plane claim only; package execution was not requested."
+            ),
         }
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -494,11 +505,69 @@ def executor_execution_job_heartbeat(
             payload.machine_id,
             payload.claim_id,
         )
-        return {
-            "job": job,
-            "execution_enabled": False,
-            "note": "Lease renewed; the job remains non-executable in this release.",
-        }
+        return {"job": job, "execution_enabled": False}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/execution-jobs/{execution_id}/phase")
+def executor_execution_job_phase(
+    execution_id: str,
+    payload: ExecutorExecutionPhaseRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = advance_execution_job(
+            enrollment,
+            execution_id,
+            payload.machine_id,
+            payload.claim_id,
+            payload.phase,
+        )
+        return {"job": job, "execution_enabled": True}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/execution-jobs/{execution_id}/result")
+def executor_execution_job_result(
+    execution_id: str,
+    payload: ExecutorExecutionResultRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = submit_execution_job_result(
+            enrollment,
+            execution_id,
+            payload.model_dump(),
+        )
+        return {"job": job, "execution_enabled": True}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post(
+    "/remediation/execution-jobs/{execution_id}/reconcile",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_reconcile(
+    execution_id: str,
+    payload: ExecutionReconciliationRequest,
+) -> dict[str, Any]:
+    try:
+        job = transition_execution_job(
+            execution_id,
+            payload.status,
+            actor_type="admin",
+            actor_id=configured_admin_principal(),
+            result={
+                "status": payload.status,
+                "reconciled_by_admin": True,
+                "comment": payload.comment,
+            },
+            reconciliation=True,
+        )
+        return {"job": job, "execution_enabled": False}
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
