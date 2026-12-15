@@ -1147,7 +1147,7 @@ def submit_execution_job_result(
     execution_id: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Persist a single authenticated result; successful claims must be in verifying."""
+    """Persist one authenticated result, with idempotent terminal submission."""
     _require_execution_control_plane()
     if not isinstance(payload, dict):
         raise ExecutionJobError(422, "Execution result must be an object")
@@ -1171,6 +1171,27 @@ def submit_execution_job_result(
     if not re.fullmatch(r"[0-9a-f]{64}", transaction_digest):
         raise ExecutionJobError(422, "transaction_digest must be a SHA-256 digest")
 
+    # Normalize and bound all client result fields before touching the database.
+    result = {
+        "status": status,
+        "transaction_digest": transaction_digest,
+        "packages": payload.get("packages") or [],
+        "blocked_reasons": payload.get("blocked_reasons") or [],
+        "error_summary": str(payload.get("error_summary") or "")[:1000],
+        "apt_exit_code": payload.get("apt_exit_code"),
+        "apt_output": str(payload.get("apt_output") or "")[:8000],
+        "dpkg_audit": str(payload.get("dpkg_audit") or "")[:8000],
+    }
+    if not isinstance(result["packages"], list) or len(result["packages"]) > 100:
+        raise ExecutionJobError(422, "packages must be a list of at most 100 records")
+    if not isinstance(result["blocked_reasons"], list) or len(result["blocked_reasons"]) > 20:
+        raise ExecutionJobError(422, "blocked_reasons must be a list of at most 20 entries")
+    if any(not isinstance(item, dict) for item in result["packages"]):
+        raise ExecutionJobError(422, "Package result entry is malformed")
+    if any(not isinstance(item, str) or len(item) > 1000 for item in result["blocked_reasons"]):
+        raise ExecutionJobError(422, "blocked_reasons entries must be strings of at most 1000 characters")
+    candidate_digest = _digest(result)
+
     from .remediation_jobs import RemediationJobError, _assert_enrollment_active
 
     conn = storage._connect()
@@ -1181,8 +1202,6 @@ def submit_execution_job_result(
         except RemediationJobError as exc:
             raise ExecutionJobError(exc.status_code, exc.detail) from exc
 
-        candidate_digest = _digest(result)
-
         row = conn.execute(
             "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
             (str(execution_id or ""),),
@@ -1190,11 +1209,14 @@ def submit_execution_job_result(
         if row is None:
             raise ExecutionJobError(404, "Execution job not found")
         _validate_executor_job_binding(row, enrollment, machine_id, normalized_claim_id)
+
+        # A retry after a lost HTTP response must not change the result or repeat work.
         if row["status"] in _FINAL_STATES:
             if row["status"] == status and row["result_digest"] == candidate_digest:
                 conn.commit()
                 return _public_job(row)
             raise ExecutionJobError(409, "Execution job already has a different terminal result")
+
         if row["status"] == "interrupted_needs_reconciliation":
             previous_event = conn.execute(
                 """
@@ -1216,6 +1238,7 @@ def submit_execution_job_result(
                 conn.commit()
                 return _public_job(row)
             raise ExecutionJobError(409, "Interrupted jobs require administrator reconciliation")
+
         if row["status"] not in {"claimed", "preflight", "running", "verifying"}:
             raise ExecutionJobError(409, "Execution job is not active")
 
@@ -1239,8 +1262,8 @@ def submit_execution_job_result(
         if status == "succeeded":
             if transaction_digest != row["transaction_digest"]:
                 raise ExecutionJobError(409, "Successful result transaction digest differs from approval")
-            packages = payload.get("packages")
-            if not isinstance(transaction, list) or not isinstance(packages, list):
+            packages = result["packages"]
+            if not isinstance(transaction, list) or not packages:
                 raise ExecutionJobError(422, "Successful result must include verified package records")
             expected = {
                 str(item.get("package")): str(item.get("target_version"))
@@ -1248,11 +1271,9 @@ def submit_execution_job_result(
             }
             observed: dict[str, dict[str, Any]] = {}
             for item in packages:
-                if not isinstance(item, dict):
-                    raise ExecutionJobError(422, "Package result entry is malformed")
                 name = str(item.get("package") or "")
-                if name in observed:
-                    raise ExecutionJobError(422, "Package result contains duplicate names")
+                if not name or name in observed:
+                    raise ExecutionJobError(422, "Package result contains a missing or duplicate name")
                 observed[name] = item
             if set(observed) != set(expected):
                 raise ExecutionJobError(409, "Successful result must verify every approved transaction package")
@@ -1271,25 +1292,16 @@ def submit_execution_job_result(
             if result["error_summary"] or result["blocked_reasons"]:
                 raise ExecutionJobError(409, "Successful result cannot contain errors or blocked reasons")
 
-        result = {
-            "status": status,
-            "transaction_digest": transaction_digest,
-            "packages": payload.get("packages") or [],
-            "blocked_reasons": payload.get("blocked_reasons") or [],
-            "error_summary": str(payload.get("error_summary") or "")[:1000],
-            "apt_exit_code": payload.get("apt_exit_code"),
-            "apt_output": str(payload.get("apt_output") or "")[:8000],
-            "dpkg_audit": str(payload.get("dpkg_audit") or "")[:8000],
-        }
         now_text = now.isoformat()
         error_summary = result["error_summary"]
         if not error_summary and result["blocked_reasons"]:
             error_summary = str(result["blocked_reasons"][0])[:1000]
         is_interrupted = status == "interrupted_needs_reconciliation"
-        # Interrupted evidence belongs in the append-only audit event. The mutable
-        # result slot is reserved for the final reconciled outcome.
+
+        # Interrupted evidence belongs in append-only audit. The write-once result
+        # slot remains empty until an administrator explicitly reconciles the job.
         result_json = row["result_json"] if is_interrupted else _canonical_json(result)
-        result_digest = row["result_digest"] if is_interrupted else _digest(result)
+        result_digest = row["result_digest"] if is_interrupted else candidate_digest
         finished_at = row["finished_at"] if is_interrupted else now_text
         conn.execute(
             """
@@ -1321,7 +1333,7 @@ def submit_execution_job_result(
                 "from": current,
                 "to": status,
                 "transaction_digest": transaction_digest,
-                "result_digest": "" if is_interrupted else _digest(result),
+                "result_digest": "" if is_interrupted else candidate_digest,
                 "provisional_result": result if is_interrupted else {},
             },
         )
@@ -1345,3 +1357,4 @@ def submit_execution_job_result(
         raise
     finally:
         conn.close()
+
