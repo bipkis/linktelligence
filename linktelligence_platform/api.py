@@ -10,6 +10,9 @@ from cve_researcher.api import require_admin, require_collector
 from .api_models import (
     ExecutorClaimRequest,
     ExecutorEnrollmentRequest,
+    ExecutorExecutionClaimRequest,
+    ExecutorExecutionHeartbeatRequest,
+    ExecutionJobCreateRequest,
     ExecutorSimulationResultRequest,
     PlatformTopologyRequest,
     RemediationApprovalRequest,
@@ -28,6 +31,16 @@ from .storage import (
     list_findings_page,
     overview,
     save_topology,
+)
+from .execution_jobs import (
+    ExecutionJobError,
+    _require_execution_control_plane,
+    cancel_execution_job,
+    claim_execution_job,
+    create_execution_job,
+    get_execution_job,
+    heartbeat_execution_job,
+    list_execution_jobs,
 )
 from .remediation_jobs import (
     RemediationJobError,
@@ -334,6 +347,75 @@ def remediation_execution_detail(execution_id: str) -> dict[str, Any]:
     return item
 
 
+
+
+@router.post(
+    "/remediation/approvals/{approval_id}/execution-jobs",
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_create(
+    approval_id: str,
+    payload: ExecutionJobCreateRequest,
+) -> dict[str, Any]:
+    """Queue a host-bound job from an approved native APT simulation.
+
+    This enables control-plane dispatch only. It does not authorize package installation.
+    """
+    try:
+        _require_execution_control_plane()
+        job = create_execution_job(
+            approval_id,
+            payload.idempotency_key,
+            configured_admin_principal(),
+            payload.comment,
+        )
+        return {
+            "job": job,
+            "execution_enabled": False,
+            "note": "The job is queued for control-plane dispatch only; package changes are not enabled.",
+        }
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.get(
+    "/remediation/execution-jobs",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_jobs_list(
+    asset_key: str = Query(default="", max_length=255),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    items = list_execution_jobs(asset_key=asset_key, limit=limit)
+    return {"items": items, "count": len(items)}
+
+
+@router.get(
+    "/remediation/execution-jobs/{execution_id}",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_detail(execution_id: str) -> dict[str, Any]:
+    item = get_execution_job(execution_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Execution job not found")
+    return {"job": item, "execution_enabled": False}
+
+
+@router.post(
+    "/remediation/execution-jobs/{execution_id}/cancel",
+    dependencies=[Depends(require_admin)],
+)
+def remediation_execution_job_cancel(execution_id: str) -> dict[str, Any]:
+    try:
+        job = cancel_execution_job(
+            execution_id,
+            actor_id=configured_admin_principal(),
+        )
+        return {"job": job, "execution_enabled": False}
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
 @router.get("/remediation/audit", dependencies=[Depends(require_admin)])
 def remediation_audit(
     asset_key: str = Query(default="", max_length=255),
@@ -375,3 +457,48 @@ def executor_simulation_result(
         )
     except RemediationJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+
+@executor_router.post("/execution-jobs/claim")
+def executor_execution_job_claim(
+    payload: ExecutorExecutionClaimRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = claim_execution_job(
+            enrollment,
+            payload.machine_id,
+            payload.claim_id,
+            payload.worker_version,
+        )
+        return {
+            "job": job,
+            "execution_enabled": False,
+            "note": "Claim and heartbeat are enabled for control-plane testing only; no package command is available.",
+        }
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/execution-jobs/{execution_id}/heartbeat")
+def executor_execution_job_heartbeat(
+    execution_id: str,
+    payload: ExecutorExecutionHeartbeatRequest,
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = heartbeat_execution_job(
+            enrollment,
+            execution_id,
+            payload.machine_id,
+            payload.claim_id,
+        )
+        return {
+            "job": job,
+            "execution_enabled": False,
+            "note": "Lease renewed; the job remains non-executable in this release.",
+        }
+    except ExecutionJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+

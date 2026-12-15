@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pydantic import ValidationError
@@ -29,11 +30,11 @@ class ExecutionJobError(Exception):
 _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "queued": {"claimed", "cancelled", "expired", "stale"},
     "claimed": {
-        "preflight", "blocked", "failed", "stale", "cancelled",
+        "preflight", "blocked", "failed", "stale",
         "interrupted_needs_reconciliation",
     },
     "preflight": {
-        "running", "blocked", "failed", "stale", "cancelled",
+        "running", "blocked", "failed", "stale",
         "interrupted_needs_reconciliation",
     },
     "running": {"verifying", "failed", "interrupted_needs_reconciliation"},
@@ -158,6 +159,57 @@ def _public_job(row: sqlite3.Row) -> dict[str, Any]:
         raise ExecutionJobError(500, f"Stored execution job failed schema validation: {exc}") from exc
 
 
+def _require_execution_control_plane() -> None:
+    """Enable queue/claim/heartbeat APIs without enabling package installation."""
+    mode = os.getenv("REMEDIATION_EXECUTION_MODE", "disabled").strip().lower()
+    if mode == "disabled":
+        raise ExecutionJobError(503, "Remediation execution control plane is disabled")
+    if mode != "control_plane":
+        raise ExecutionJobError(
+            503,
+            "Unsupported REMEDIATION_EXECUTION_MODE; only 'control_plane' is available",
+        )
+
+
+def _execution_lease_seconds() -> int:
+    try:
+        value = int(os.getenv("REMEDIATION_EXECUTION_LEASE_SECONDS", "60"))
+    except ValueError as exc:
+        raise ExecutionJobError(503, "REMEDIATION_EXECUTION_LEASE_SECONDS is invalid") from exc
+    if not 15 <= value <= 300:
+        raise ExecutionJobError(
+            503, "REMEDIATION_EXECUTION_LEASE_SECONDS must be between 15 and 300"
+        )
+    return value
+
+
+def _mark_interrupted_locked(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    now: datetime,
+    reason: str,
+) -> None:
+    now_text = now.isoformat()
+    conn.execute(
+        """
+        UPDATE remediation_execution_jobs
+        SET status='interrupted_needs_reconciliation',
+            updated_at=?, error_summary=?
+        WHERE execution_id=? AND status='claimed'
+        """,
+        (now_text, reason[:1000], row["execution_id"]),
+    )
+    _append_audit(
+        conn,
+        execution_id=row["execution_id"],
+        asset_key=row["asset_key"],
+        event_type="remediation.execution.lease_expired",
+        actor_type="system",
+        actor_id="execution_job_api",
+        details={"reason": reason[:1000], "previous_status": "claimed"},
+    )
+
+
 def create_execution_job(
     approval_id: str,
     idempotency_key: str,
@@ -169,6 +221,7 @@ def create_execution_job(
     This operation only persists an immutable execution request. There is no
     route or worker that can claim it in this phase, and no package is changed.
     """
+    _require_execution_control_plane()
     approval_id = str(approval_id or "").strip()
     idempotency_key = str(idempotency_key or "").strip()
     actor_id = str(actor_id or "").strip()
@@ -563,3 +616,313 @@ def cancel_execution_job(
         expected_status="queued",
         result={"status": "cancelled", "reason": "cancelled_by_operator"},
     )
+
+
+
+def claim_execution_job(
+    enrollment: dict[str, Any],
+    machine_id: str,
+    claim_id: str,
+    worker_version: str = "",
+) -> dict[str, Any] | None:
+    """Claim one host-bound job for control-plane polling; never authorizes installation."""
+    _require_execution_control_plane()
+    machine_id = str(machine_id or "").strip()
+    worker_version = str(worker_version or "").strip()
+    if not machine_id or len(machine_id) > 128:
+        raise ExecutionJobError(422, "machine_id must contain 1–128 characters")
+    if len(worker_version) > 128:
+        raise ExecutionJobError(422, "worker_version must not exceed 128 characters")
+    try:
+        normalized_claim_id = str(uuid.UUID(str(claim_id)))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ExecutionJobError(422, "claim_id must be a valid UUID") from exc
+    if machine_id != str(enrollment.get("machine_id") or ""):
+        raise ExecutionJobError(403, "Executor machine_id does not match its enrolled host identity")
+
+    from .remediation_jobs import RemediationJobError, _assert_enrollment_active
+
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _assert_enrollment_active(conn, enrollment)
+        except RemediationJobError as exc:
+            raise ExecutionJobError(exc.status_code, exc.detail) from exc
+
+        now = _now()
+        now_text = now.isoformat()
+        lease_expires_at = (now + timedelta(seconds=_execution_lease_seconds())).isoformat()
+
+        expired_queued = conn.execute(
+            """
+            SELECT * FROM remediation_execution_jobs
+            WHERE executor_id=? AND status='queued' AND expires_at<=?
+            """,
+            (enrollment["executor_id"], now_text),
+        ).fetchall()
+        for row in expired_queued:
+            expired_result = {"status": "expired", "reason": "job_ttl_expired"}
+            conn.execute(
+                """
+                UPDATE remediation_execution_jobs
+                SET status='expired', updated_at=?, finished_at=?,
+                    result_json=?, result_digest=?
+                WHERE execution_id=? AND status='queued'
+                """,
+                (
+                    now_text,
+                    now_text,
+                    _canonical_json(expired_result),
+                    _digest(expired_result),
+                    row["execution_id"],
+                ),
+            )
+            _append_audit(
+                conn,
+                execution_id=row["execution_id"],
+                asset_key=row["asset_key"],
+                event_type="remediation.execution.expired",
+                actor_type="system",
+                actor_id="execution_job_api",
+                details={"reason": "job_ttl_expired"},
+            )
+
+        expired_claims = conn.execute(
+            """
+            SELECT * FROM remediation_execution_jobs
+            WHERE executor_id=? AND status='claimed'
+              AND lease_expires_at IS NOT NULL AND lease_expires_at<=?
+            """,
+            (enrollment["executor_id"], now_text),
+        ).fetchall()
+        for row in expired_claims:
+            _mark_interrupted_locked(
+                conn, row, now, "Executor claim lease expired; reconciliation is required"
+            )
+
+        active = conn.execute(
+            """
+            SELECT * FROM remediation_execution_jobs
+            WHERE executor_id=? AND asset_key=? AND status IN (
+                'claimed', 'preflight', 'running', 'verifying',
+                'interrupted_needs_reconciliation'
+            )
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (enrollment["executor_id"], enrollment["asset_key"]),
+        ).fetchone()
+        if active is not None:
+            if (
+                active["status"] == "claimed"
+                and active["claim_id"] == normalized_claim_id
+                and str(active["machine_id"]) == machine_id
+            ):
+                conn.commit()
+                return _public_job(active)
+            conn.commit()
+            return None
+
+        row = conn.execute(
+            """
+            SELECT * FROM remediation_execution_jobs
+            WHERE executor_id=? AND asset_key=? AND machine_id=?
+              AND status='queued' AND expires_at>?
+            ORDER BY created_at, execution_id LIMIT 1
+            """,
+            (enrollment["executor_id"], enrollment["asset_key"], machine_id, now_text),
+        ).fetchone()
+        if row is None:
+            conn.commit()
+            return None
+
+        request = _load_json(row["request_json"], {})
+        if (
+            not isinstance(request, dict)
+            or request.get("machine_id") != machine_id
+            or request.get("executor_id") != enrollment["executor_id"]
+            or request.get("asset_key") != enrollment["asset_key"]
+            or request.get("plan_digest") != row["plan_digest"]
+            or request.get("transaction_digest") != row["transaction_digest"]
+        ):
+            stale_result = {"status": "stale", "reason": "request_binding_mismatch"}
+            conn.execute(
+                """
+                UPDATE remediation_execution_jobs
+                SET status='stale', updated_at=?, finished_at=?,
+                    result_json=?, result_digest=?,
+                    error_summary='Stored execution request binding is inconsistent'
+                WHERE execution_id=? AND status='queued'
+                """,
+                (
+                    now_text,
+                    now_text,
+                    _canonical_json(stale_result),
+                    _digest(stale_result),
+                    row["execution_id"],
+                ),
+            )
+            _append_audit(
+                conn,
+                execution_id=row["execution_id"],
+                asset_key=row["asset_key"],
+                event_type="remediation.execution.stale",
+                actor_type="system",
+                actor_id="execution_job_api",
+                details={"reason": "request_binding_mismatch"},
+            )
+            conn.commit()
+            raise ExecutionJobError(409, "Stored execution request is not bound to this executor")
+
+        changed = conn.execute(
+            """
+            UPDATE remediation_execution_jobs
+            SET status='claimed', claim_id=?, worker_version=?,
+                claimed_at=?, heartbeat_at=?, lease_expires_at=?, updated_at=?
+            WHERE execution_id=? AND status='queued'
+            """,
+            (
+                normalized_claim_id,
+                worker_version,
+                now_text,
+                now_text,
+                lease_expires_at,
+                now_text,
+                row["execution_id"],
+            ),
+        ).rowcount
+        if changed != 1:
+            raise ExecutionJobError(409, "Execution job was claimed concurrently")
+
+        conn.execute(
+            "UPDATE executor_enrollments SET last_seen_at=? "
+            "WHERE executor_id=? AND status='active'",
+            (now_text, enrollment["executor_id"]),
+        )
+        _append_audit(
+            conn,
+            execution_id=row["execution_id"],
+            asset_key=row["asset_key"],
+            event_type="remediation.execution.claimed",
+            actor_type="executor",
+            actor_id=enrollment["executor_id"],
+            details={
+                "claim_id": normalized_claim_id,
+                "worker_version": worker_version,
+                "lease_expires_at": lease_expires_at,
+                "execution_enabled": False,
+            },
+        )
+        claimed = conn.execute(
+            "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
+            (row["execution_id"],),
+        ).fetchone()
+        conn.commit()
+        return _public_job(claimed)
+    except ExecutionJobError:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    except sqlite3.IntegrityError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise ExecutionJobError(409, f"Execution claim violates a storage constraint: {exc}") from exc
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def heartbeat_execution_job(
+    enrollment: dict[str, Any],
+    execution_id: str,
+    machine_id: str,
+    claim_id: str,
+) -> dict[str, Any]:
+    """Renew a claimed job lease; heartbeat does not start or advance execution."""
+    _require_execution_control_plane()
+    machine_id = str(machine_id or "").strip()
+    try:
+        normalized_claim_id = str(uuid.UUID(str(claim_id)))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ExecutionJobError(422, "claim_id must be a valid UUID") from exc
+    if machine_id != str(enrollment.get("machine_id") or ""):
+        raise ExecutionJobError(403, "Executor machine_id does not match its enrolled host identity")
+
+    from .remediation_jobs import RemediationJobError, _assert_enrollment_active
+
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _assert_enrollment_active(conn, enrollment)
+        except RemediationJobError as exc:
+            raise ExecutionJobError(exc.status_code, exc.detail) from exc
+
+        row = conn.execute(
+            "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
+            (str(execution_id or ""),),
+        ).fetchone()
+        if row is None:
+            raise ExecutionJobError(404, "Execution job not found")
+        if (
+            row["executor_id"] != enrollment["executor_id"]
+            or row["asset_key"] != enrollment["asset_key"]
+            or row["machine_id"] != machine_id
+        ):
+            raise ExecutionJobError(403, "Execution job is not assigned to this enrolled host")
+        if row["claim_id"] != normalized_claim_id:
+            raise ExecutionJobError(403, "Execution claim ID does not match")
+        if row["status"] != "claimed":
+            raise ExecutionJobError(409, "Only a claimed control-plane job can receive a heartbeat")
+
+        now = _now()
+        now_text = now.isoformat()
+        lease_expiry = _parse_time(row["lease_expires_at"])
+        job_expiry = _parse_time(row["expires_at"])
+        if lease_expiry is None or lease_expiry <= now or job_expiry is None or job_expiry <= now:
+            _mark_interrupted_locked(
+                conn,
+                row,
+                now,
+                "Execution claim or job TTL expired; reconciliation is required before another job",
+            )
+            conn.commit()
+            raise ExecutionJobError(409, "Execution claim lease expired; job requires reconciliation")
+
+        next_lease = (now + timedelta(seconds=_execution_lease_seconds())).isoformat()
+        conn.execute(
+            """
+            UPDATE remediation_execution_jobs
+            SET heartbeat_at=?, lease_expires_at=?, updated_at=?
+            WHERE execution_id=? AND status='claimed' AND claim_id=?
+            """,
+            (now_text, next_lease, now_text, execution_id, normalized_claim_id),
+        )
+        conn.execute(
+            "UPDATE executor_enrollments SET last_seen_at=? "
+            "WHERE executor_id=? AND status='active'",
+            (now_text, enrollment["executor_id"]),
+        )
+        updated = conn.execute(
+            "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
+            (execution_id,),
+        ).fetchone()
+        conn.commit()
+        return _public_job(updated)
+    except ExecutionJobError:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    except sqlite3.IntegrityError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise ExecutionJobError(409, f"Execution heartbeat violates a storage constraint: {exc}") from exc
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()

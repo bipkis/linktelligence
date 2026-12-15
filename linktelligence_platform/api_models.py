@@ -60,6 +60,32 @@ class ExecutorClaimRequest(BaseModel):
     machine_id: str = Field(min_length=1, max_length=128)
 
 
+class ExecutionJobCreateRequest(BaseModel):
+    """Idempotency key and audit comment for creating an execution job."""
+
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(min_length=8, max_length=128)
+    comment: str = Field(default="", max_length=1000)
+
+
+class ExecutorExecutionClaimRequest(BaseModel):
+    """Claim request uniquely identifies one polling worker instance."""
+
+    model_config = ConfigDict(extra="forbid")
+    machine_id: str = Field(min_length=1, max_length=128)
+    claim_id: str = Field(min_length=36, max_length=36, pattern=r"^[0-9a-fA-F-]{36}$")
+    worker_version: str = Field(default="", max_length=128)
+
+
+class ExecutorExecutionHeartbeatRequest(BaseModel):
+    """Heartbeat bound to the exact enrolled host and immutable claim ID."""
+
+    model_config = ConfigDict(extra="forbid")
+    machine_id: str = Field(min_length=1, max_length=128)
+    claim_id: str = Field(min_length=36, max_length=36, pattern=r"^[0-9a-fA-F-]{36}$")
+
+
+
 class ExecutorPackageChange(BaseModel):
     """Normalized simulation transaction item; never a command or shell fragment."""
 
