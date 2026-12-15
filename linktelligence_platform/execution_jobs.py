@@ -208,6 +208,15 @@ def create_execution_job(
         if approval["decision"] != "approved" or approval["approval_scope"] != "simulation_only":
             raise ExecutionJobError(409, "Only an approved native simulation can authorize an execution job")
 
+        existing_authorization = conn.execute(
+            "SELECT authorization_id FROM remediation_execution_authorizations WHERE approval_id=?",
+            (approval_id,),
+        ).fetchone()
+        if existing_authorization is not None:
+            raise ExecutionJobError(
+                409, "This approval already has an execution authorization"
+            )
+
         simulation = conn.execute(
             "SELECT * FROM remediation_simulations WHERE simulation_id=?",
             (approval["simulation_id"],),
