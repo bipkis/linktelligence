@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -1256,6 +1257,12 @@ def submit_execution_job_result(
         error_summary = result["error_summary"]
         if not error_summary and result["blocked_reasons"]:
             error_summary = str(result["blocked_reasons"][0])[:1000]
+        is_interrupted = status == "interrupted_needs_reconciliation"
+        # Interrupted evidence belongs in the append-only audit event. The mutable
+        # result slot is reserved for the final reconciled outcome.
+        result_json = row["result_json"] if is_interrupted else _canonical_json(result)
+        result_digest = row["result_digest"] if is_interrupted else _digest(result)
+        finished_at = row["finished_at"] if is_interrupted else now_text
         conn.execute(
             """
             UPDATE remediation_execution_jobs
@@ -1266,9 +1273,9 @@ def submit_execution_job_result(
             (
                 status,
                 now_text,
-                now_text,
-                _canonical_json(result),
-                _digest(result),
+                finished_at,
+                result_json,
+                result_digest,
                 error_summary,
                 execution_id,
                 current,
@@ -1286,7 +1293,8 @@ def submit_execution_job_result(
                 "from": current,
                 "to": status,
                 "transaction_digest": transaction_digest,
-                "result_digest": _digest(result),
+                "result_digest": "" if is_interrupted else _digest(result),
+                "provisional_result": result if is_interrupted else {},
             },
         )
         updated = conn.execute(
