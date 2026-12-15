@@ -1,12 +1,13 @@
 # Remediation Executor — design proposal
 
-**Status:** Phases 1–3 implemented; Phase 4 installer core is being developed on `feature/remediation-execution-jobs`  
+**Status:** Phases 1–3 implemented; Phase 4 execution lifecycle and opt-in worker implemented on `feature/remediation-execution-jobs`, not yet validated on a disposable host  
 **Branch:** `feature/remediation-execution-jobs`  
 **Scope:** controlled Debian/Ubuntu APT upgrades proposed by the existing Remediation Planner
 
-> This document does not enable package execution. The current API remains draft-only:
-> creating or reading a remediation plan must never invoke APT, DPKG, a shell, or a
-> host-side command.
+> Package execution is disabled by default. Plan creation or reading never invokes APT,
+> DPKG, a shell, or a host-side command. Real package changes require a separate execution
+> job authorization, the server-side `REMEDIATION_APT_INSTALL_ENABLED=true` flag, the
+> local root-owned `allow_package_installation=true` flag, and the execution-only worker.
 
 ## 1. Current boundary
 
@@ -96,8 +97,8 @@ Responsibilities:
 - independently re-check OS, architecture, installed versions, APT candidates and policy;
 - run the fixed APT simulation;
 - return normalized transaction evidence;
-- after a separately approved job is claimed, re-simulate and execute only the approved
-  transaction;
+- after the separate execution-job authorization is claimed, re-simulate and execute only
+  the exact approved transaction;
 - verify installed versions and DPKG health, then report a signed/ authenticated result.
 
 The Executor should run on the host OS, not inside the current read-only scanner container.
@@ -308,27 +309,35 @@ SQLite is acceptable for the current single-node prototype, but migrations and a
 state transitions are required before execution is enabled. PostgreSQL is a later
 multi-worker/HA requirement, not a prerequisite for the first isolated lab prototype.
 
-## 7. Proposed API surface (not implemented)
+## 7. Implemented API surface
 
 Admin/control plane:
 
-- `POST /api/v1/platform/remediation/plans/{plan_id}/simulate`
-- `GET /api/v1/platform/remediation/simulations/{simulation_id}`
-- `POST /api/v1/platform/remediation/simulations/{simulation_id}/approve`
-- `POST /api/v1/platform/remediation/simulations/{simulation_id}/reject`
-- `GET /api/v1/platform/remediation/executions/{execution_id}`
-- `POST /api/v1/platform/remediation/executions/{execution_id}/cancel`
+- `POST /api/v1/platform/remediation/approvals/{approval_id}/execution-jobs` creates a
+  separate immutable execution authorization and job from a current approved native
+  simulation. This second administrator action is distinct from simulation approval.
+- `GET /api/v1/platform/remediation/execution-jobs` lists jobs.
+- `GET /api/v1/platform/remediation/execution-jobs/{execution_id}` reads a job.
+- `POST /api/v1/platform/remediation/execution-jobs/{execution_id}/cancel` cancels
+  queued jobs only.
+- `POST /api/v1/platform/remediation/execution-jobs/{execution_id}/reconcile` records an
+  administrator's succeeded/failed decision for an interrupted job.
 
-Host Executor API (separate executor authentication dependency):
+Host Executor API (host-scoped Executor authentication):
 
-- `POST /api/v1/executor/jobs/claim`
-- `POST /api/v1/executor/jobs/{job_id}/heartbeat`
-- `POST /api/v1/executor/jobs/{job_id}/simulation-result`
-- `POST /api/v1/executor/jobs/{job_id}/execution-result`
+- `POST /api/v1/executor/execution-jobs/claim`; executable claims must set
+  `execution_requested=true` and pass the server install gate.
+- `POST /api/v1/executor/execution-jobs/{execution_id}/heartbeat` renews the lease for
+  claimed, preflight, running or verifying jobs.
+- `POST /api/v1/executor/execution-jobs/{execution_id}/phase` enforces the ordered
+  claimed → preflight → running → verifying sequence.
+- `POST /api/v1/executor/execution-jobs/{execution_id}/result` accepts bounded result
+  evidence. Success requires exact package-version verification and a clean DPKG audit.
 
-These routes must not be added until their authorization, schemas, state transitions,
-idempotency and audit tests are implemented. An admin key must not satisfy the executor
-identity check, and an executor credential must not satisfy admin approval.
+Admin operations require the admin API key; Executor operations require the enrolled host
+token. The credentials are not interchangeable. The result endpoint is idempotent for a
+replayed identical terminal or interrupted result. A lost lease during execution never
+requeues the job; administrators must reconcile it.
 
 ## 8. Implementation phases and release gates
 
@@ -369,12 +378,18 @@ No new execution endpoint, worker, APT command or production behavior.
 
 ### Phase 4 — explicitly gated execution in a disposable lab
 
-- The first standalone `AptInstaller` core is implemented: it requires independent server and local opt-in flags, validates the host/job/expiry, re-simulates the originally selected packages, compares the full transaction digest, applies only exact approved upgrades, and verifies DPKG/package state.
-- The installer is not yet wired to the API execution lifecycle or systemd worker. Therefore this commit does not make package installation reachable from the running service.
-- separate opt-in build/configuration, default disabled;
-- native Executor only, enrolled host only, exact approved simulation only;
-- test interrupted DPKG, reboots, lock contention, partial failures and reconciliation;
-- do not enable on the main Linktelligence host until recovery procedures are tested.
+- Implements the standalone `AptInstaller` and the separate `ExecutionHostWorker`.
+- Adds executor phase, heartbeat and result APIs plus administrator reconciliation.
+- The worker re-simulates the originally selected packages, compares the full transaction
+  digest, applies only exact approved upgrades, then verifies every package and DPKG state.
+- Requires independent server and local opt-ins; both default to disabled.
+- The existing simulation-only systemd unit is unchanged and is not suitable for install
+  operations. No install-capable systemd unit is provided.
+- The integration tests use fakes and do not install packages. Validate only in a disposable
+  Debian 13 VM before enabling either gate; test interrupted DPKG, reboots, lock contention,
+  partial failures and administrator reconciliation.
+- Do not enable on the main Linktelligence host until recovery procedures and a security
+  review are complete.
 
 ### Phase 5 — production readiness
 
@@ -382,8 +397,10 @@ Require per-host certificate enrollment/revocation, per-user RBAC, backup/snapsh
 maintenance windows, service restart/reboot handling, metrics/alerts, audit retention,
 recovery runbooks and a security review.
 
-**Release gate:** phases 1–3 do not modify installed packages. Real installation is impossible
-until a separately reviewed Phase 4 implementation is intentionally enabled.
+**Release gate:** phases 1–3 do not modify installed packages. Phase 4 contains an install
+path, but it remains unreachable in normal deployments while either opt-in is false.
+Integration tests must pass and disposable-host recovery procedures must be validated
+before either gate is enabled.
 
 ## 9. References
 
