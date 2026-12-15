@@ -217,6 +217,33 @@ shared administrator API credential; it is not per-user authentication or RBAC.
 The dashboard displays the requested and dependency upgrades, digests and maintainer-script
 warning before allowing approve/reject. No package is installed in Phase 3.
 
+### Execution job API: control-plane only (package installation disabled)
+
+The execution-job API builds on native `simulation_only` approvals. It creates a
+separate immutable authorization and a host-bound execution job, with list/detail/cancel
+operations for administrators and claim/heartbeat operations for the enrolled Executor.
+
+Set `REMEDIATION_EXECUTION_MODE=control_plane` only in a development environment to
+exercise these API contracts. The default is `disabled`. This mode supports queueing,
+single-worker claims and lease renewal only: it does not expose an execution-result route,
+does not transition a job into package installation, and contains no APT install command.
+
+New routes:
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/platform/remediation/approvals/{approval_id}/execution-jobs` | Queue a job from an approved native simulation |
+| GET | `/api/v1/platform/remediation/execution-jobs` | List jobs, optionally filtered by asset |
+| GET | `/api/v1/platform/remediation/execution-jobs/{execution_id}` | Read a job |
+| POST | `/api/v1/platform/remediation/execution-jobs/{execution_id}/cancel` | Cancel a queued job |
+| POST | `/api/v1/executor/execution-jobs/claim` | Claim one job using a unique client claim UUID |
+| POST | `/api/v1/executor/execution-jobs/{execution_id}/heartbeat` | Renew the matching claim lease |
+
+The executor claim uses a client-generated `claim_id`; retries with the same ID return
+the same claim, while another worker instance cannot take an unexpired claim. An expired
+claim becomes `interrupted_needs_reconciliation`, never automatically returns to the
+queue. The API always reports `execution_enabled=false` in this stage.
+
 ### Phase 1: mock-only job workflow
 
 Phase 1 adds SQLite records for host-scoped executor enrollment, queued simulations,

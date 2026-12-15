@@ -2,16 +2,24 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
+import uuid
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gnn_prototype"))
+import server  # noqa: E402
 
 from linktelligence_platform.execution_jobs import (
     ExecutionJobError,
     cancel_execution_job,
+    claim_execution_job,
     create_execution_job,
     get_execution_job,
+    heartbeat_execution_job,
     list_execution_jobs,
     transition_execution_job,
 )
@@ -34,12 +42,15 @@ from linktelligence_platform.storage import (
 )
 
 
-def _prepare_native_decision(tmp_path, monkeypatch, *, decision: str = "approved"):
+def _prepare_native_decision(
+    tmp_path, monkeypatch, *, decision: str = "approved", return_executor_token: bool = False
+):
     db = tmp_path / "execution-jobs.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
     monkeypatch.setenv("CVE_DB_PATH", str(db))
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
     monkeypatch.setenv("REMEDIATION_ADMIN_PRINCIPAL", "execution-test-admin")
+    monkeypatch.setenv("REMEDIATION_EXECUTION_MODE", "control_plane")
 
     asset_key = record_agent_report(
         f"execution-host-{decision}",
@@ -121,7 +132,8 @@ def _prepare_native_decision(tmp_path, monkeypatch, *, decision: str = "approved
         "execution-test-admin",
         "Reviewed test transaction",
     )
-    return db, asset_key, plan, approval_result["approval"]
+    result = (db, asset_key, plan, approval_result["approval"])
+    return (*result, enrollment["token"]) if return_executor_token else result
 
 
 def test_v5_migration_creates_execution_tables_without_changing_legacy_schema(tmp_path, monkeypatch):
@@ -382,3 +394,203 @@ def test_execution_package_rejects_non_upgrade_operations():
             current_version="",
             target_version="3.0.16-1",
         )
+
+
+
+def _api_admin_headers():
+    return {"X-API-Key": "execution-api-test-admin"}
+
+
+def test_execution_job_admin_api_create_list_detail_cancel_and_auth(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
+    _, asset_key, plan, approval = _prepare_native_decision(tmp_path, monkeypatch)
+
+    with TestClient(server.app) as client:
+        path = (
+            "/api/v1/platform/remediation/approvals/"
+            f"{approval['approval_id']}/execution-jobs"
+        )
+        assert client.post(
+            path,
+            json={"idempotency_key": "api-execution-create-0001"},
+        ).status_code == 401
+
+        created = client.post(
+            path,
+            headers=_api_admin_headers(),
+            json={
+                "idempotency_key": "api-execution-create-0001",
+                "comment": "Reviewed in integration test",
+            },
+        )
+        assert created.status_code == 201, created.text
+        payload = created.json()
+        assert payload["execution_enabled"] is False
+        assert payload["job"]["status"] == "queued"
+        execution_id = payload["job"]["execution_id"]
+        assert payload["job"]["asset_key"] == asset_key
+        assert payload["job"]["plan_id"] == plan["plan_id"]
+
+        replay = client.post(
+            path,
+            headers=_api_admin_headers(),
+            json={"idempotency_key": "api-execution-create-0001"},
+        )
+        assert replay.status_code == 201
+        assert replay.json()["job"]["execution_id"] == execution_id
+
+        listed = client.get(
+            "/api/v1/platform/remediation/execution-jobs",
+            headers=_api_admin_headers(),
+            params={"asset_key": asset_key},
+        )
+        assert listed.status_code == 200
+        assert listed.json()["count"] == 1
+
+        detail = client.get(
+            f"/api/v1/platform/remediation/execution-jobs/{execution_id}",
+            headers=_api_admin_headers(),
+        )
+        assert detail.status_code == 200
+        assert detail.json()["job"]["status"] == "queued"
+        assert detail.json()["execution_enabled"] is False
+
+        cancelled = client.post(
+            f"/api/v1/platform/remediation/execution-jobs/{execution_id}/cancel",
+            headers=_api_admin_headers(),
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["job"]["status"] == "cancelled"
+
+
+def test_execution_job_admin_api_is_disabled_by_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
+    _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTION_MODE", "disabled")
+
+    with TestClient(server.app) as client:
+        response = client.post(
+            f"/api/v1/platform/remediation/approvals/{approval['approval_id']}/execution-jobs",
+            headers=_api_admin_headers(),
+            json={"idempotency_key": "api-execution-disabled-0001"},
+        )
+    assert response.status_code == 503
+    assert "disabled" in response.json()["detail"].lower()
+
+
+def test_executor_execution_claim_and_heartbeat_are_host_bound_and_idempotent(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
+    _, asset_key, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "api-execution-claim-create-0001",
+        "execution-test-admin",
+    )
+    claim_id = str(uuid.uuid4())
+    claim_path = "/api/v1/executor/execution-jobs/claim"
+    executor_headers = {"X-Executor-Token": token}
+    claim_body = {
+        "machine_id": "execution-test-machine-id",
+        "claim_id": claim_id,
+        "worker_version": "test-executor/0.1",
+    }
+
+    with TestClient(server.app) as client:
+        wrong_host = client.post(
+            claim_path,
+            headers=executor_headers,
+            json={**claim_body, "machine_id": "another-machine"},
+        )
+        assert wrong_host.status_code == 403
+
+        claimed = client.post(claim_path, headers=executor_headers, json=claim_body)
+        assert claimed.status_code == 200, claimed.text
+        payload = claimed.json()
+        assert payload["execution_enabled"] is False
+        assert payload["job"]["execution_id"] == job["execution_id"]
+        assert payload["job"]["status"] == "claimed"
+        assert payload["job"]["claim_id"] == claim_id
+        assert payload["job"]["worker_version"] == "test-executor/0.1"
+        assert payload["job"]["asset_key"] == asset_key
+
+        replay = client.post(claim_path, headers=executor_headers, json=claim_body)
+        assert replay.status_code == 200
+        assert replay.json()["job"]["execution_id"] == job["execution_id"]
+        assert replay.json()["job"]["claim_id"] == claim_id
+
+        second_worker = client.post(
+            claim_path,
+            headers=executor_headers,
+            json={**claim_body, "claim_id": str(uuid.uuid4())},
+        )
+        assert second_worker.status_code == 200
+        assert second_worker.json()["job"] is None
+
+        heartbeat_path = (
+            f"/api/v1/executor/execution-jobs/{job['execution_id']}/heartbeat"
+        )
+        wrong_claim = client.post(
+            heartbeat_path,
+            headers=executor_headers,
+            json={
+                "machine_id": "execution-test-machine-id",
+                "claim_id": str(uuid.uuid4()),
+            },
+        )
+        assert wrong_claim.status_code == 403
+
+        heartbeat = client.post(
+            heartbeat_path,
+            headers=executor_headers,
+            json={
+                "machine_id": "execution-test-machine-id",
+                "claim_id": claim_id,
+            },
+        )
+        assert heartbeat.status_code == 200, heartbeat.text
+        assert heartbeat.json()["job"]["status"] == "claimed"
+        assert heartbeat.json()["execution_enabled"] is False
+        assert heartbeat.json()["job"]["lease_expires_at"]
+
+
+def test_execution_claim_lease_expiry_requires_reconciliation(tmp_path, monkeypatch):
+    _, _, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-lease-create-0001",
+        "execution-test-admin",
+    )
+    enrollment = authenticate_executor(token)
+    assert enrollment is not None
+
+    claimed = claim_execution_job(
+        enrollment,
+        "execution-test-machine-id",
+        str(uuid.uuid4()),
+        "test-executor/0.1",
+    )
+    assert claimed is not None
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE remediation_execution_jobs SET lease_expires_at=? WHERE execution_id=?",
+            ("2000-01-01T00:00:00+00:00", job["execution_id"]),
+        )
+        conn.commit()
+
+    with pytest.raises(ExecutionJobError, match="lease expired"):
+        heartbeat_execution_job(
+            enrollment,
+            job["execution_id"],
+            "execution-test-machine-id",
+            claimed["claim_id"],
+        )
+    stored = get_execution_job(job["execution_id"])
+    assert stored["status"] == "interrupted_needs_reconciliation"
