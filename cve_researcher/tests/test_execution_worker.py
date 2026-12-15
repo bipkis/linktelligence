@@ -58,9 +58,13 @@ def test_execution_worker_advances_phases_and_submits_verified_result(monkeypatc
 
         def claim_execution(self, machine_id, claim_id, worker_version):
             assert machine_id == MACHINE_ID
-            assert claim_id == job["claim_id"]
             assert worker_version.startswith("linktelligence-execution-worker/")
-            return dict(job)
+            return {
+                **job,
+                "machine_id": machine_id,
+                "claim_id": claim_id,
+                "status": "claimed",
+            }
 
         def execution_phase(self, current, phase):
             self.phases.append(phase)

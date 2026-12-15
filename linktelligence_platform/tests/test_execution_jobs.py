@@ -4,6 +4,7 @@ import json
 import sqlite3
 import sys
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -941,11 +942,23 @@ def test_approval_expiry_after_running_does_not_interrupt_active_dpkg_job(
         enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "running"
     )
 
-    # The authorization TTL has elapsed while the package-manager transaction is running.
+    # Fast-forward beyond the immutable authorization expiry while preserving
+    # a valid mutable worker lease. Running DPKG must not be interrupted by auth TTL.
+    expired_authorization_time = (
+        datetime.fromisoformat(job["expires_at"]) + timedelta(seconds=1)
+    )
+    monkeypatch.setattr(
+        execution_jobs_module,
+        "_now",
+        lambda: expired_authorization_time,
+    )
     with _connect() as conn:
         conn.execute(
-            "UPDATE remediation_execution_jobs SET expires_at=? WHERE execution_id=?",
-            ("2000-01-01T00:00:00+00:00", job["execution_id"]),
+            "UPDATE remediation_execution_jobs SET lease_expires_at=? WHERE execution_id=?",
+            (
+                (expired_authorization_time + timedelta(seconds=60)).isoformat(),
+                job["execution_id"],
+            ),
         )
         conn.commit()
 
