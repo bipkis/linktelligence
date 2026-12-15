@@ -953,12 +953,19 @@ def heartbeat_execution_job(
         now_text = now.isoformat()
         lease_expiry = _parse_time(row["lease_expires_at"])
         job_expiry = _parse_time(row["expires_at"])
-        if lease_expiry is None or lease_expiry <= now or job_expiry is None or job_expiry <= now:
+        # Authorization expiry prevents a queued/claimed/preflight job from
+        # starting. Once APT is running, only its renewable lease governs the
+        # worker: a long dpkg transaction must not be interrupted by approval TTL.
+        job_expired_before_start = (
+            row["status"] in {"claimed", "preflight"}
+            and (job_expiry is None or job_expiry <= now)
+        )
+        if lease_expiry is None or lease_expiry <= now or job_expired_before_start:
             _mark_interrupted_locked(
                 conn,
                 row,
                 now,
-                "Execution claim or job TTL expired; reconciliation is required before another job",
+                "Execution claim lease or pre-start authorization TTL expired; reconciliation is required",
             )
             conn.commit()
             raise ExecutionJobError(409, "Execution claim lease expired; job requires reconciliation")
@@ -1030,12 +1037,16 @@ def _assert_active_lease_locked(
 ) -> None:
     lease_expiry = _parse_time(row["lease_expires_at"])
     job_expiry = _parse_time(row["expires_at"])
-    if lease_expiry is None or lease_expiry <= now or job_expiry is None or job_expiry <= now:
+    job_expired_before_start = (
+        row["status"] in {"claimed", "preflight"}
+        and (job_expiry is None or job_expiry <= now)
+    )
+    if lease_expiry is None or lease_expiry <= now or job_expired_before_start:
         _mark_interrupted_locked(
             conn,
             row,
             now,
-            "Execution claim lease or authorization TTL expired; reconciliation is required",
+            "Execution claim lease or pre-start authorization TTL expired; reconciliation is required",
         )
         conn.commit()
         raise ExecutionJobError(409, "Execution claim lease expired; job requires reconciliation")

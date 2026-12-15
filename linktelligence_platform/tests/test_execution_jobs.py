@@ -787,6 +787,82 @@ def test_execution_lease_expiry_from_running_requires_admin_reconciliation(
         assert reconciled.json()["job"]["result"]["reconciled_by_admin"] is True
 
 
+def test_approval_expiry_after_running_does_not_interrupt_active_dpkg_job(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
+    _, _, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True
+    )
+    job = create_execution_job(
+        approval["approval_id"],
+        "execution-long-dpkg-0001",
+        "execution-test-admin",
+    )
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+    enrollment = authenticate_executor(token)
+    assert enrollment is not None
+    claim_id = str(uuid.uuid4())
+    claimed = claim_execution_job(
+        enrollment,
+        "execution-test-machine-id",
+        claim_id,
+        "test-execution-worker/0.1",
+        execution_requested=True,
+    )
+    assert claimed is not None
+
+    advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "preflight"
+    )
+    advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "running"
+    )
+
+    # The authorization TTL has elapsed while the package-manager transaction is running.
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE remediation_execution_jobs SET expires_at=? WHERE execution_id=?",
+            ("2000-01-01T00:00:00+00:00", job["execution_id"]),
+        )
+        conn.commit()
+
+    renewed = heartbeat_execution_job(
+        enrollment,
+        job["execution_id"],
+        "execution-test-machine-id",
+        claim_id,
+    )
+    assert renewed["status"] == "running"
+
+    verifying = advance_execution_job(
+        enrollment, job["execution_id"], "execution-test-machine-id", claim_id, "verifying"
+    )
+    assert verifying["status"] == "verifying"
+
+    stored = get_execution_job(job["execution_id"])
+    transaction = stored["transaction"]
+    result = submit_execution_job_result(
+        enrollment,
+        job["execution_id"],
+        {
+            "machine_id": "execution-test-machine-id",
+            "claim_id": claim_id,
+            "status": "succeeded",
+            "transaction_digest": job["transaction_digest"],
+            "packages": [{
+                "package": item["package"],
+                "expected_version": item["target_version"],
+                "observed_version": item["target_version"],
+                "status": "updated",
+            } for item in transaction],
+            "apt_exit_code": 0,
+            "dpkg_audit": "clean",
+        },
+    )
+    assert result["status"] == "succeeded"
+
+
 def test_execution_phase_order_and_terminal_result_validation(
     tmp_path, monkeypatch
 ):
