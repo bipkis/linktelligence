@@ -705,6 +705,49 @@ def _connect() -> sqlite3.Connection:
             (utc_now(),),
         )
 
+    # Tighten the DB transition trigger to match the application state machine:
+    # cancellation is permitted only while the job is still queued.
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=6").fetchone():
+        conn.executescript("""
+            DROP TRIGGER IF EXISTS remediation_execution_job_valid_transition;
+            CREATE TRIGGER remediation_execution_job_valid_transition
+            BEFORE UPDATE OF status ON remediation_execution_jobs
+            WHEN OLD.status <> NEW.status AND NOT (
+                (OLD.status='queued' AND NEW.status IN (
+                    'claimed', 'cancelled', 'expired', 'stale'
+                ))
+                OR
+                (OLD.status='claimed' AND NEW.status IN (
+                    'preflight', 'blocked', 'failed', 'stale',
+                    'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='preflight' AND NEW.status IN (
+                    'running', 'blocked', 'failed', 'stale',
+                    'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='running' AND NEW.status IN (
+                    'verifying', 'failed', 'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='verifying' AND NEW.status IN (
+                    'succeeded', 'failed', 'interrupted_needs_reconciliation'
+                ))
+                OR
+                (OLD.status='interrupted_needs_reconciliation' AND NEW.status IN (
+                    'succeeded', 'failed'
+                ))
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'invalid execution job state transition');
+            END;
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (6, ?)",
+            (utc_now(),),
+        )
+
     conn.commit()
     return conn
 

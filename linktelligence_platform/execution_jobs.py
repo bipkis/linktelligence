@@ -172,6 +172,24 @@ def _require_execution_control_plane() -> None:
         )
 
 
+def _execution_install_enabled() -> bool:
+    """Return true only when control-plane and the independent install flag are enabled."""
+    raw = os.getenv("REMEDIATION_APT_INSTALL_ENABLED", "false").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return False
+    if raw not in {"1", "true", "yes", "on"}:
+        raise ExecutionJobError(
+            503, "REMEDIATION_APT_INSTALL_ENABLED must be a boolean value"
+        )
+    _require_execution_control_plane()
+    return True
+
+
+def _require_execution_install_enabled() -> None:
+    if not _execution_install_enabled():
+        raise ExecutionJobError(503, "APT package installation is disabled on the server")
+
+
 def _execution_lease_seconds() -> int:
     try:
         value = int(os.getenv("REMEDIATION_EXECUTION_LEASE_SECONDS", "60"))
@@ -190,15 +208,18 @@ def _mark_interrupted_locked(
     now: datetime,
     reason: str,
 ) -> None:
+    previous_status = str(row["status"])
+    if previous_status not in {"claimed", "preflight", "running", "verifying"}:
+        return
     now_text = now.isoformat()
     conn.execute(
         """
         UPDATE remediation_execution_jobs
         SET status='interrupted_needs_reconciliation',
             updated_at=?, error_summary=?
-        WHERE execution_id=? AND status='claimed'
+        WHERE execution_id=? AND status=?
         """,
-        (now_text, reason[:1000], row["execution_id"]),
+        (now_text, reason[:1000], row["execution_id"], previous_status),
     )
     _append_audit(
         conn,
@@ -207,7 +228,7 @@ def _mark_interrupted_locked(
         event_type="remediation.execution.lease_expired",
         actor_type="system",
         actor_id="execution_job_api",
-        details={"reason": reason[:1000], "previous_status": "claimed"},
+        details={"reason": reason[:1000], "previous_status": previous_status},
     )
 
 
@@ -669,9 +690,13 @@ def claim_execution_job(
     machine_id: str,
     claim_id: str,
     worker_version: str = "",
+    *,
+    execution_requested: bool = False,
 ) -> dict[str, Any] | None:
-    """Claim one host-bound job for control-plane polling; never authorizes installation."""
+    """Claim one host-bound job; executable claims require the independent server opt-in."""
     _require_execution_control_plane()
+    if execution_requested:
+        _require_execution_install_enabled()
     machine_id = str(machine_id or "").strip()
     worker_version = str(worker_version or "").strip()
     if not machine_id or len(machine_id) > 128:
@@ -736,7 +761,7 @@ def claim_execution_job(
         expired_claims = conn.execute(
             """
             SELECT * FROM remediation_execution_jobs
-            WHERE executor_id=? AND status='claimed'
+            WHERE executor_id=? AND status IN ('claimed', 'preflight', 'running', 'verifying')
               AND lease_expires_at IS NOT NULL AND lease_expires_at<=?
             """,
             (enrollment["executor_id"], now_text),
@@ -759,7 +784,7 @@ def claim_execution_job(
         ).fetchone()
         if active is not None:
             if (
-                active["status"] == "claimed"
+                active["status"] in {"claimed", "preflight", "running", "verifying"}
                 and active["claim_id"] == normalized_claim_id
                 and str(active["machine_id"]) == machine_id
             ):
@@ -855,7 +880,7 @@ def claim_execution_job(
                 "claim_id": normalized_claim_id,
                 "worker_version": worker_version,
                 "lease_expires_at": lease_expires_at,
-                "execution_enabled": False,
+                "execution_enabled": bool(execution_requested and _execution_install_enabled()),
             },
         )
         claimed = conn.execute(
@@ -920,8 +945,8 @@ def heartbeat_execution_job(
             raise ExecutionJobError(403, "Execution job is not assigned to this enrolled host")
         if row["claim_id"] != normalized_claim_id:
             raise ExecutionJobError(403, "Execution claim ID does not match")
-        if row["status"] != "claimed":
-            raise ExecutionJobError(409, "Only a claimed control-plane job can receive a heartbeat")
+        if row["status"] not in {"claimed", "preflight", "running", "verifying"}:
+            raise ExecutionJobError(409, "Only an active execution claim can receive a heartbeat")
 
         now = _now()
         now_text = now.isoformat()
@@ -942,7 +967,8 @@ def heartbeat_execution_job(
             """
             UPDATE remediation_execution_jobs
             SET heartbeat_at=?, lease_expires_at=?, updated_at=?
-            WHERE execution_id=? AND status='claimed' AND claim_id=?
+            WHERE execution_id=? AND status IN ('claimed', 'preflight', 'running', 'verifying')
+              AND claim_id=?
             """,
             (now_text, next_lease, now_text, execution_id, normalized_claim_id),
         )
@@ -965,6 +991,318 @@ def heartbeat_execution_job(
         if conn.in_transaction:
             conn.rollback()
         raise ExecutionJobError(409, f"Execution heartbeat violates a storage constraint: {exc}") from exc
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+_EXECUTOR_PHASE_PREVIOUS = {
+    "preflight": "claimed",
+    "running": "preflight",
+    "verifying": "running",
+}
+
+
+def _validate_executor_job_binding(
+    row: sqlite3.Row,
+    enrollment: dict[str, Any],
+    machine_id: str,
+    claim_id: str,
+) -> None:
+    if (
+        row["executor_id"] != enrollment.get("executor_id")
+        or row["asset_key"] != enrollment.get("asset_key")
+        or row["machine_id"] != machine_id
+    ):
+        raise ExecutionJobError(403, "Execution job is not assigned to this enrolled host")
+    if row["claim_id"] != claim_id:
+        raise ExecutionJobError(403, "Execution claim ID does not match")
+
+
+def _assert_active_lease_locked(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    now: datetime,
+) -> None:
+    lease_expiry = _parse_time(row["lease_expires_at"])
+    job_expiry = _parse_time(row["expires_at"])
+    if lease_expiry is None or lease_expiry <= now or job_expiry is None or job_expiry <= now:
+        _mark_interrupted_locked(
+            conn,
+            row,
+            now,
+            "Execution claim lease or authorization TTL expired; reconciliation is required",
+        )
+        conn.commit()
+        raise ExecutionJobError(409, "Execution claim lease expired; job requires reconciliation")
+
+
+def advance_execution_job(
+    enrollment: dict[str, Any],
+    execution_id: str,
+    machine_id: str,
+    claim_id: str,
+    phase: str,
+) -> dict[str, Any]:
+    """Advance the Executor through preflight -> running -> verifying."""
+    _require_execution_install_enabled()
+    machine_id = str(machine_id or "").strip()
+    phase = str(phase or "").strip()
+    try:
+        normalized_claim_id = str(uuid.UUID(str(claim_id)))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ExecutionJobError(422, "claim_id must be a valid UUID") from exc
+    if phase not in _EXECUTOR_PHASE_PREVIOUS:
+        raise ExecutionJobError(422, "Unsupported executor phase")
+    if machine_id != str(enrollment.get("machine_id") or ""):
+        raise ExecutionJobError(403, "Executor machine_id does not match its enrolled host identity")
+
+    from .remediation_jobs import RemediationJobError, _assert_enrollment_active
+
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _assert_enrollment_active(conn, enrollment)
+        except RemediationJobError as exc:
+            raise ExecutionJobError(exc.status_code, exc.detail) from exc
+
+        row = conn.execute(
+            "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
+            (str(execution_id or ""),),
+        ).fetchone()
+        if row is None:
+            raise ExecutionJobError(404, "Execution job not found")
+        _validate_executor_job_binding(row, enrollment, machine_id, normalized_claim_id)
+        now = _now()
+        _assert_active_lease_locked(conn, row, now)
+
+        previous = _EXECUTOR_PHASE_PREVIOUS[phase]
+        if row["status"] != previous:
+            raise ExecutionJobError(
+                409, f"Execution phase out of order: expected {previous}, found {row['status']}"
+            )
+        now_text = now.isoformat()
+        next_lease = (now + timedelta(seconds=_execution_lease_seconds())).isoformat()
+        started_at = now_text if phase == "running" and not row["started_at"] else row["started_at"]
+        conn.execute(
+            """
+            UPDATE remediation_execution_jobs
+            SET status=?, started_at=?, heartbeat_at=?, lease_expires_at=?, updated_at=?
+            WHERE execution_id=? AND status=? AND claim_id=?
+            """,
+            (
+                phase,
+                started_at,
+                now_text,
+                next_lease,
+                now_text,
+                execution_id,
+                previous,
+                normalized_claim_id,
+            ),
+        )
+        conn.execute(
+            "UPDATE executor_enrollments SET last_seen_at=? "
+            "WHERE executor_id=? AND status='active'",
+            (now_text, enrollment["executor_id"]),
+        )
+        _append_audit(
+            conn,
+            execution_id=execution_id,
+            asset_key=row["asset_key"],
+            event_type="remediation.execution.phase_changed",
+            actor_type="executor",
+            actor_id=enrollment["executor_id"],
+            details={"from": previous, "to": phase, "lease_expires_at": next_lease},
+        )
+        updated = conn.execute(
+            "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
+            (execution_id,),
+        ).fetchone()
+        conn.commit()
+        return _public_job(updated)
+    except ExecutionJobError:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    except sqlite3.IntegrityError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise ExecutionJobError(409, f"Execution phase violates a storage constraint: {exc}") from exc
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def submit_execution_job_result(
+    enrollment: dict[str, Any],
+    execution_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist a single authenticated result; successful claims must be in verifying."""
+    _require_execution_control_plane()
+    if not isinstance(payload, dict):
+        raise ExecutionJobError(422, "Execution result must be an object")
+
+    machine_id = str(payload.get("machine_id") or "").strip()
+    try:
+        normalized_claim_id = str(uuid.UUID(str(payload.get("claim_id") or "")))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ExecutionJobError(422, "claim_id must be a valid UUID") from exc
+    if machine_id != str(enrollment.get("machine_id") or ""):
+        raise ExecutionJobError(403, "Executor machine_id does not match its enrolled host identity")
+
+    status = str(payload.get("status") or "")
+    allowed_results = {
+        "succeeded", "failed", "blocked", "stale", "interrupted_needs_reconciliation"
+    }
+    if status not in allowed_results:
+        raise ExecutionJobError(422, "Unsupported execution result status")
+
+    transaction_digest = str(payload.get("transaction_digest") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", transaction_digest):
+        raise ExecutionJobError(422, "transaction_digest must be a SHA-256 digest")
+
+    from .remediation_jobs import RemediationJobError, _assert_enrollment_active
+
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _assert_enrollment_active(conn, enrollment)
+        except RemediationJobError as exc:
+            raise ExecutionJobError(exc.status_code, exc.detail) from exc
+
+        row = conn.execute(
+            "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
+            (str(execution_id or ""),),
+        ).fetchone()
+        if row is None:
+            raise ExecutionJobError(404, "Execution job not found")
+        _validate_executor_job_binding(row, enrollment, machine_id, normalized_claim_id)
+        if row["status"] == "interrupted_needs_reconciliation":
+            raise ExecutionJobError(409, "Interrupted jobs require administrator reconciliation")
+        if row["status"] not in {"claimed", "preflight", "running", "verifying"}:
+            raise ExecutionJobError(409, "Execution job is not active")
+
+        now = _now()
+        _assert_active_lease_locked(conn, row, now)
+        current = str(row["status"])
+        allowed_from = {
+            "succeeded": {"verifying"},
+            "stale": {"claimed", "preflight"},
+            "blocked": {"claimed", "preflight"},
+            "failed": {"claimed", "preflight", "running", "verifying"},
+            "interrupted_needs_reconciliation": {"running", "verifying"},
+        }
+        if current not in allowed_from[status]:
+            raise ExecutionJobError(
+                409, f"Result {status} is not valid from execution state {current}"
+            )
+
+        request = _load_json(row["request_json"], {})
+        transaction = request.get("transaction") if isinstance(request, dict) else None
+        if status == "succeeded":
+            if transaction_digest != row["transaction_digest"]:
+                raise ExecutionJobError(409, "Successful result transaction digest differs from approval")
+            packages = payload.get("packages")
+            if not isinstance(transaction, list) or not isinstance(packages, list):
+                raise ExecutionJobError(422, "Successful result must include verified package records")
+            expected = {
+                str(item.get("package")): str(item.get("target_version"))
+                for item in transaction if isinstance(item, dict)
+            }
+            observed: dict[str, dict[str, Any]] = {}
+            for item in packages:
+                if not isinstance(item, dict):
+                    raise ExecutionJobError(422, "Package result entry is malformed")
+                name = str(item.get("package") or "")
+                if name in observed:
+                    raise ExecutionJobError(422, "Package result contains duplicate names")
+                observed[name] = item
+            if set(observed) != set(expected):
+                raise ExecutionJobError(409, "Successful result must verify every approved transaction package")
+            for name, target in expected.items():
+                item = observed[name]
+                if (
+                    item.get("expected_version") != target
+                    or item.get("observed_version") != target
+                    or item.get("status") != "updated"
+                ):
+                    raise ExecutionJobError(
+                        409, f"Successful result did not verify approved version for {name}"
+                    )
+            if payload.get("apt_exit_code") != 0 or payload.get("dpkg_audit") != "clean":
+                raise ExecutionJobError(409, "Successful result requires APT exit code 0 and clean DPKG audit")
+
+        result = {
+            "status": status,
+            "transaction_digest": transaction_digest,
+            "packages": payload.get("packages") or [],
+            "blocked_reasons": payload.get("blocked_reasons") or [],
+            "error_summary": str(payload.get("error_summary") or "")[:1000],
+            "apt_exit_code": payload.get("apt_exit_code"),
+            "apt_output": str(payload.get("apt_output") or "")[:8000],
+            "dpkg_audit": str(payload.get("dpkg_audit") or "")[:8000],
+        }
+        now_text = now.isoformat()
+        error_summary = result["error_summary"]
+        if not error_summary and result["blocked_reasons"]:
+            error_summary = str(result["blocked_reasons"][0])[:1000]
+        conn.execute(
+            """
+            UPDATE remediation_execution_jobs
+            SET status=?, updated_at=?, finished_at=?, result_json=?,
+                result_digest=?, error_summary=?
+            WHERE execution_id=? AND status=? AND claim_id=?
+            """,
+            (
+                status,
+                now_text,
+                now_text,
+                _canonical_json(result),
+                _digest(result),
+                error_summary,
+                execution_id,
+                current,
+                normalized_claim_id,
+            ),
+        )
+        _append_audit(
+            conn,
+            execution_id=execution_id,
+            asset_key=row["asset_key"],
+            event_type="remediation.execution.result_submitted",
+            actor_type="executor",
+            actor_id=enrollment["executor_id"],
+            details={
+                "from": current,
+                "to": status,
+                "transaction_digest": transaction_digest,
+                "result_digest": _digest(result),
+            },
+        )
+        updated = conn.execute(
+            "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
+            (execution_id,),
+        ).fetchone()
+        conn.commit()
+        return _public_job(updated)
+    except ExecutionJobError:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    except sqlite3.IntegrityError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise ExecutionJobError(409, f"Execution result violates a storage constraint: {exc}") from exc
     except Exception:
         if conn.in_transaction:
             conn.rollback()
