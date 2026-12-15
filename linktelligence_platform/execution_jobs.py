@@ -1181,6 +1181,8 @@ def submit_execution_job_result(
         except RemediationJobError as exc:
             raise ExecutionJobError(exc.status_code, exc.detail) from exc
 
+        candidate_digest = _digest(result)
+
         row = conn.execute(
             "SELECT * FROM remediation_execution_jobs WHERE execution_id=?",
             (str(execution_id or ""),),
@@ -1188,7 +1190,31 @@ def submit_execution_job_result(
         if row is None:
             raise ExecutionJobError(404, "Execution job not found")
         _validate_executor_job_binding(row, enrollment, machine_id, normalized_claim_id)
+        if row["status"] in _FINAL_STATES:
+            if row["status"] == status and row["result_digest"] == candidate_digest:
+                conn.commit()
+                return _public_job(row)
+            raise ExecutionJobError(409, "Execution job already has a different terminal result")
         if row["status"] == "interrupted_needs_reconciliation":
+            previous_event = conn.execute(
+                """
+                SELECT details_json FROM remediation_audit_events
+                WHERE aggregate_type='execution' AND aggregate_id=?
+                  AND event_type='remediation.execution.result_submitted'
+                ORDER BY event_id DESC LIMIT 1
+                """,
+                (execution_id,),
+            ).fetchone()
+            previous_details = _load_json(
+                previous_event["details_json"] if previous_event else "",
+                {},
+            )
+            if (
+                status == "interrupted_needs_reconciliation"
+                and previous_details.get("provisional_result") == result
+            ):
+                conn.commit()
+                return _public_job(row)
             raise ExecutionJobError(409, "Interrupted jobs require administrator reconciliation")
         if row["status"] not in {"claimed", "preflight", "running", "verifying"}:
             raise ExecutionJobError(409, "Execution job is not active")
@@ -1242,6 +1268,8 @@ def submit_execution_job_result(
                     )
             if payload.get("apt_exit_code") != 0 or payload.get("dpkg_audit") != "clean":
                 raise ExecutionJobError(409, "Successful result requires APT exit code 0 and clean DPKG audit")
+            if result["error_summary"] or result["blocked_reasons"]:
+                raise ExecutionJobError(409, "Successful result cannot contain errors or blocked reasons")
 
         result = {
             "status": status,
