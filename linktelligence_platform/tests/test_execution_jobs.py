@@ -387,13 +387,6 @@ def test_database_allows_prestart_expiry_but_rejects_claimed_cancellation(
     enrollment = authenticate_executor(token)
     assert enrollment is not None
 
-    with pytest.raises(sqlite3.IntegrityError, match="invalid execution job state transition"):
-        with _connect() as conn:
-            conn.execute(
-                "UPDATE remediation_execution_jobs SET status='cancelled' WHERE execution_id=?",
-                (job["execution_id"],),
-            )
-
     claim = claim_execution_job(
         enrollment,
         "execution-test-machine-id",
@@ -401,6 +394,13 @@ def test_database_allows_prestart_expiry_but_rejects_claimed_cancellation(
         "test-executor/0.1",
     )
     assert claim is not None
+
+    with pytest.raises(sqlite3.IntegrityError, match="invalid execution job state transition"):
+        with _connect() as conn:
+            conn.execute(
+                "UPDATE remediation_execution_jobs SET status='cancelled' WHERE execution_id=?",
+                (job["execution_id"],),
+            )
     with _connect() as conn:
         conn.execute(
             "UPDATE remediation_execution_jobs SET status='expired', finished_at=?, "
