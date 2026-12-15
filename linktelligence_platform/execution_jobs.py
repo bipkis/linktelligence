@@ -526,7 +526,7 @@ def create_execution_job(
                 "transaction_digest": simulation["transaction_digest"],
                 "transaction_entries": len(transaction),
                 "expires_at": expires_at,
-                "execution_commands_available": False,
+                "package_installation_requires_dual_opt_in": True,
             },
         )
         row = conn.execute(

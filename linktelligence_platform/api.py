@@ -37,6 +37,7 @@ from .storage import (
 )
 from .execution_jobs import (
     ExecutionJobError,
+    _execution_install_enabled,
     _require_execution_control_plane,
     advance_execution_job,
     cancel_execution_job,
@@ -163,7 +164,11 @@ def topology_latest() -> dict[str, Any]:
 @router.get("/assets", dependencies=[Depends(require_admin)])
 def assets(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
     items = list_assets(limit=limit)
-    return {"items": items, "count": len(items)}
+    return {
+        "items": items,
+        "count": len(items),
+        "execution_enabled": _execution_install_enabled(),
+    }
 
 
 @router.get("/assets/{asset_key}", dependencies=[Depends(require_admin)])
@@ -364,9 +369,10 @@ def remediation_execution_job_create(
     approval_id: str,
     payload: ExecutionJobCreateRequest,
 ) -> dict[str, Any]:
-    """Queue a host-bound job from an approved native APT simulation.
+    """Queue the separately authorized host-bound APT transaction.
 
-    This enables control-plane dispatch only. It does not authorize package installation.
+    This request does not run APT. Execution still requires the server-side and
+    host-local installation opt-ins plus successful host preflight.
     """
     try:
         _require_execution_control_plane()
@@ -378,8 +384,12 @@ def remediation_execution_job_create(
         )
         return {
             "job": job,
-            "execution_enabled": False,
-            "note": "The job is queued for control-plane dispatch only; package changes are not enabled.",
+            "execution_enabled": _execution_install_enabled(),
+            "note": (
+                "The job is queued. No package command is run by this request; "
+                "the enrolled worker may execute only when both server-side and "
+                "host-local installation opt-ins are enabled and preflight passes."
+            ),
         }
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -405,7 +415,7 @@ def remediation_execution_job_detail(execution_id: str) -> dict[str, Any]:
     item = get_execution_job(execution_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Execution job not found")
-    return {"job": item, "execution_enabled": False}
+    return {"job": item, "execution_enabled": _execution_install_enabled()}
 
 
 @router.post(
@@ -418,7 +428,7 @@ def remediation_execution_job_cancel(execution_id: str) -> dict[str, Any]:
             execution_id,
             actor_id=configured_admin_principal(),
         )
-        return {"job": job, "execution_enabled": False}
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -505,7 +515,7 @@ def executor_execution_job_heartbeat(
             payload.machine_id,
             payload.claim_id,
         )
-        return {"job": job, "execution_enabled": False}
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -541,7 +551,7 @@ def executor_execution_job_result(
             execution_id,
             payload.model_dump(),
         )
-        return {"job": job, "execution_enabled": True}
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -567,7 +577,7 @@ def remediation_execution_job_reconcile(
             },
             reconciliation=True,
         )
-        return {"job": job, "execution_enabled": False}
+        return {"job": job, "execution_enabled": _execution_install_enabled()}
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
