@@ -538,7 +538,11 @@ def executor_execution_job_phase(
             payload.claim_id,
             payload.phase,
         )
-        return {"job": job, "execution_enabled": True}
+        return {
+            "job": job,
+            "phase_accepted": True,
+            "execution_enabled": _execution_install_enabled(),
+        }
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 

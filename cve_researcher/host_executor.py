@@ -988,7 +988,7 @@ class ExecutorAPI:
                 "phase": phase,
             },
         )
-        if payload.get("execution_enabled") is not True or not isinstance(payload.get("job"), dict):
+        if payload.get("phase_accepted") is not True or not isinstance(payload.get("job"), dict):
             raise ExecutorAPIError(0, "API did not acknowledge the execution phase")
         return payload["job"]
 

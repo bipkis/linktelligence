@@ -723,6 +723,7 @@ def test_execution_worker_api_requires_server_gate_and_accepts_verified_result(
         assert heartbeat.json()["job"]["status"] == "running"
         assert heartbeat.json()["job"]["lease_expires_at"]
 
+        monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "false")
         verifying = client.post(
             f"{phase_base}/phase",
             headers=executor_headers,
@@ -733,6 +734,8 @@ def test_execution_worker_api_requires_server_gate_and_accepts_verified_result(
             },
         )
         assert verifying.status_code == 200, verifying.text
+        assert verifying.json()["phase_accepted"] is True
+        assert verifying.json()["execution_enabled"] is False
         assert verifying.json()["job"]["status"] == "verifying"
 
         transaction = job["transaction"]
