@@ -35,6 +35,8 @@ from cve_researcher.host_executor import (
 MAX_EXECUTION_PACKAGES = 100
 MAX_REQUESTED_PACKAGES = 20
 MAX_RESULT_OUTPUT_CHARS = 8000
+SUPPORTED_APT_EXECUTION_POLICY_VERSION = "phase2-apt-simulation-v1"
+URL_CREDENTIALS_RE = re.compile(r"(?i)\b(https?://)([^/\s:@]+)(?::([^/\s@]*))?@")
 FORBIDDEN_APT_ARGUMENTS = {
     "--allow-unauthenticated",
     "--allow-downgrades",
@@ -70,6 +72,11 @@ def _canonical_digest(value: Any) -> str:
         default=str,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _redact_apt_output(value: Any) -> str:
+    """Remove inline HTTP(S) URL userinfo before package-manager output is persisted."""
+    return URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", str(value or ""))
 
 
 def _parse_aware_datetime(value: Any) -> datetime | None:
@@ -267,8 +274,9 @@ class AptInstaller:
             expected_digest = str(job.get("transaction_digest") or "")
             if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
                 raise ExecutorBlocked("Execution job has an invalid transaction digest")
-            if not str(job.get("policy_version") or "").strip():
-                raise ExecutorBlocked("Execution job has no policy version")
+            policy_version = str(job.get("policy_version") or "").strip()
+            if policy_version != SUPPORTED_APT_EXECUTION_POLICY_VERSION:
+                raise ExecutorBlocked("Execution job uses an unsupported APT execution policy version")
 
             approved = _normalize_approved_transaction(job.get("transaction"))
             if _canonical_digest(approved) != expected_digest:
@@ -393,7 +401,7 @@ class AptInstaller:
                 error_summary=f"APT process outcome is uncertain: {type(exc).__name__}",
             )
 
-        bounded_output = str(install_result.output or "")[:MAX_RESULT_OUTPUT_CHARS]
+        bounded_output = _redact_apt_output(install_result.output)[:MAX_RESULT_OUTPUT_CHARS]
         phase_error = ""
         if phase_callback is not None:
             try:

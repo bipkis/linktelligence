@@ -402,3 +402,41 @@ def test_installer_requires_reconciliation_when_verifying_phase_is_not_acknowled
     assert result.status == "interrupted_needs_reconciliation"
     assert result.dpkg_audit == "clean"
     assert "Could not record verifying phase" in result.error_summary
+
+ 
+def test_installer_rejects_unknown_execution_policy_before_apt():
+    runner_calls = []
+    installer = AptInstaller(
+        simulator=FakeSimulator(),
+        install_runner=lambda *args: runner_calls.append(args),
+    )
+    result = installer.execute(
+        _job(policy_version="phase3-unknown-policy"),
+        MACHINE_ID,
+        server_execution_enabled=True,
+        local_execution_enabled=True,
+    )
+    assert result.status == "blocked"
+    assert "unsupported APT execution policy version" in result.blocked_reasons[0]
+    assert runner_calls == []
+
+
+def test_installer_redacts_url_credentials_from_apt_output(monkeypatch):
+    _patch_host(monkeypatch)
+    installer = AptInstaller(
+        simulator=FakeSimulator(),
+        install_runner=lambda *args: CommandResult(
+            0,
+            "Fetched https://apt-user:top-secret@repo.example/debian package index",
+        ),
+    )
+    result = installer.execute(
+        _job(),
+        MACHINE_ID,
+        server_execution_enabled=True,
+        local_execution_enabled=True,
+    )
+    assert result.status == "succeeded"
+    assert "top-secret" not in result.apt_output
+    assert "apt-user" not in result.apt_output
+    assert "https://[REDACTED]@repo.example" in result.apt_output

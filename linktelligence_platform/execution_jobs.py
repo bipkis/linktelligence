@@ -44,6 +44,7 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 }
 
 _FINAL_STATES = {"succeeded", "failed", "blocked", "stale", "cancelled", "expired"}
+SUPPORTED_APT_EXECUTION_POLICY_VERSION = "phase2-apt-simulation-v1"
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -420,8 +421,10 @@ def create_execution_job(
 
         machine_id = str(request.get("machine_id") or "")
         policy_version = str(request.get("policy_version") or "")
-        if not machine_id or not policy_version:
-            raise ExecutionJobError(409, "Simulation is missing host identity or policy version")
+        if not machine_id:
+            raise ExecutionJobError(409, "Simulation is missing host identity")
+        if policy_version != SUPPORTED_APT_EXECUTION_POLICY_VERSION:
+            raise ExecutionJobError(409, "Simulation uses an unsupported APT execution policy version")
 
         active = conn.execute(
             """
@@ -1231,6 +1234,7 @@ def advance_execution_job(
                     or simulation["transaction_digest"] != row["transaction_digest"]
                     or simulation_expiry is None or simulation_expiry <= now
                     or authorization_expiry is None or authorization_expiry <= now
+                    or row["policy_version"] != SUPPORTED_APT_EXECUTION_POLICY_VERSION
                 ):
                     raise ExecutionJobError(409, "Approved execution authorization has expired or changed")
                 _validate_simulation_for_decision(

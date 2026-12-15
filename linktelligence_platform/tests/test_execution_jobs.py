@@ -1029,6 +1029,31 @@ def test_execution_revalidates_approval_and_findings_before_running(
     assert stored["result"]["reapproval_required"] is True
 
 
+
+def test_execution_job_rejects_unknown_simulation_policy(tmp_path, monkeypatch):
+    _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE remediation_simulations SET request_json=? WHERE simulation_id=?",
+            (
+                json.dumps({
+                    "asset_key": "test",
+                    "machine_id": "execution-test-machine-id",
+                    "policy_version": "phase3-unknown-policy",
+                }),
+                approval["simulation_id"],
+            ),
+        )
+        conn.commit()
+
+    with pytest.raises(ExecutionJobError, match="unsupported APT execution policy"):
+        create_execution_job(
+            approval["approval_id"],
+            "execution-unknown-policy-0001",
+            "execution-test-admin",
+        )
+
+
 def test_execution_phase_order_and_terminal_result_validation(
     tmp_path, monkeypatch
 ):
