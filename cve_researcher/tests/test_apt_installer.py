@@ -321,3 +321,84 @@ def test_installer_rejects_expired_claim_lease():
 
     assert result.status == "blocked"
     assert "claim lease" in result.blocked_reasons[0]
+
+
+
+def test_installer_reports_preflight_running_and_verifying_phases(monkeypatch):
+    _patch_host(monkeypatch)
+    phases = []
+    installer = AptInstaller(
+        simulator=FakeSimulator(),
+        install_runner=lambda *args: CommandResult(0, "APT completed"),
+    )
+
+    result = installer.execute(
+        _job(),
+        MACHINE_ID,
+        server_execution_enabled=True,
+        local_execution_enabled=True,
+        phase_callback=phases.append,
+        lease_expires_at_provider=lambda: (
+            datetime.now(timezone.utc) + timedelta(seconds=60)
+        ).isoformat(),
+    )
+
+    assert result.status == "succeeded"
+    assert phases == ["preflight", "running", "verifying"]
+
+
+def test_installer_does_not_start_apt_when_running_phase_is_not_acknowledged(
+    monkeypatch,
+):
+    _patch_host(monkeypatch)
+    runner_calls = []
+
+    def phase_callback(phase):
+        if phase == "running":
+            raise RuntimeError("API did not accept running phase")
+
+    installer = AptInstaller(
+        simulator=FakeSimulator(),
+        install_runner=lambda *args: runner_calls.append(args),
+    )
+
+    with pytest.raises(RuntimeError, match="did not accept running"):
+        installer.execute(
+            _job(),
+            MACHINE_ID,
+            server_execution_enabled=True,
+            local_execution_enabled=True,
+            phase_callback=phase_callback,
+        )
+
+    assert runner_calls == []
+
+
+def test_installer_requires_reconciliation_when_verifying_phase_is_not_acknowledged(
+    monkeypatch,
+):
+    _patch_host(monkeypatch)
+    phases = []
+
+    def phase_callback(phase):
+        phases.append(phase)
+        if phase == "verifying":
+            raise RuntimeError("verifying phase API unavailable")
+
+    installer = AptInstaller(
+        simulator=FakeSimulator(),
+        install_runner=lambda *args: CommandResult(0, "APT completed"),
+    )
+
+    result = installer.execute(
+        _job(),
+        MACHINE_ID,
+        server_execution_enabled=True,
+        local_execution_enabled=True,
+        phase_callback=phase_callback,
+    )
+
+    assert phases == ["preflight", "running", "verifying"]
+    assert result.status == "interrupted_needs_reconciliation"
+    assert result.dpkg_audit == "clean"
+    assert "Could not record verifying phase" in result.error_summary
