@@ -263,7 +263,7 @@ running does not interrupt APT and does not block verification/result submission
 service receives
 `REMEDIATION_EXECUTION_MODE`, `REMEDIATION_EXECUTION_LEASE_SECONDS` and
 `REMEDIATION_APT_INSTALL_ENABLED` from `.env`; recreate the API container after changing
-them. Keep the installation flag false outside a disposable Debian 13 amd64/arm64 test
+them. Keep the installation flag false outside a disposable Debian or Ubuntu amd64/arm64 test
 environment.
 
 The native host credential file has a second, independent local opt-in. The default is
@@ -284,7 +284,7 @@ false, and the ordinary simulation worker ignores it:
 The execution-only worker refuses to start unless this field is the JSON boolean
 `true`. The file must remain root-owned with mode `0600`. It also requires a valid
 host-scoped executor token and HTTPS for non-loopback API URLs. The installer accepts
-only the `phase2-apt-simulation-v1` execution policy; unknown policy versions fail closed.
+only the `apt-platform-v2` execution policy; unknown policy versions fail closed.
 Inline HTTP(S) URL userinfo is redacted from captured APT output before it is sent to the API.
 
 **Do not enable both gates or run the execution-only worker on the main Linktelligence
@@ -293,7 +293,35 @@ host.** The current systemd unit
 the host filesystem read-only. It is not suitable for package installation and must not
 be repurposed for this worker.
 
-### Scheduled installation on a disposable Debian 13 VM
+### Supported APT releases
+
+The native executor accepts the following exact OS identities on **amd64 and arm64**.
+The API and both host workers share the allowlist in `cve_researcher/apt_platform.py`.
+
+| ID | VERSION_ID | Codename |
+|---|---|---|
+| debian | 10 | buster |
+| debian | 11 | bullseye |
+| debian | 12 | bookworm |
+| debian | 13 | trixie |
+| ubuntu | 22.04 | jammy |
+| ubuntu | 24.04 | noble |
+
+The matrix is covered by simulated host tests. Validate the installed Python, APT,
+DPKG and systemd versions on a disposable VM for each release before deployment.
+No distribution upgrade, repository change or extended support subscription is performed.
+[Debian 10 LTS ended in June 2024](https://www.debian.org/News/2024/20240615).
+Older releases may need separately maintained repositories with current trusted indexes
+and an actual fixed candidate. An archived package list alone cannot provide this.
+
+**Upgrading from v1** — Stop polling, allow active jobs to finish and cancel pending
+installations. Deploy the API and both workers together, including `apt_platform.py`.
+Restart the simulation service. Existing enrollments can be reused for unchanged hosts.
+Create fresh simulations and approvals. The new policy binds each job to the OS ID,
+release, codename and architecture. Both the inventory and the host must match.
+Old jobs remain readable but cannot be installed by the new worker.
+
+### Scheduled installation on a disposable VM
 
 1. Take a snapshot. Use a Grype host report with a stable machine ID and fresh APT
    evidence. Network-only findings and hosts without an enrolled executor are unsupported.
@@ -306,7 +334,7 @@ be repurposed for this worker.
    `/opt/linktelligence` tree is root-owned and only root can write to it.
 
 ```bash
-sudo install -o root -g root -m 0644 cve_researcher/{__init__,host_executor,execution_worker,apt_installer}.py /opt/linktelligence/cve_researcher/
+sudo install -o root -g root -m 0644 cve_researcher/{__init__,apt_platform,host_executor,execution_worker,apt_installer}.py /opt/linktelligence/cve_researcher/
 sudo install -o root -g root -m 0644 systemd/linktelligence-remediation-install.{service,timer} /etc/systemd/system/
 sudo systemd-analyze verify /etc/systemd/system/linktelligence-remediation-install.{service,timer}
 sudo systemctl daemon-reload
@@ -395,7 +423,7 @@ python -m pytest -v linktelligence_platform/tests/test_remediation_jobs.py
 
 ## Phase 2: native APT simulation-only Host Executor
 
-Phase 2 adds a separate native worker for **Debian 13 amd64 and arm64**. It is not part of the
+Phase 2 adds a separate native worker for **Debian and Ubuntu on amd64 and arm64**. It is not part of the
 API container and is not an extension of the read-only Grype scanner. The worker polls
 the API over HTTPS (HTTP is accepted only for loopback), verifies the local
 `/etc/machine-id`, OS release, dpkg architecture, installed package versions, held
@@ -448,12 +476,13 @@ source before installing it.
 
 ### Install files (do not start the service yet)
 
-From the repository checkout on the Debian 13 amd64 or arm64 target host:
+From the repository checkout on a supported Debian or Ubuntu target host:
 
 ```bash
 sudo install -d -o root -g root -m 0755 /opt/linktelligence/cve_researcher
 sudo install -d -o root -g root -m 0700 /etc/linktelligence-executor
 
+sudo install -o root -g root -m 0644 cve_researcher/apt_platform.py /opt/linktelligence/cve_researcher/
 sudo install -o root -g root -m 0755 \
   cve_researcher/host_executor.py \
   /opt/linktelligence/cve_researcher/host_executor.py
@@ -505,6 +534,10 @@ files exist below the APT lists directory. It validates each local `InRelease`/`
 Date and honors `Valid-Until` when present. For repositories that omit `Valid-Until`,
 Linktelligence applies a stricter 30-day maximum age by default (configurable with
 `apt_list_max_age_seconds`); this is stricter than APT's default `Acquire::Max-ValidTime=0`.
+The only age exception is an active official base archive with the host's codename
+and no `Valid-Until`. It must have a matching fresh security archive with a trusted
+binary Packages index. Expired metadata, stale updates and stale third-party repositories
+still block the transaction.
 It deliberately does not use individual Package/Translation/icon file mtimes as a freshness
 signal, because unchanged indexes can remain untouched after a successful `apt-get update`.
 A job expires after one hour; local command timeout is capped at 900 seconds. It also holds

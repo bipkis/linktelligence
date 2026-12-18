@@ -96,6 +96,7 @@ class ExecutionJob(BaseModel):
 
     transaction: list[ExecutionPackage] = Field(min_length=1, max_length=100)
     # Empty only for backward-compatible rows created before this field existed.
+    platform: dict[str, str] = Field(default_factory=dict)
     requested_packages: list[ExecutionTarget] = Field(default_factory=list, max_length=20)
     claim_id: str | None = None
     worker_version: str = ""

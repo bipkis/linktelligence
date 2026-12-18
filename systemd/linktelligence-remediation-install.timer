@@ -1,5 +1,5 @@
 [Unit]
-Description=Poll Linktelligence for authorized APT upgrades (Debian 13 lab)
+Description=Poll Linktelligence for authorized APT upgrades (Debian/Ubuntu lab)
 
 [Timer]
 OnActiveSec=15s

@@ -1,4 +1,4 @@
-"""Native, simulation-only host executor for Debian 13 amd64 and arm64.
+"""Native, simulation-only host executor for Debian and Ubuntu on amd64 and arm64.
 
 This worker has no installation or package-writing code path. It reads local
 package state, inspects downloaded APT index targets, and uses apt-get simulation
@@ -26,6 +26,12 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
+
+
+if __package__:
+    from .apt_platform import APT_POLICY, apt_platform
+else:  # Simulation-only systemd service runs this file directly.
+    from apt_platform import APT_POLICY, apt_platform
 
 
 LOG = logging.getLogger("linktelligence.host_executor")
@@ -411,18 +417,27 @@ def _check_supported_host(
     machine_id_path: str | Path,
     os_release_path: str | Path,
     timeout: int,
+    expected_platform: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     machine_id = read_machine_id(machine_id_path)
     release = read_os_release(os_release_path)
-    if release.get("ID", "").lower() != "debian" or release.get("VERSION_ID") != "13":
-        raise ExecutorBlocked("Phase 2 supports Debian 13 only")
     architecture_values = _run_command(
         paths.dpkg,
         ["--print-architecture"],
         timeout=min(timeout, 10),
     ).output.strip().splitlines()
     if len(architecture_values) != 1 or architecture_values[0] not in {"amd64", "arm64"}:
-        raise ExecutorBlocked("Phase 2 supports Debian amd64 and arm64 only")
+        raise ExecutorBlocked("Native APT execution supports amd64 and arm64 only")
+    try:
+        actual = apt_platform(
+            release.get("ID"), release.get("VERSION_ID"),
+            release.get("VERSION_CODENAME") or release.get("UBUNTU_CODENAME"),
+            architecture_values[0],
+        )
+    except ValueError as exc:
+        raise ExecutorBlocked(str(exc)) from exc
+    if expected_platform is not None and actual != expected_platform:
+        raise ExecutorBlocked("Local operating system or architecture differs from the plan")
     return machine_id, architecture_values[0]
 
 
@@ -460,7 +475,7 @@ def _apt_release_fields(path: Path) -> dict[str, str]:
             continue
         name, value = line.split(":", 1)
         key = name.strip().lower()
-        if key in {"date", "valid-until"}:
+        if key in {"date", "valid-until", "origin", "suite", "codename"}:
             if key in fields:
                 raise ExecutorBlocked(
                     f"APT Release metadata contains duplicate {name} fields: {path.name}"
@@ -475,6 +490,7 @@ def _check_apt_lists_fresh(
     now: float | None = None,
     *,
     apt_get: str = "/usr/bin/apt-get",
+    platform: dict[str, str] | None = None,
     timeout: int = 20,
 ) -> None:
     root = Path(lists_dir)
@@ -535,6 +551,13 @@ def _check_apt_lists_fresh(
         raise ExecutorBlocked("APT Release metadata is missing; refresh package metadata")
 
     timestamp = time.time() if now is None else now
+    # Stable distribution archives can retain their original publication date.
+    # A static base is usable only alongside a fresh, trusted security index.
+    platform = platform or {}
+    distro = platform.get("os_id")
+    codename = platform.get("os_codename")
+    static_base = False
+    fresh_security = False
     for release_path in release_files:
         fields = _apt_release_fields(release_path)
         raw_date = fields.get("date")
@@ -563,13 +586,38 @@ def _check_apt_lists_fresh(
                 )
             expiry = min(expiry, valid_until)
 
+        prefix = release_path.name.rsplit("_", 1)[0] + "_"
+        active = any(target.name.startswith(prefix) for target in targets)
+        official = active and distro in {"ubuntu", "debian"} and (
+            fields.get("origin", "").lower() == distro
+        )
+        suite = fields.get("suite", "")
+        name = fields.get("codename", "")
+        if official and codename and timestamp <= expiry:
+            if distro == "ubuntu" and name == codename and suite == codename + "-security":
+                fresh_security = True
+            if distro == "debian" and name == codename + "-security" and suite.endswith("-security"):
+                fresh_security = True
+
         if timestamp > expiry:
+            if (
+                official and codename and name == codename and "valid-until" not in fields
+                and (
+                    (distro == "ubuntu" and suite == codename)
+                    or (distro == "debian" and suite in {"stable", "oldstable", "oldoldstable"})
+                )
+            ):
+                static_base = True
+                continue
             reason = "Valid-Until has expired" if raw_valid_until and expiry == valid_until else (
                 f"Release Date exceeds the {max_age_seconds}-second maximum age"
             )
             raise ExecutorBlocked(
                 f"APT Release metadata is stale ({reason}): {release_path.name}"
             )
+
+    if static_base and not fresh_security:
+        raise ExecutorBlocked("An old base archive requires a fresh matching security index")
 
 
 def _installed_package(
@@ -748,11 +796,14 @@ class AptSimulator:
             lock_descriptors = _acquire_package_manager_read_locks(
                 self.package_manager_lock_paths
             )
+            if request.get("policy_version") != APT_POLICY or not request.get("platform"):
+                raise ExecutorBlocked("A new platform-bound simulation request is required")
             machine_id, architecture = _check_supported_host(
                 self.paths,
                 self.machine_id_path,
                 self.os_release_path,
                 self.command_timeout_seconds,
+                request["platform"],
             )
             if machine_id != str(expected_machine_id or "").strip().lower():
                 raise ExecutorBlocked("Local machine-id does not match the enrolled asset")
@@ -769,6 +820,7 @@ class AptSimulator:
                 self.apt_lists_dir,
                 self.apt_list_max_age_seconds,
                 apt_get=self.paths.apt_get,
+                platform=request["platform"],
                 timeout=self.command_timeout_seconds,
             )
 
@@ -1060,7 +1112,7 @@ class HostExecutor:
             min(self.config.command_timeout_seconds, 10),
         )
         if architecture not in {"amd64", "arm64"}:
-            raise ExecutorBlocked("Phase 2 supports Debian amd64 and arm64 only")
+            raise ExecutorBlocked("Native APT execution supports amd64 and arm64 only")
         job = self.api.claim(machine_id)
         if job is None:
             return False
@@ -1129,7 +1181,7 @@ class HostExecutor:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Linktelligence Debian 13 amd64/arm64 APT simulation-only host executor"
+        description="Linktelligence Debian/Ubuntu amd64/arm64 APT simulation-only host executor"
     )
     parser.add_argument(
         "--config",

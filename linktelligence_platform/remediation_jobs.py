@@ -17,6 +17,7 @@ from typing import Any
 
 from fastapi import Header, HTTPException
 
+from cve_researcher.apt_platform import APT_POLICY, apt_platform
 from . import storage
 from .remediation import _ensure_plan_table, _normalize_architecture
 
@@ -172,6 +173,13 @@ def _get_machine_id(conn, asset_key: str) -> str:
     return identities[0]
 
 
+def _asset_platform(asset, metadata: dict[str, Any]) -> dict[str, str]:
+    return apt_platform(
+        metadata.get("os_id"), asset["os_version"], metadata.get("os_codename"),
+        _normalize_architecture(asset["architecture"]),
+    )
+
+
 def enroll_executor(asset_key: str) -> dict[str, Any]:
     """Issue a one-time host-scoped token. Raw token material is never persisted."""
     active_mode = _require_executor_mode()
@@ -187,18 +195,10 @@ def enroll_executor(asset_key: str) -> dict[str, Any]:
             raise RemediationJobError(404, "Asset not found")
         if active_mode == APT_SIMULATION_MODE:
             metadata = _load_json(asset["metadata_json"], {})
-            os_id = str(metadata.get("os_id") or "").strip().lower()
-            os_version = str(asset["os_version"] or "").strip()
-            architecture = _normalize_architecture(asset["architecture"])
-            if (
-                os_id != "debian"
-                or os_version != "13"
-                or architecture not in {"amd64", "arm64"}
-            ):
-                raise RemediationJobError(
-                    422,
-                    "Native APT Executor enrollment supports Debian 13 amd64 and arm64 only",
-                )
+            try:
+                _asset_platform(asset, metadata)
+            except ValueError as exc:
+                raise RemediationJobError(422, str(exc)) from exc
         machine_id = _get_machine_id(conn, asset_key)
         if not machine_id:
             raise RemediationJobError(
@@ -351,7 +351,9 @@ def require_executor(
     return enrollment
 
 
-def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def _validate_plan_current(
+    conn, plan: dict[str, Any], mode: str,
+) -> tuple[str, dict[str, Any]]:
     """Fail closed unless plan, APT snapshot, findings and enrolled host still agree."""
     asset_key = str(plan.get("asset", {}).get("asset_key") or "")
     if not asset_key:
@@ -375,6 +377,16 @@ def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, A
         raise RemediationJobError(409, "Asset architecture changed since the plan was created")
 
     metadata = _load_json(asset["metadata_json"], {})
+    binding = {}
+    if mode == APT_SIMULATION_MODE:
+        try:
+            platform = _asset_platform(asset, metadata)
+            planned = _asset_platform(plan["asset"], plan["asset"])
+        except ValueError as exc:
+            raise RemediationJobError(409, str(exc)) from exc
+        if planned != platform:
+            raise RemediationJobError(409, "Operating system changed since the plan was created")
+        binding["platform"] = platform
     apt_policy = metadata.get("apt_policy") if isinstance(metadata.get("apt_policy"), dict) else {}
     if str(apt_policy.get("status") or "").lower() != "checked":
         raise RemediationJobError(409, "Current host APT metadata is not checked")
@@ -526,10 +538,12 @@ def _validate_plan_current(conn, plan: dict[str, Any]) -> tuple[str, dict[str, A
 
     package_targets.sort(key=lambda value: value["package"])
     return machine_id, {
+        **binding,
         "asset_key": asset_key,
         "machine_id": machine_id,
         "packages": package_targets,
-        "policy_version": "phase1-mock-v1",
+        "executor_mode": mode,
+        "policy_version": APT_POLICY if mode == APT_SIMULATION_MODE else "phase1-mock-v1",
     }
 
 
@@ -574,9 +588,7 @@ def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
             conn.commit()
             return result
 
-        machine_id, request = _validate_plan_current(conn, plan)
-        request["executor_mode"] = executor_mode
-        request["policy_version"] = "phase2-apt-simulation-v1" if executor_mode == APT_SIMULATION_MODE else "phase1-mock-v1"
+        machine_id, request = _validate_plan_current(conn, plan, executor_mode)
         enrollment = conn.execute(
             "SELECT executor_id FROM executor_enrollments "
             "WHERE asset_key=? AND machine_id=? AND status='active'",
@@ -1040,11 +1052,7 @@ def _validate_simulation_for_decision(conn, simulation: Any, expected_mode: str)
     if _digest(plan) != simulation["plan_digest"]:
         raise RemediationJobError(409, "Plan changed after simulation; request a new simulation")
 
-    machine_id, current_request = _validate_plan_current(conn, plan)
-    current_request["executor_mode"] = expected_mode
-    current_request["policy_version"] = (
-        "phase2-apt-simulation-v1" if expected_mode == APT_SIMULATION_MODE else "phase1-mock-v1"
-    )
+    machine_id, current_request = _validate_plan_current(conn, plan, expected_mode)
     if machine_id != request.get("machine_id") or _digest(current_request) != _digest(request):
         raise RemediationJobError(
             409, "Host identity, APT metadata, findings or remediation policy changed after simulation"
@@ -1308,7 +1316,7 @@ def approve_simulation(
         plan = _load_json(plan_row["plan_json"], {})
         if _digest(plan) != simulation["plan_digest"]:
             raise RemediationJobError(409, "Plan changed after simulation; request a new simulation")
-        _validate_plan_current(conn, plan)
+        _validate_plan_current(conn, plan, MOCK_MODE)
 
         existing_sim_approval = conn.execute(
             "SELECT approval_id FROM remediation_approvals WHERE simulation_id=?",

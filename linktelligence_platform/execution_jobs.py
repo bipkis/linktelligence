@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from cve_researcher.apt_platform import APT_POLICY
 from . import storage
 from .execution_models import ExecutionJob, ExecutionStatus
 
@@ -44,7 +45,6 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 }
 
 _FINAL_STATES = {"succeeded", "failed", "blocked", "stale", "cancelled", "expired"}
-SUPPORTED_APT_EXECUTION_POLICY_VERSION = "phase2-apt-simulation-v1"
 
 
 def _now() -> datetime:
@@ -137,6 +137,7 @@ def _public_job(row: sqlite3.Row) -> dict[str, Any]:
         "idempotency_key": row["idempotency_key"],
         "status": row["status"],
         "transaction": request.get("transaction") or [],
+        "platform": request.get("platform") or {},
         "requested_packages": request.get("requested_packages") or [],
         "claim_id": row["claim_id"],
         "worker_version": row["worker_version"],
@@ -345,7 +346,7 @@ def create_execution_job(
         simulation_request = _load_json(simulation["request_json"], {})
         if (
             not isinstance(simulation_request, dict)
-            or simulation_request.get("policy_version") != SUPPORTED_APT_EXECUTION_POLICY_VERSION
+            or simulation_request.get("policy_version") != APT_POLICY
         ):
             raise ExecutionJobError(409, "Simulation uses an unsupported APT execution policy version")
         if (
@@ -431,7 +432,7 @@ def create_execution_job(
         policy_version = str(request.get("policy_version") or "")
         if not machine_id:
             raise ExecutionJobError(409, "Simulation is missing host identity")
-        if policy_version != SUPPORTED_APT_EXECUTION_POLICY_VERSION:
+        if policy_version != APT_POLICY:
             raise ExecutionJobError(409, "Simulation uses an unsupported APT execution policy version")
 
         active = conn.execute(
@@ -464,6 +465,7 @@ def create_execution_job(
             "transaction_digest": simulation["transaction_digest"],
             "policy_version": policy_version,
             "transaction": transaction,
+            "platform": request["platform"],
             "requested_packages": requested_packages,
         }
 
@@ -855,6 +857,8 @@ def claim_execution_job(
         request = _load_json(row["request_json"], {})
         if (
             not isinstance(request, dict)
+            or row["policy_version"] != APT_POLICY
+            or not request.get("platform")
             or request.get("machine_id") != machine_id
             or request.get("executor_id") != enrollment["executor_id"]
             or request.get("asset_key") != enrollment["asset_key"]
@@ -1238,7 +1242,7 @@ def advance_execution_job(
                     or simulation["transaction_digest"] != row["transaction_digest"]
                     or simulation_expiry is None or simulation_expiry <= now
                     or authorization_expiry is None or authorization_expiry <= now
-                    or row["policy_version"] != SUPPORTED_APT_EXECUTION_POLICY_VERSION
+                    or row["policy_version"] != APT_POLICY
                 ):
                     raise ExecutionJobError(409, "Approved execution authorization has expired or changed")
                 _validate_simulation_for_decision(

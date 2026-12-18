@@ -1,6 +1,6 @@
 [Unit]
-Description=Linktelligence Debian amd64/arm64 APT Simulation Executor (simulation only)
-Documentation=https://github.com/bipkis/linktelligence/blob/feature/cve_autofixer/README_PLATFORM.md
+Description=Linktelligence Debian/Ubuntu amd64/arm64 APT Simulation Executor (simulation only)
+Documentation=https://github.com/bipkis/linktelligence/blob/feature/remediation-execution-jobs/README_PLATFORM.md
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=10min

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from cve_researcher.apt_platform import APT_POLICY
 from cve_researcher.host_executor import (
     AptSimulator,
     CommandResult,
@@ -35,7 +36,6 @@ from cve_researcher.host_executor import (
 MAX_EXECUTION_PACKAGES = 100
 MAX_REQUESTED_PACKAGES = 20
 MAX_RESULT_OUTPUT_CHARS = 8000
-SUPPORTED_APT_EXECUTION_POLICY_VERSION = "phase2-apt-simulation-v1"
 URL_CREDENTIALS_RE = re.compile(r"(?i)\b(https?://)([^/\s:@]+)(?::([^/\s@]*))?@")
 FORBIDDEN_APT_ARGUMENTS = {
     "--allow-unauthenticated",
@@ -275,7 +275,7 @@ class AptInstaller:
             if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
                 raise ExecutorBlocked("Execution job has an invalid transaction digest")
             policy_version = str(job.get("policy_version") or "").strip()
-            if policy_version != SUPPORTED_APT_EXECUTION_POLICY_VERSION:
+            if policy_version != APT_POLICY:
                 raise ExecutorBlocked("Execution job uses an unsupported APT execution policy version")
 
             approved = _normalize_approved_transaction(job.get("transaction"))
@@ -286,16 +286,19 @@ class AptInstaller:
                 approved,
             )
 
+            if not job.get("platform"):
+                raise ExecutorBlocked("Execution job is missing its platform binding")
             actual_machine_id, architecture = _check_supported_host(
                 self.simulator.paths,
                 self.machine_id_path,
                 self.os_release_path,
                 min(self.command_timeout_seconds, 10),
+                job["platform"],
             )
             if actual_machine_id.lower() != machine_id:
                 raise ExecutorBlocked("Local machine-id does not match the claimed host")
             if architecture not in {"amd64", "arm64"}:
-                raise ExecutorBlocked("Package execution supports Debian amd64 and arm64 only")
+                raise ExecutorBlocked("Package execution supports amd64 and arm64 only")
 
             # The API must acknowledge preflight before any further work. A lost
             # lease or revoked credential therefore stops the job before APT changes state.
@@ -305,7 +308,8 @@ class AptInstaller:
             # Re-run the exact original selection. APT's complete dependency transaction
             # must remain byte-for-byte equivalent at the canonical JSON level.
             preflight = self.simulator.simulate(
-                {"machine_id": machine_id, "packages": requested},
+                {"machine_id": machine_id, "packages": requested,
+                 "platform": job["platform"], "policy_version": policy_version},
                 machine_id,
             )
             if preflight.result_status != "passed":

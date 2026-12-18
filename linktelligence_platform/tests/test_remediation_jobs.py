@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import sys
-from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gnn_prototype"))
-import server  # noqa: E402
+from linktelligence_platform.api import executor_router, router
 
 from linktelligence_platform.remediation import create_draft_plan
 from linktelligence_platform.storage import (
@@ -19,6 +17,10 @@ from linktelligence_platform.storage import (
     utc_now,
 )
 
+
+app = FastAPI()
+app.include_router(router)
+app.include_router(executor_router)
 
 ADMIN_KEY = "phase1-admin-test-key"
 def _prepare_plan(
@@ -124,7 +126,7 @@ def test_native_arm64_executor_accepts_legacy_aarch64_asset_architecture(
     )
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         assert enrollment["status"] == "active"
 
@@ -141,7 +143,7 @@ def test_mock_executor_workflow_is_host_bound_idempotent_and_non_executable(
     tmp_path, monkeypatch
 ):
     db, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         # Admin and executor credentials are separate trust domains.
         assert client.post(
             "/api/v1/platform/remediation/executors/enrollments",
@@ -305,7 +307,7 @@ def test_mock_executor_blocks_removals_and_cannot_approve_blocked_simulation(
     tmp_path, monkeypatch
 ):
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         token = enrollment["token"]
         simulation = _queue_simulation(client, plan["plan_id"], "simulation-key-unsafe")
@@ -364,7 +366,7 @@ def test_mock_simulation_rejects_stale_apt_policy_snapshot(tmp_path, monkeypatch
         )
         conn.commit()
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         _enroll(client, asset_key)
         response = client.post(
             f"/api/v1/platform/remediation/plans/{plan['plan_id']}/simulate",
@@ -377,7 +379,7 @@ def test_mock_simulation_rejects_stale_apt_policy_snapshot(tmp_path, monkeypatch
 
 def test_remediation_audit_events_are_append_only(tmp_path, monkeypatch):
     db, asset_key, _ = _prepare_plan(tmp_path, monkeypatch)
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         _enroll(client, asset_key)
 
     with _connect() as conn:
@@ -403,7 +405,7 @@ def test_remediation_snapshots_and_simulation_transitions_are_guarded(
     tmp_path, monkeypatch
 ):
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         _enroll(client, asset_key)
         simulation = _queue_simulation(
             client, plan["plan_id"], "simulation-key-immutable"
@@ -436,7 +438,7 @@ def test_remediation_mock_workflow_is_disabled_without_explicit_opt_in(
 ):
     _, asset_key, _ = _prepare_plan(tmp_path, monkeypatch)
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "disabled")
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         response = client.post(
             "/api/v1/platform/remediation/executors/enrollments",
             headers=_admin_headers(),
@@ -462,7 +464,7 @@ def test_mock_simulation_rejects_changed_grype_fix_state(tmp_path, monkeypatch):
         )
         conn.commit()
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         _enroll(client, asset_key)
         response = client.post(
             f"/api/v1/platform/remediation/plans/{plan['plan_id']}/simulate",
@@ -477,7 +479,7 @@ def test_revoked_executor_cannot_receive_approval_for_a_passed_simulation(
     tmp_path, monkeypatch
 ):
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         token = enrollment["token"]
         executor_id = enrollment["executor_id"]
@@ -538,7 +540,7 @@ def test_apt_simulation_mode_supports_simulation_only_approval(
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         token = enrollment["token"]
         simulation = _queue_simulation(
@@ -630,7 +632,7 @@ def test_apt_simulation_worker_blocked_result_can_be_persisted_without_transacti
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         token = enrollment["token"]
         simulation = _queue_simulation(
@@ -666,7 +668,7 @@ def test_native_simulation_can_be_rejected_and_decisions_are_exclusive(
 ):
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         token = enrollment["token"]
         simulation = _queue_simulation(client, plan["plan_id"], "apt-simulation-reject-0001")
@@ -724,7 +726,7 @@ def test_native_approval_is_blocked_when_apt_candidate_changes_after_simulation(
 ):
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
     monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         token = enrollment["token"]
         simulation = _queue_simulation(client, plan["plan_id"], "apt-simulation-stale-approval")
@@ -772,7 +774,7 @@ def test_executor_cannot_claim_a_second_job_while_one_is_running(
     tmp_path, monkeypatch
 ):
     _, asset_key, plan = _prepare_plan(tmp_path, monkeypatch)
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         enrollment = _enroll(client, asset_key)
         token = enrollment["token"]
         first = _queue_simulation(

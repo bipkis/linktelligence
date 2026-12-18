@@ -2,7 +2,7 @@
 
 **Status:** Phases 1–3 implemented; Phase 4 execution lifecycle and opt-in worker implemented on `feature/remediation-execution-jobs`, not yet validated on a disposable host  
 **Branch:** `feature/remediation-execution-jobs`  
-**Scope:** controlled Debian 13 amd64/arm64 APT upgrades proposed by the existing Remediation Planner
+**Scope:** controlled Debian 10–13 and Ubuntu 22.04/24.04 amd64/arm64 APT upgrades proposed by the existing Remediation Planner
 
 > Package execution is disabled by default. Plan creation or reading never invokes APT,
 > DPKG, a shell, or a host-side command. Real package changes require a separate execution
@@ -102,7 +102,7 @@ Responsibilities:
 - verify installed versions and DPKG health, then report a signed/ authenticated result.
 
 The Executor should run on the host OS, not inside the current read-only scanner container.
-The first supported targets are Debian 13 amd64 and arm64. Other architectures and
+The first supported targets are Debian 10–13 and Ubuntu 22.04/24.04 on amd64 and arm64. Other architectures and
 distributions must be explicit test targets before enablement.
 
 ### Authentication
@@ -239,7 +239,7 @@ package state. Otherwise the result is `failed` or
 Record the exit code, bounded stdout/stderr (with inline URL credentials redacted),
 transaction digest, requested and observed package versions, DPKG audit result, timestamps,
 and references to APT/DPKG logs. The native worker accepts only the explicitly supported
-`phase2-apt-simulation-v1` execution policy; unknown versions fail closed.
+`apt-platform-v2` execution policy; unknown versions fail closed.
 
 ## 5. State model
 
@@ -360,11 +360,11 @@ No new execution endpoint, worker, APT command or production behavior.
 
 ### Phase 2 — simulation-only native Executor
 
-- support Debian 13 amd64 and arm64 with fixed APT/DPKG discovery and simulation using shell-free argument arrays;
+- support Debian 10–13 and Ubuntu 22.04/24.04 on amd64 and arm64 with fixed APT/DPKG discovery and simulation using shell-free argument arrays;
 - no code path for real installation exists in this release;
 - test malformed APT output, removals, new packages, downgrades, held packages,
   unavailable versions, stale metadata and concurrent package-manager activity;
-- run against disposable Debian VMs, not the current working host.
+- run against disposable Debian and Ubuntu VMs, not the current working host.
 
 ### Phase 3 — simulation-bound decisions (implemented)
 
@@ -390,9 +390,9 @@ No new execution endpoint, worker, APT command or production behavior.
 - The existing simulation-only systemd unit is unchanged and is not suitable for install
   operations. The separate opt-in
   `linktelligence-remediation-install.timer` activates a one-shot installation service
-  on a disposable VM. See [the setup and recovery procedure](../README_PLATFORM.md#scheduled-installation-on-a-disposable-debian-13-vm).
+  on a disposable VM. See [the setup and recovery procedure](../README_PLATFORM.md#scheduled-installation-on-a-disposable-vm).
 - The integration tests use fakes and do not install packages. Validate only in a disposable
-  Debian 13 VM before enabling either gate; test interrupted DPKG, reboots, lock contention,
+  VM of each target release before enabling either gate; test interrupted DPKG, reboots, lock contention,
   partial failures and administrator reconciliation.
 - Do not enable on the main Linktelligence host until recovery procedures and a security
   review are complete.

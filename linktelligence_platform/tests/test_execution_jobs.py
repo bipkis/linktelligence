@@ -54,6 +54,7 @@ app.include_router(executor_router)
 def _prepare_native_decision(
     tmp_path, monkeypatch, *, decision: str = "approved", return_executor_token: bool = False,
     machine_id: str = "execution-test-machine-id",
+    release=("debian", "13", "trixie"),
 ):
     db = tmp_path / "execution-jobs.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
@@ -69,10 +70,10 @@ def _prepare_native_decision(
             "hostname": "execution-test-host",
             "machine_id": machine_id,
             "ip_addresses": ["192.0.2.90"],
-            "os_name": "Debian GNU/Linux",
-            "os_version": "13",
-            "os_id": "debian",
-            "os_codename": "trixie",
+            "os_name": release[0],
+            "os_version": release[1],
+            "os_id": release[0],
+            "os_codename": release[2],
             "architecture": "amd64",
             "apt_policy": {
                 "status": "checked",
@@ -92,7 +93,7 @@ def _prepare_native_decision(
                 "severity": "Critical",
                 "package": "openssl",
                 "package_type": "deb",
-                "purl": "pkg:deb/debian/openssl@3.0.14-1?arch=amd64",
+                "purl": f"pkg:deb/{release[0]}/openssl@3.0.14-1?arch=amd64",
                 "installed_version": "3.0.14-1",
                 "fixed_versions": ["3.0.15-1"],
                 "fix_state": "fixed",
@@ -1066,7 +1067,7 @@ def test_execution_job_rejects_unknown_simulation_policy(tmp_path, monkeypatch):
 
     def load_with_unknown_policy(value, default):
         parsed = original_load_json(value, default)
-        if isinstance(parsed, dict) and parsed.get("policy_version") == "phase2-apt-simulation-v1":
+        if isinstance(parsed, dict) and parsed.get("policy_version") == "apt-platform-v2":
             parsed["policy_version"] = "phase3-unknown-policy"
         return parsed
 
@@ -1132,13 +1133,18 @@ def test_execution_phase_order_and_terminal_result_validation(
     assert get_execution_job(job["execution_id"])["status"] == "running"
 
 
-def test_native_worker_round_trip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("release", [
+    ("debian", "10", "buster"), ("debian", "11", "bullseye"),
+    ("debian", "12", "bookworm"), ("debian", "13", "trixie"),
+    ("ubuntu", "22.04", "jammy"), ("ubuntu", "24.04", "noble"),
+])
+def test_native_worker_round_trip(tmp_path, monkeypatch, release):
     """Use real job/worker/installer contracts, with no host package commands."""
     from cve_researcher import apt_installer, execution_worker, host_executor
 
     machine_id = "a" * 32
     _, _, _, approval, token = _prepare_native_decision(
-        tmp_path, monkeypatch, return_executor_token=True, machine_id=machine_id
+        tmp_path, monkeypatch, return_executor_token=True, machine_id=machine_id, release=release
     )
     monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
     monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
@@ -1177,6 +1183,10 @@ def test_native_worker_round_trip(tmp_path, monkeypatch):
         job = response.json()["job"]
 
         def simulate(request, expected):
+            assert request["platform"] == {
+                "os_id": release[0], "os_version": release[1],
+                "os_codename": release[2], "architecture": "amd64",
+            }
             assert request["packages"] == job["requested_packages"]
             assert expected == machine_id
             return host_executor.SimulationResult("passed", job["transaction"])
@@ -1190,3 +1200,34 @@ def test_native_worker_round_trip(tmp_path, monkeypatch):
         assert not worker.run_once()
         assert len(installs) == 1
         assert installs[0][-1] == "openssl=3.0.16-1"
+
+
+@pytest.mark.parametrize("release", [
+    ("ubuntu", "22.04", "noble"), ("debian", "9", "stretch"),
+    ("linuxmint", "22.04", "jammy"), ("ubuntu", "25.10", ""),
+])
+def test_unsupported_enrollment(tmp_path, monkeypatch, release):
+    from linktelligence_platform.remediation_jobs import RemediationJobError
+
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(tmp_path / "unsupported.sqlite3"))
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+    asset_key = record_agent_report("unsupported-host", {
+        "hostname": "unsupported-host", "machine_id": "a" * 32,
+        "os_id": release[0], "os_version": release[1], "os_codename": release[2],
+        "architecture": "amd64", "findings": [],
+    })
+    with pytest.raises(RemediationJobError, match="Unsupported APT release") as exc:
+        enroll_executor(asset_key)
+    assert exc.value.status_code == 422
+
+
+def test_os_upgrade_invalidates_approval(tmp_path, monkeypatch):
+    _, asset_key, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
+    with _connect() as conn:
+        conn.execute(
+            """UPDATE assets SET os_version='12',
+               metadata_json=json_set(metadata_json, '$.os_codename', 'bookworm')
+               WHERE asset_key=?""", (asset_key,),
+        )
+    with pytest.raises(ExecutionJobError, match="Operating system changed"):
+        create_execution_job(approval["approval_id"], "os-changed-001", "admin")

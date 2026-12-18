@@ -1,5 +1,5 @@
 [Unit]
-Description=Apply at most one approved Linktelligence APT transaction (Debian 13 lab)
+Description=Apply at most one approved Linktelligence APT transaction (Debian/Ubuntu lab)
 Wants=network-online.target
 After=network-online.target
 ConditionPathExists=/etc/linktelligence-executor/credentials.json

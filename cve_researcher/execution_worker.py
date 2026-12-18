@@ -77,7 +77,7 @@ class ExecutionHostWorker:
             min(self.config.command_timeout_seconds, 10),
         )
         if architecture not in {"amd64", "arm64"}:
-            raise ExecutorBlocked("Package execution supports Debian 13 amd64 and arm64 only")
+            raise ExecutorBlocked("Package execution supports amd64 and arm64 only")
 
         claim_id = self._pending_claim_id or str(uuid.uuid4())
         self._pending_claim_id = claim_id
@@ -210,7 +210,7 @@ class ExecutionHostWorker:
 
     def run_forever(self) -> None:
         LOG.warning(
-            "Opt-in package execution worker started. Verify this is a disposable Debian 13 host."
+            "Opt-in package execution worker started. Verify this is a disposable Debian or Ubuntu host."
         )
         while True:
             try:
