@@ -112,7 +112,8 @@ class ExecutionHostWorker:
             while not stop_heartbeat.wait(interval):
                 try:
                     updated = self.api.heartbeat_execution(current_job())
-                    update_job(updated)
+                    # An in-flight heartbeat may describe an earlier phase.
+                    update_job({"lease_expires_at": updated.get("lease_expires_at")})
                     interval = self._heartbeat_interval(updated)
                 except ExecutorAPIError as exc:
                     LOG.warning(
@@ -142,7 +143,7 @@ class ExecutionHostWorker:
             update_job(updated)
 
         def lease_provider() -> Any:
-            return current_job().get("lease_expires_at")
+            return None if heartbeat_lost.is_set() else current_job().get("lease_expires_at")
 
         try:
             installer = AptInstaller(

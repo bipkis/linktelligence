@@ -388,7 +388,9 @@ No new execution endpoint, worker, APT command or production behavior.
   digest, applies only exact approved upgrades, then verifies every package and DPKG state.
 - Requires independent server and local opt-ins; both default to disabled.
 - The existing simulation-only systemd unit is unchanged and is not suitable for install
-  operations. No install-capable systemd unit is provided.
+  operations. The separate opt-in
+  `linktelligence-remediation-install.timer` activates a one-shot installation service
+  on a disposable VM. See [the setup and recovery procedure](../README_PLATFORM.md#scheduled-installation-on-a-disposable-debian-13-vm).
 - The integration tests use fakes and do not install packages. Validate only in a disposable
   Debian 13 VM before enabling either gate; test interrupted DPKG, reboots, lock contention,
   partial failures and administrator reconciliation.

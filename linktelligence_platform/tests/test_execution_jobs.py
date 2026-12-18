@@ -2,17 +2,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import sys
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gnn_prototype"))
-import server  # noqa: E402
+from linktelligence_platform.api import executor_router, router
 
 import linktelligence_platform.execution_jobs as execution_jobs_module
 
@@ -47,8 +45,15 @@ from linktelligence_platform.storage import (
 )
 
 
+# Exercise the production routers without loading the unrelated GNN model.
+app = FastAPI()
+app.include_router(router)
+app.include_router(executor_router)
+
+
 def _prepare_native_decision(
-    tmp_path, monkeypatch, *, decision: str = "approved", return_executor_token: bool = False
+    tmp_path, monkeypatch, *, decision: str = "approved", return_executor_token: bool = False,
+    machine_id: str = "execution-test-machine-id",
 ):
     db = tmp_path / "execution-jobs.sqlite3"
     monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
@@ -62,7 +67,7 @@ def _prepare_native_decision(
         f"execution-host-{decision}",
         {
             "hostname": "execution-test-host",
-            "machine_id": "execution-test-machine-id",
+            "machine_id": machine_id,
             "ip_addresses": ["192.0.2.90"],
             "os_name": "Debian GNU/Linux",
             "os_version": "13",
@@ -109,14 +114,14 @@ def _prepare_native_decision(
     assert authenticated is not None
 
     simulation = create_simulation(plan["plan_id"], "execution-sim-key-0001")
-    claimed = claim_simulation(authenticated, "execution-test-machine-id")
+    claimed = claim_simulation(authenticated, machine_id)
     assert claimed is not None
 
     submitted = submit_simulation_result(
         authenticated,
         simulation["simulation_id"],
         {
-            "machine_id": "execution-test-machine-id",
+            "machine_id": machine_id,
             "plan_digest": claimed["plan_digest"],
             "executor_mode": "apt_simulation",
             "result_status": "passed",
@@ -461,7 +466,7 @@ def test_execution_job_admin_api_create_list_detail_cancel_and_auth(
     monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
     _, asset_key, plan, approval = _prepare_native_decision(tmp_path, monkeypatch)
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         path = (
             "/api/v1/platform/remediation/approvals/"
             f"{approval['approval_id']}/execution-jobs"
@@ -502,6 +507,13 @@ def test_execution_job_admin_api_create_list_detail_cancel_and_auth(
         )
         assert listed.status_code == 200
         assert listed.json()["count"] == 1
+        for approval_filter, count in [(approval["approval_id"], 1), ("unrelated", 0)]:
+            filtered = client.get(
+                "/api/v1/platform/remediation/execution-jobs",
+                headers=_api_admin_headers(),
+                params={"asset_key": asset_key, "approval_id": approval_filter},
+            )
+            assert filtered.json()["count"] == count
 
         detail = client.get(
             f"/api/v1/platform/remediation/execution-jobs/{execution_id}",
@@ -524,7 +536,7 @@ def test_execution_job_admin_api_is_disabled_by_default(tmp_path, monkeypatch):
     _, _, _, approval = _prepare_native_decision(tmp_path, monkeypatch)
     monkeypatch.setenv("REMEDIATION_EXECUTION_MODE", "disabled")
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         response = client.post(
             f"/api/v1/platform/remediation/approvals/{approval['approval_id']}/execution-jobs",
             headers=_api_admin_headers(),
@@ -555,7 +567,7 @@ def test_executor_execution_claim_and_heartbeat_are_host_bound_and_idempotent(
         "worker_version": "test-executor/0.1",
     }
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         wrong_host = client.post(
             claim_path,
             headers=executor_headers,
@@ -675,7 +687,7 @@ def test_execution_worker_api_requires_server_gate_and_accepts_verified_result(
     }
 
     monkeypatch.delenv("REMEDIATION_APT_INSTALL_ENABLED", raising=False)
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         disabled = client.post(claim_path, headers=executor_headers, json=claim_body)
         assert disabled.status_code == 503
         assert get_execution_job(job["execution_id"])["status"] == "queued"
@@ -816,7 +828,7 @@ def test_execution_lease_expiry_from_running_requires_admin_reconciliation(
         )
         conn.commit()
 
-    with TestClient(server.app) as client:
+    with TestClient(app) as client:
         heartbeat = client.post(
             f"/api/v1/executor/execution-jobs/{job['execution_id']}/heartbeat",
             headers={"X-Executor-Token": token},
@@ -1118,3 +1130,63 @@ def test_execution_phase_order_and_terminal_result_validation(
             },
         )
     assert get_execution_job(job["execution_id"])["status"] == "running"
+
+
+def test_native_worker_round_trip(tmp_path, monkeypatch):
+    """Use real job/worker/installer contracts, with no host package commands."""
+    from cve_researcher import apt_installer, execution_worker, host_executor
+
+    machine_id = "a" * 32
+    _, _, _, approval, token = _prepare_native_decision(
+        tmp_path, monkeypatch, return_executor_token=True, machine_id=machine_id
+    )
+    monkeypatch.setenv("CVE_ADMIN_API_KEY", "execution-api-test-admin")
+    monkeypatch.setenv("REMEDIATION_APT_INSTALL_ENABLED", "true")
+    config = host_executor.ExecutorConfig(
+        server_url="https://test.example", token=token, allow_package_installation=True
+    )
+    api = host_executor.ExecutorAPI(config)
+    simulator = host_executor.AptSimulator()
+    installs = []
+
+    def fake_install(executable, args):
+        installs.append(args)
+        return host_executor.CommandResult(0, "")
+
+    for module in (execution_worker, apt_installer):
+        monkeypatch.setattr(module, "_check_supported_host", lambda *args: (machine_id, "amd64"))
+    monkeypatch.setattr(apt_installer.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(apt_installer, "_run_non_interrupting_install", fake_install)
+    monkeypatch.setattr(apt_installer, "_installed_package", lambda *args: ("3.0.16-1", "amd64"))
+    monkeypatch.setattr(
+        apt_installer, "_run_command", lambda *args, **kw: host_executor.CommandResult(0, "")
+    )
+    with TestClient(app) as client:
+        def post(path, payload):
+            response = client.post(path, headers={"X-Executor-Token": token}, json=payload)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        monkeypatch.setattr(api, "_post", post)
+        approval_id = approval["approval_id"]
+        response = client.post(
+            f"/api/v1/platform/remediation/approvals/{approval_id}/execution-jobs",
+            headers=_api_admin_headers(), json={"idempotency_key": f"dashboard-{approval_id}"},
+        )
+        assert response.status_code == 201, response.text
+        job = response.json()["job"]
+
+        def simulate(request, expected):
+            assert request["packages"] == job["requested_packages"]
+            assert expected == machine_id
+            return host_executor.SimulationResult("passed", job["transaction"])
+
+        monkeypatch.setattr(simulator, "simulate", simulate)
+        worker = execution_worker.ExecutionHostWorker(config, api=api, simulator=simulator)
+        assert worker.run_once()
+        finished = get_execution_job(job["execution_id"])
+        assert finished["status"] == "succeeded", finished["result"]
+        assert finished["result"]["packages"][0]["observed_version"] == "3.0.16-1"
+        assert not worker.run_once()
+        assert len(installs) == 1
+        assert installs[0][-1] == "openssl=3.0.16-1"

@@ -147,3 +147,15 @@ def test_execution_worker_advances_phases_and_submits_verified_result(monkeypatc
     assert payload["status"] == "succeeded"
     assert payload["transaction_digest"] == TRANSACTION_DIGEST
     assert payload["dpkg_audit"] == "clean"
+
+
+@pytest.mark.parametrize("change", [{"execution_enabled": False}, {"job": {"status": "preflight"}}])
+def test_running_requires_matching_enabled_ack(monkeypatch, change):
+    api = worker_module.ExecutorAPI(_config(allow_install=True))
+    job = {"execution_id": str(uuid.uuid4()), "machine_id": MACHINE_ID,
+           "claim_id": str(uuid.uuid4()), "transaction_digest": TRANSACTION_DIGEST}
+    response = {"job": {**job, "status": "running"}, "phase_accepted": True,
+                "execution_enabled": True, **change}
+    monkeypatch.setattr(api, "_post", lambda *args: response)
+    with pytest.raises(worker_module.ExecutorAPIError):
+        api.execution_phase(job, "running")

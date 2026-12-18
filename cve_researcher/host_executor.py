@@ -990,7 +990,16 @@ class ExecutorAPI:
         )
         if payload.get("phase_accepted") is not True or not isinstance(payload.get("job"), dict):
             raise ExecutorAPIError(0, "API did not acknowledge the execution phase")
-        return payload["job"]
+        updated = payload["job"]
+        if (
+            updated.get("status") != phase
+            or any(updated.get(key) != job.get(key) for key in (
+                "execution_id", "claim_id", "machine_id", "transaction_digest"
+            ))
+            or (phase == "running" and payload.get("execution_enabled") is not True)
+        ):
+            raise ExecutorAPIError(0, "Execution phase response did not match the authorized job")
+        return updated
 
     def heartbeat_execution(self, job: dict[str, Any]) -> dict[str, Any]:
         execution_id = urllib.parse.quote(str(job.get("execution_id") or ""), safe="")
@@ -1167,4 +1176,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # The execution worker imports the shared API and exception classes by
+    # package name. Reuse this module when launched with python -m.
+    if __spec__ is not None:
+        sys.modules[__spec__.name] = sys.modules[__name__]
     raise SystemExit(main())

@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll Linktelligence for authorized APT upgrades (Debian 13 lab)
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

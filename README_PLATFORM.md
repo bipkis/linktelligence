@@ -223,7 +223,7 @@ The job lifecycle is host-bound and auditable:
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/v1/platform/remediation/approvals/{approval_id}/execution-jobs` | Create the separately authorized execution job |
-| GET | `/api/v1/platform/remediation/execution-jobs` | List jobs, optionally filtered by asset |
+| GET | `/api/v1/platform/remediation/execution-jobs` | List jobs, optionally filtered by asset_key and approval_id |
 | GET | `/api/v1/platform/remediation/execution-jobs/{execution_id}` | Read a job |
 | POST | `/api/v1/platform/remediation/execution-jobs/{execution_id}/cancel` | Cancel a queued job only |
 | POST | `/api/v1/platform/remediation/execution-jobs/{execution_id}/reconcile` | Admin resolves an interrupted job as succeeded or failed |
@@ -291,11 +291,50 @@ Inline HTTP(S) URL userinfo is redacted from captured APT output before it is se
 host.** The current systemd unit
 `systemd/linktelligence-remediation-executor.service` remains simulation-only and keeps
 the host filesystem read-only. It is not suitable for package installation and must not
-be repurposed for this worker. No install-capable systemd unit is provided in this stage;
-first validate the code on a disposable Debian VM, including interrupted DPKG, lock
-contention and reconciliation. The worker can be invoked separately with
-`python -m cve_researcher.host_executor --execution-only` only after both opt-ins and the
-test-host safeguards have been deliberately configured.
+be repurposed for this worker.
+
+### Scheduled installation on a disposable Debian 13 VM
+
+1. Take a snapshot. Use a Grype host report with a stable machine ID and fresh APT
+   evidence. Network-only findings and hosts without an enrolled executor are unsupported.
+2. Follow the simulation service setup below. With the API in `apt_simulation` mode,
+   enroll the asset once via the administrator endpoint
+   `POST /api/v1/platform/remediation/executors/enrollments` with
+   `{"asset_key":"<asset key>"}`. Keep the returned token in the protected configuration
+   on that host. Run the simulation service and verify that it can return a passed simulation.
+3. From the reviewed checkout install the additional files. Ensure the entire
+   `/opt/linktelligence` tree is root-owned and only root can write to it.
+
+```bash
+sudo install -o root -g root -m 0644 cve_researcher/{__init__,host_executor,execution_worker,apt_installer}.py /opt/linktelligence/cve_researcher/
+sudo install -o root -g root -m 0644 systemd/linktelligence-remediation-install.{service,timer} /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/linktelligence-remediation-install.{service,timer}
+sudo systemctl daemon-reload
+```
+
+4. Review the existing queue before enabling installation. Any still-valid queued
+   authorization may run. Set the local JSON flag to true and the API installation flag
+   to true as described above. Recreate the API and dashboard from the updated checkout.
+   Start the timer for this maintenance session with
+   `sudo systemctl start linktelligence-remediation-install.timer`. It runs one claim
+   at a time, first after 15 seconds and then 30 seconds after each invocation exits.
+5. In **Планирование исправлений**, select open Grype findings, create a plan, queue a
+   simulation and refresh its status. Review the host, dependency changes and exact
+   versions. Approve the simulation, then choose **Разрешить установку на устройстве**
+   and confirm. Use **Обновить задания** to see verified versions or failure reasons.
+   Cancellation is available only while queued. A new attempt requires a fresh
+   simulation and approval. Check the next Grype report for actual finding closure.
+6. Stop polling with `sudo systemctl stop linktelligence-remediation-install.timer`.
+   Let any active service finish before changing the control plane or shutting down.
+   Check `journalctl -u linktelligence-remediation-install.service`. Disable both
+   installation flags after the test. For an interrupted result, inspect the host,
+   package versions and DPKG audit before using the reconciliation endpoint with
+   `{"status":"failed","comment":"<observations>"}` or verified success. Never
+   requeue an uncertain transaction automatically.
+
+Run `node --test dashboard/remediation.test.cjs` for the dashboard checks. The round-trip
+test in `linktelligence_platform/tests/test_execution_jobs.py` substitutes host operations.
+Validate locking, service interruption and recovery on the disposable VM separately.
 
 ### Phase 1: mock-only job workflow
 
@@ -383,8 +422,7 @@ on the DPKG frontend, DPKG database and APT lists lock files; a concurrent write
 the standard locks causes the job to block. These locks are released after simulation,
 so the result is still not a reservation for a later package operation and remains
 advisory.
-The current phase has no execution endpoint or install code path. A passed Phase 2
-simulation cannot be approved by the Phase 1 mock approval endpoint.
+A passed native simulation requires a native approval and a separate installation authorization.
 
 ### Enablement boundaries
 
@@ -453,8 +491,7 @@ sudo chmod 0600 /etc/linktelligence-executor/credentials.json
 
 Do not start or enable the service until the API mode, host enrollment and test results
 have been reviewed. Starting the worker while the API is disabled will not install
-packages, but the worker will be unable to claim jobs. Phase 2 intentionally does not
-provide an approval or package-execution route.
+packages, but the worker will be unable to claim jobs. The simulation service never claims installation jobs.
 
 Run worker unit tests without invoking host APT:
 

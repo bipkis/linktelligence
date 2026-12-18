@@ -370,8 +370,14 @@ class AptInstaller:
                 else job.get("lease_expires_at")
             )
             lease_expires_at = _parse_aware_datetime(latest_lease)
-            if lease_expires_at is None or lease_expires_at <= now:
-                raise ExecutorBlocked("Execution claim lease expired before APT could start")
+            # The running acknowledgement may arrive after authorization expires.
+            # The API is already in running, where "blocked" is no longer valid.
+            if expires_at <= now or lease_expires_at is None or lease_expires_at <= now:
+                return AptInstallResult(
+                    status="failed",
+                    transaction_digest=expected_digest,
+                    error_summary="Authorization or lease expired before APT could start",
+                )
 
         except ExecutorBlocked as exc:
             return AptInstallResult(

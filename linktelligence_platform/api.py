@@ -400,10 +400,11 @@ def remediation_execution_job_create(
     dependencies=[Depends(require_admin)],
 )
 def remediation_execution_jobs_list(
+    approval_id: str = Query(default="", max_length=128),
     asset_key: str = Query(default="", max_length=255),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
-    items = list_execution_jobs(asset_key=asset_key, limit=limit)
+    items = list_execution_jobs(asset_key=asset_key, approval_id=approval_id, limit=limit)
     return {
         "items": items,
         "count": len(items),

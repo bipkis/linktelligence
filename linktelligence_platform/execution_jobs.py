@@ -577,30 +577,26 @@ def get_execution_job(execution_id: str) -> dict[str, Any] | None:
 def list_execution_jobs(
     *,
     asset_key: str = "",
+    approval_id: str = "",
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), 200))
     conn = storage._connect()
     try:
+        filters = []
+        values = []
         if asset_key:
-            rows = conn.execute(
-                """
-                SELECT * FROM remediation_execution_jobs
-                WHERE asset_key=?
-                ORDER BY created_at DESC, execution_id DESC
-                LIMIT ?
-                """,
-                (asset_key, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM remediation_execution_jobs
-                ORDER BY created_at DESC, execution_id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            filters.append("asset_key=?")
+            values.append(asset_key)
+        if approval_id:
+            filters.append("approval_id=?")
+            values.append(approval_id)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        rows = conn.execute(
+            "SELECT * FROM remediation_execution_jobs" + where
+            + " ORDER BY created_at DESC, execution_id DESC LIMIT ?",
+            (*values, limit),
+        ).fetchall()
         return [_public_job(row) for row in rows]
     finally:
         conn.close()

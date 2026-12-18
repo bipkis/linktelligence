@@ -440,3 +440,33 @@ def test_installer_redacts_url_credentials_from_apt_output(monkeypatch):
     assert "top-secret" not in result.apt_output
     assert "apt-user" not in result.apt_output
     assert "https://[REDACTED]@repo.example" in result.apt_output
+
+
+def test_expiry_while_waiting_for_running_ack_never_starts_apt(monkeypatch):
+    _patch_host(monkeypatch)
+    start = datetime.now(timezone.utc)
+
+    class Clock(datetime):
+        instant = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.instant
+
+    job = _job(expires_at=(start + timedelta(seconds=10)).isoformat())
+    monkeypatch.setattr(installer_module, "datetime", Clock)
+
+    def advance(phase):
+        if phase == "running":
+            Clock.instant = start + timedelta(seconds=15)
+
+    installer = AptInstaller(
+        simulator=FakeSimulator(),
+        install_runner=lambda *args: pytest.fail("APT must not run"),
+    )
+    result = installer.execute(
+        job, MACHINE_ID, server_execution_enabled=True, local_execution_enabled=True,
+        phase_callback=advance,
+    )
+    assert result.status == "failed"
+    assert "expired" in result.error_summary
