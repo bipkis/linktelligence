@@ -76,3 +76,37 @@ test("only queued jobs offer cancellation and result text is escaped", async () 
   await elements.executionHistory.click({target:{dataset:{cancel:"1"}}});
   assert.equal(posts[0].path, "/api/v1/platform/remediation/execution-jobs/1/cancel");
 });
+
+test("graph distinguishes reported LLDP from inferred links and flags conflicting conclusions", () => {
+  const {context, elements} = dashboard(false);
+  const snapshot = {
+    topology: {
+      nodes: [{id:0,type:"switch"},{id:1,type:"host"},{id:2,type:"router"}],
+      edges: [
+        {source:0,target:1,bandwidth:100,throughput:0,evidence:{
+          link:"lldp", bandwidth:"measured", throughput:"measured", observed_at:"2020-01-01T00:00:00Z"}},
+        {source:0,target:2,bandwidth:1000,throughput:100,evidence:{link:"fdb",bandwidth:"default",throughput:"default"}}
+      ]
+    },
+    diagnostics: {
+      comparison: {bottleneck:{gnn:true,rules:false,matches:false}},
+      input_quality:{components:1, isolated_nodes:[], max_age_seconds:3600,
+        link_sources:{lldp:1,fdb:1}, throughput_sources:{measured:1}, bandwidth_sources:{measured:1}}
+    }
+  };
+  context.renderEvidence(snapshot);
+  context.renderTopologyGraph(snapshot.topology);
+  assert.match(elements.topologyGraph.innerHTML, /stroke-dasharray="8 5"/);
+  assert.match(elements.topologyGraph.innerHTML, /stroke-dasharray="none"/);
+  assert.match(elements.linkRows.innerHTML, /0 Мбит\/с · измерено/);
+  assert.match(elements.graphEvidence.textContent, /1 из 2/);
+  assert.match(elements.topologyWarnings.innerHTML, /расходятся/);
+  assert.match(elements.topologyWarnings.innerHTML, /старше часа/);
+  assert.match(elements.modelComparison.innerHTML, /Есть<\/td><td>Нет/);
+  context.renderEvidence({topology:{edges:[{source:1,target:2}]}});
+  assert.match(elements.topologyWarnings.innerHTML, /неизвестен/);
+  assert.equal(elements.modelComparison.innerHTML, "");
+  context.renderEvidence(null);
+  assert.equal(elements.linkDetails.hidden,true);
+  assert.equal(elements.topologyWarnings.innerHTML,"");
+});

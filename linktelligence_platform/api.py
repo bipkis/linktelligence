@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ValidationError
 
 from cve_researcher.api import require_admin, require_collector
+from .topology_quality import assess_topology
 from .api_models import (
     ExecutorClaimRequest,
     ExecutorEnrollmentRequest,
@@ -77,10 +78,10 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
         import server
         request = server.TopologyRequest.model_validate({
             "nodes": payload.nodes,
-            "edges": payload.edges,
+            "edges": [edge.model_dump(exclude={"evidence"}) for edge in payload.edges],
         })
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
 
     bad_types = server._validate_types(request.nodes)
     if bad_types:
@@ -126,6 +127,14 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
         },
     }
 
+    # Store provenance separately from the four numeric GNN inputs per edge.
+    edges = [edge.model_dump(mode="json", exclude_none=True) for edge in payload.edges]
+    quality = assess_topology(nodes, edges)
+    diagnostics["input_quality"] = quality
+    if not edges:
+        summary = "Нет данных о связях. Нельзя оценить связность и перегрузку сети."
+    elif quality["load_estimate"]:
+        summary = "Предварительная оценка. Связи или метрики требуют проверки. " + summary
     topology = {"nodes": nodes, "edges": edges}
     snapshot_id = save_topology(
         topology=topology,

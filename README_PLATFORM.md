@@ -35,7 +35,12 @@ The api container stores all platform projections and original CVE reports in on
 
 The common asset key is stable once discovered. The preferred matching order is machine-id, MAC address, IP address, then hostname. The collector and agent expose identifiers as metadata, never as GNN node features. An IP address can be reassigned and hostnames can be duplicated; for higher assurance, add a per-agent enrolled identity/certificate and bind its machine identity to an owner-controlled inventory record.
 
-The current network collector has incomplete L2 visibility when SNMP LLDP/FDB mappings are unavailable and falls back to a collapsed-core heuristic. Its inferred edges must not be presented as confirmed physical links. Likewise, the agent's IP/MAC data reflect the host's network namespace at scan time.
+The collector can import an existing adjacency and per-link metrics export on
+each cycle. See [the JSON format and optional Compose overlay](lan_collector/README.md#источники-связей-и-измерений).
+Without an export the graph is inferred. FDB entries indicate reachability only.
+The dashboard shows link sources, metric coverage, stale observations and differences
+between GNN and rule predictions. Observations older than one hour are flagged.
+The agent's IP/MAC data reflect the host's network namespace at scan time.
 
 ## API
 

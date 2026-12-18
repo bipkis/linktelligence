@@ -70,8 +70,12 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
  </div>
  <div class="panel">
   <h2>Последняя экспертиза топологии</h2>
+  <div id="topologyWarnings" aria-live="polite"></div>
+  <div id="modelComparison"></div>
   <div id="topologySummary" class="muted">Нет сохранённых анализов.</div>
+  <h3 style="margin-top:12px">Проверка по правилам</h3>
   <div id="topologyIssues"></div>
+  <small>GNN обучалась на синтетических графах. Оценка относится к переданному графу и не показывает вероятность защищённости сети.</small><br>
   <small id="topologyTimestamp"></small>
  </div>
 </section>
@@ -85,7 +89,13 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
  <h2>Граф инфраструктуры</h2>
  <div class="muted" id="graphMeta">Топология появится после отправки снимка коллектором.</div>
  <svg id="topologyGraph" viewBox="0 0 960 420" role="img" aria-label="Граф топологии" style="width:100%;height:auto;min-height:180px;background:#0d1829;border:1px solid var(--border);border-radius:8px;margin-top:10px"></svg>
- <div class="muted" style="margin-top:8px">Схема использует topology snapshot. Если коллектор построил collapsed-core, рёбра являются эвристической оценкой, а не подтверждённой LLDP-связью.</div>
+ <p id="graphEvidence"></p>
+ <div class="muted">Сплошные линии — LLDP или инвентаризация. Пунктир — косвенные, расчётные или неизвестные связи.</div>
+ <details id="linkDetails" hidden>
+  <summary style="cursor:pointer;margin-top:12px">Источники и метрики каналов</summary>
+  <div class="tablewrap"><table><thead><tr><th>Узлы</th><th>Источник</th><th>Скорость</th><th>Нагрузка</th><th>Наблюдение</th></tr></thead>
+  <tbody id="linkRows"></tbody></table></div>
+ </details>
 </section>
 <section class="panel" style="margin-bottom:14px">
  <h2>Внешнее сканирование сети</h2>
@@ -255,18 +265,19 @@ function renderOverview(d){
  $("findingsTotal").textContent=d.open_findings??0;
  $("agentsTotal").textContent=d.agents_reporting??0;
  const t=d.latest_topology;
+ renderEvidence(t);
  if(t){
   const score=t.model?.score;
-  $("gnnScore").textContent=typeof score==="number"?(score*100).toFixed(1)+"%":"—";
-  $("topologyMeta").textContent=(t.nodes_count??0)+" узлов · "+(t.edges_count??0)+" рёбер · "+fmtDate(t.created_at);
-  $("topologySummary").textContent=t.summary||"Анализ завершён.";
+  $("gnnScore").textContent=typeof score==="number"&&t.edges_count?score.toFixed(2)+" / 1":"—";
+  $("topologyMeta").textContent=(t.edges_count&&t.diagnostics?.input_quality?.load_estimate!==false?"Предварительная оценка · ":"")+(t.nodes_count??0)+" узлов · "+(t.edges_count??0)+" рёбер · "+fmtDate(t.created_at);
+  $("topologySummary").textContent=t.edges_count&&!$("modelComparison").innerHTML?(t.summary||"Анализ завершён."):"";
   renderTopologyGraph(t.topology||{nodes:[],edges:[]},t.asset_links||[]);
   $("graphMeta").textContent=(t.nodes_count||0)+" узлов · "+(t.edges_count||0)+" связей";
   const issues=t.diagnostics?.issues||[];
-  $("topologyIssues").innerHTML=issues.length?issues.map(x=>'<div class="issue"><strong>'+esc(x.title||x.code)+'</strong><span>'+esc(x.description||"")+'</span></div>').join(""):'<div class="issue"><strong class="ok">Критические правила не выявили проблем</strong></div>';
+  $("topologyIssues").innerHTML=!t.edges_count?"":issues.length?issues.map(x=>'<div class="issue"><strong>'+esc(x.title||x.code)+'</strong><span>'+esc(x.description||"")+'</span></div>').join(""):'<div class="issue"><strong class="ok">В этом графе правила не сработали</strong></div>';
   $("topologyTimestamp").textContent="Источник: "+esc(t.source||"unknown")+" · Site: "+esc(t.site||"—");
  }else{
-  $("gnnScore").textContent="—";$("topologyMeta").textContent="Нет снимка топологии";$("topologySummary").textContent="Коллектор ещё не отправлял топологию.";$("topologyIssues").innerHTML="";$("graphMeta").textContent="Ожидание топологии";$("topologyGraph").innerHTML="";
+  $("topologyTimestamp").textContent="";$("gnnScore").textContent="—";$("topologyMeta").textContent="Нет снимка топологии";$("topologySummary").textContent="Коллектор ещё не отправлял топологию.";$("topologyIssues").innerHTML="";$("graphMeta").textContent="Ожидание топологии";$("topologyGraph").innerHTML="";
  }
  const counts=d.findings_by_severity||{};
  for(const name of ["critical","high","medium","low"]) $(name+"Count").textContent=counts[name]||0;
@@ -282,6 +293,63 @@ function renderOverview(d){
   +" · Индикаторы угроз: "+(types.threat_detection||0)
   +" · Не наблюдаются: "+(d.not_observed_findings||0);
 }
+const linkStyles={
+ lldp:["LLDP","#34d399",""],inventory:["Инвентаризация","#60a5fa",""],
+ fdb:["FDB, косвенная связь","#fbbf24","8 5"],
+ collapsed_core:["Расчётная связь","#94a3b8","5 5"],unknown:["Нет источника","#94a3b8","2 6"]
+};
+const metricNames={measured:"измерено",node_hint:"оценка по узлу",default:"расчёт",unknown:"нет источника"};
+function edgeInfo(edge){
+ const ev=edge.evidence||{};
+ const [label,color,dash]=linkStyles[ev.link]||linkStyles.unknown;
+ const metric=name=>edge[name]+" Мбит/с · "+(metricNames[ev[name]]||metricNames.unknown);
+ return {label,color,dash,speed:metric("bandwidth"),load:metric("throughput"),
+         time:ev.observed_at?fmtDate(ev.observed_at):"—"};
+}
+function renderEvidence(snapshot){
+ const quality=snapshot?.diagnostics?.input_quality;
+ const edges=snapshot?.topology?.edges||[];
+ const comparison=snapshot?.diagnostics?.comparison;
+ const warnings=[];
+ if(snapshot){
+  if(Date.parse(snapshot.created_at)<Date.now()-3600000)warnings.push("Последний снимок получен более часа назад.");
+  if(!edges.length)warnings.push("Нет данных о связях. По этому графу нельзя оценить перегрузку и связность ЛВС.");
+  else if(!quality)warnings.push("Источник связей и метрик в этом снимке неизвестен.");
+  else{
+   const cutoff=Date.now()-quality.max_age_seconds*1000;
+   const stale=edges.filter(edge=>Date.parse(edge.evidence?.observed_at)<cutoff).length;
+   if(stale)warnings.push("Наблюдения старше часа — "+stale+" из "+edges.length+". Обновите выгрузку связей.");
+   if(quality.components>1)warnings.push("Число отдельных частей графа — "+quality.components+". Проверьте полноту схемы.");
+   if(quality.isolated_nodes.length)warnings.push("Узлы без связей — "+quality.isolated_nodes.join(", ")+".");
+   if(quality.link_sources.lldp!==edges.length)warnings.push("Для некоторых связей нет данных LLDP. Запись FDB сама по себе не доказывает прямое соседство.");
+   if(quality.throughput_sources.measured!==edges.length||quality.bandwidth_sources.measured!==edges.length)
+    warnings.push("Часть метрик расчётная или без источника. Проверьте нагрузку по измерениям каналов.");
+  }
+ }
+ const comparisonRows=[
+  ["Перегрузка",comparison?.bottleneck,value=>value?"Есть":"Нет"],
+  ["Категории риска (0–2)",comparison?.security_class,String]
+ ].filter(([,item])=>edges.length&&item?.gnn!=null&&item?.rules!=null);
+ $("modelComparison").innerHTML=comparisonRows.length?
+  '<table><thead><tr><th>Показатель</th><th>GNN</th><th>Правила</th></tr></thead><tbody>'+
+  comparisonRows.map(([name,item,format])=>'<tr class="'+(item.matches?"":"warn")+'"><td>'+name+
+   '</td><td>'+esc(format(item.gnn))+'</td><td>'+esc(format(item.rules))+'</td></tr>').join("")+
+  '</tbody></table>':"";
+ const disagreements=[];
+ if(comparison?.bottleneck?.matches===false)disagreements.push("перегрузка");
+ if(comparison?.security_class?.matches===false)disagreements.push("класс безопасности");
+ if(edges.length&&disagreements.length)warnings.push("GNN и правила расходятся по следующим показателям — "+disagreements.join(", ")+".");
+ $("topologyWarnings").innerHTML=warnings.map(w=>'<div class="issue">'+esc(w)+'</div>').join("");
+ $("graphEvidence").textContent=quality&&edges.length?
+  "Связи по LLDP — "+(quality.link_sources.lldp||0)+" из "+edges.length+
+  " · Измерена скорость — "+(quality.bandwidth_sources.measured||0)+" из "+edges.length+
+  " · Измерена нагрузка — "+(quality.throughput_sources.measured||0)+" из "+edges.length:"";
+ $("linkDetails").hidden=!edges.length;
+ $("linkRows").innerHTML=edges.map(edge=>{
+  const e=edgeInfo(edge);
+  return "<tr>"+[edge.source+" ↔ "+edge.target,e.label,e.speed,e.load,e.time].map(x=>"<td>"+esc(x)+"</td>").join("")+"</tr>";
+ }).join("");
+}
 function renderTopologyGraph(topology,assetLinks=[]){
  const svg=$("topologyGraph"),nodes=topology.nodes||[],edges=topology.edges||[];
  const byNode=new Map(assetLinks.map(a=>[Number(a.node_id),a]));
@@ -290,7 +358,12 @@ function renderTopologyGraph(topology,assetLinks=[]){
  const points=new Map();
  nodes.forEach((node,i)=>{const a=(2*Math.PI*i/nodes.length)-Math.PI/2;points.set(node.id,{x:cx+Math.cos(a)*rx,y:cy+Math.sin(a)*ry});});
  let markup="";
- edges.forEach(edge=>{const a=points.get(edge.source),b=points.get(edge.target);if(!a||!b)return;markup+='<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="#52647d" stroke-width="2" opacity=".8"><title>'+esc(edge.source)+' ↔ '+esc(edge.target)+' · '+esc(edge.throughput)+'/'+esc(edge.bandwidth)+' Mbps</title></line>';});
+ edges.forEach(edge=>{
+  const a=points.get(edge.source),b=points.get(edge.target);if(!a||!b)return;
+  const e=edgeInfo(edge);
+  const title=[edge.source+" ↔ "+edge.target,e.label,"Скорость "+e.speed,"Нагрузка "+e.load,e.time].join("\n");
+  markup+='<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="'+e.color+'" stroke-width="2.5" stroke-dasharray="'+(e.dash||"none")+'" opacity=".85"><title>'+esc(title)+'</title></line>';
+ });
  const palette={router:"#f59e0b",firewall:"#fb7185",ids_ips:"#a78bfa",l3_switch:"#60a5fa",switch:"#38bdf8",host:"#34d399",printer:"#fbbf24"};
  nodes.forEach(node=>{
   const p=points.get(node.id),asset=byNode.get(Number(node.id)),baseColor=palette[node.type]||"#94a3b8";

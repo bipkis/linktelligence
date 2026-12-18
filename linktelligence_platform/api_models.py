@@ -1,9 +1,10 @@
 """Input models for the unified platform API."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class TopologyAssetMetadata(BaseModel):
@@ -20,10 +21,38 @@ class TopologyAssetMetadata(BaseModel):
     os_version: str = Field(default="", max_length=255)
 
 
+class EdgeEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    link: Literal["lldp", "fdb", "inventory", "collapsed_core", "unknown"]
+    bandwidth: Literal["measured", "node_hint", "default", "unknown"] = "unknown"
+    throughput: Literal["measured", "default", "unknown"] = "unknown"
+    observed_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def check_observation(self):
+        measured = "measured" in (self.bandwidth, self.throughput)
+        if measured and self.link not in {"lldp", "inventory"}:
+            raise ValueError("Measured metrics require an identified LLDP or inventory link")
+        if (measured or self.link in {"lldp", "fdb"}) and not self.observed_at:
+            raise ValueError("Link observations require a timestamp with timezone")
+        if self.observed_at and self.observed_at > datetime.now(timezone.utc):
+            raise ValueError("Link observations cannot be in the future")
+        return self
+
+
+class PlatformEdge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: int = Field(strict=True)
+    target: int = Field(strict=True)
+    bandwidth: int = Field(strict=True, gt=0)
+    throughput: int = Field(strict=True, ge=0)
+    evidence: EdgeEvidence | None = None
+
+
 class PlatformTopologyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     nodes: list[dict] = Field(min_length=1, max_length=100)
-    edges: list[dict] = Field(default_factory=list, max_length=500)
+    edges: list[PlatformEdge] = Field(default_factory=list, max_length=500)
     assets: list[TopologyAssetMetadata] = Field(default_factory=list, max_length=100)
     collector_id: str = Field(default="", max_length=255)
     site: str = Field(default="", max_length=255)

@@ -1,0 +1,12 @@
+# Optional overlay. Mount only the directory with the exported links.json.
+services:
+  lan-collector:
+    environment:
+      COLLECTOR_LINKS_FILE: /observations/links.json
+    volumes:
+      - type: bind
+        source: ${TOPOLOGY_EXPORT_DIR:?Set TOPOLOGY_EXPORT_DIR to the export directory}
+        target: /observations
+        read_only: true
+        bind:
+          create_host_path: false
