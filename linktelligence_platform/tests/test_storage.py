@@ -4,6 +4,7 @@ import sqlite3
 import pytest
 
 from linktelligence_platform.storage import (
+    _connect,
     get_asset,
     list_assets,
     list_findings,
@@ -13,6 +14,31 @@ from linktelligence_platform.storage import (
     record_external_report,
     save_topology,
 )
+
+
+
+def test_connect_returns_live_connection_after_schema_migrations(tmp_path, monkeypatch):
+    db = tmp_path / "connect-contract.sqlite3"
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(db))
+    monkeypatch.setenv("CVE_DB_PATH", str(db))
+
+    connection = _connect()
+    assert connection is not None
+    try:
+        assert connection.execute("SELECT 1").fetchone()[0] == 1
+        versions = {
+            row["version"]
+            for row in connection.execute(
+                "SELECT version FROM schema_migrations"
+            ).fetchall()
+        }
+        assert {1, 2, 3, 4}.issubset(versions)
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name='remediation_native_approvals'"
+        ).fetchone() is not None
+    finally:
+        connection.close()
 
 
 def test_legacy_nuclei_reference_cves_are_migrated_to_template_finding(tmp_path, monkeypatch):

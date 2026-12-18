@@ -24,6 +24,14 @@ table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;p
 .pager{justify-content:space-between;margin-top:12px}
 
 .issue{border-left:3px solid var(--amber);background:#0d1829;border-radius:4px;padding:9px 11px;margin:8px 0}.issue strong{display:block}.empty{padding:18px;text-align:center;color:var(--muted)}
+.remediation-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+.remediation-plan{border:1px solid var(--border);border-radius:9px;background:#0d1829;padding:12px;margin:10px 0}
+.remediation-plan h3{margin-bottom:5px}
+.remediation-items{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:10px}
+.remediation-item{border:1px solid var(--border);border-radius:7px;padding:9px}
+.remediation-item p{margin:4px 0}
+.finding-select{width:16px;height:16px;accent-color:var(--blue)}
+
 .status{min-height:20px;color:var(--muted);margin:7px 0}.status.error{color:var(--red)}.status.success{color:var(--green)}
 .topobar{height:8px;background:#22334c;border-radius:20px;overflow:hidden;margin-top:8px}.topobar i{display:block;height:100%;background:var(--blue)}
 footer{padding:18px 0;color:var(--muted);font-size:12px}
@@ -162,12 +170,28 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   <button class="primary" onclick="applyFindingFilters()">Применить фильтры</button>
   <button onclick="resetFindingFilters()">Сбросить</button>
  </div>
- <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Severity</th><th>Тип</th><th>Состояние / повторы</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="9" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>В план</th><th>Severity</th><th>Тип</th><th>Состояние / повторы</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="10" class="empty">Нет данных.</td></tr></tbody></table></div>
  <div class="pager">
   <span id="findingsPageInfo" class="muted">Нет данных</span>
   <div><button id="findingsPrev" onclick="changeFindingsPage(-1)" disabled>Назад</button>
   <button id="findingsNext" onclick="changeFindingsPage(1)" disabled>Далее</button></div>
  </div>
+</section>
+<section class="panel" style="margin-top:14px">
+ <h2>Планирование исправлений</h2>
+ <p class="muted">Выберите открытые Grype-находки в реестре выше. Planner сгруппирует их по пакетам и сформирует черновик. На этом этапе никаких команд на хостах не выполняется.</p>
+ <div class="remediation-toolbar">
+  <span id="remediationSelectionCount" class="muted">Выбрано находок: 0</span>
+  <button class="primary" id="createRemediationPlanBtn" onclick="createRemediationPlans()" disabled>Сформировать план</button>
+ </div>
+ <div id="remediationStatus" class="status"></div>
+ <details open>
+  <summary>Последние 30 заданий установки</summary>
+  <button onclick="loadExecutionHistory()">Обновить задания</button>
+  <div id="executionHistory" class="remediation-items"></div>
+ </details>
+ <h3 style="margin-top:16px">Сохранённые планы</h3>
+ <div id="remediationPlans"><div class="empty">Планы ещё не создавались.</div></div>
 </section>
 <footer>GNN — модельная оценка графа; topology diagnostics — правила; Nmap/Nuclei — внешние сетевые наблюдения; Grype — локальный анализ пакетов. Совпадение источников не означает автоматически подтверждённую эксплуатацию уязвимости.</footer>
 </main>
@@ -176,6 +200,7 @@ let adminKey = "";
 let findingsTotal = 0;
 let findingsOffset = 0;
 let findingsRequestId = 0;
+const selectedFindingAssets = new Map();
 const $ = id => document.getElementById(id);
 function esc(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function status(message,kind=""){ $("status").textContent=message; $("status").className="status "+kind; }
@@ -213,14 +238,16 @@ async function connect(){
 }
 async function refreshAll(){
  if(!adminKey) throw new Error("Сначала подключитесь по API-ключу");
- const [overview,assets,reports]=await Promise.all([
+ const [overview,assets,reports,plans]=await Promise.all([
   api("/api/v1/platform/overview"),
   api("/api/v1/platform/assets?limit=500"),
-  api("/api/v1/cve/reports?limit=30")
+  api("/api/v1/cve/reports?limit=30"),
+  api("/api/v1/platform/remediation/plans?limit=30")
  ]);
  const assetItems=assets.items||[];
  renderOverview(overview);renderAssets(assetItems);populateFindingHosts(assetItems);renderReports(reports.items||[]);
- await loadFindings();
+ renderRemediationPlans(plans.items||[]);
+ await Promise.all([loadFindings(),loadExecutionHistory()]);
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
 function renderOverview(d){
@@ -425,7 +452,249 @@ function changeFindingsPage(direction){
  loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
 }
 function renderFindings(items){
- $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><span class="pill">'+esc(findingStatusLabel(f.status))+'</span><br><small>Наблюдений: '+Number(f.seen_count||1)+' · Возобновлений: '+Number(f.reopen_count||0)+'<br>Проверено: '+fmtDate(f.last_checked_at)+'</small></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="9" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
+ $("findingsRows").innerHTML=items.length?items.map(f=>{
+  const eligible=String(f.source||"").toLowerCase()==="grype"
+   && String(f.finding_type||"").toLowerCase()==="vulnerability"
+   && String(f.status||"").toLowerCase()==="open"
+   && Boolean(f.finding_key)&&Boolean(f.asset_key);
+  const checked=selectedFindingAssets.has(f.finding_key);
+  return '<tr><td><input class="finding-select" type="checkbox" data-finding-key="'+esc(f.finding_key)+'" data-asset-key="'+esc(f.asset_key)+'" '+(eligible?'':'disabled')+' '+(checked?'checked':'')+' title="'+(eligible?'Добавить в план':'Для Planner доступны только открытые Grype-уязвимости')+'"></td><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><span class="pill">'+esc(findingStatusLabel(f.status))+'</span><br><small>Наблюдений: '+Number(f.seen_count||1)+' · Возобновлений: '+Number(f.reopen_count||0)+'<br>Проверено: '+fmtDate(f.last_checked_at)+'</small></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>';
+ }).join(""):'<tr><td colspan="10" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
+ $("findingsRows").querySelectorAll(".finding-select").forEach(input=>{
+  input.addEventListener("change",()=>{
+   const findingKey=input.dataset.findingKey;
+   const assetKey=input.dataset.assetKey;
+   if(!findingKey||!assetKey)return;
+   if(input.checked)selectedFindingAssets.set(findingKey,assetKey);
+   else selectedFindingAssets.delete(findingKey);
+   updateRemediationSelectionCount();
+  });
+ });
+ updateRemediationSelectionCount();
+}
+
+function updateRemediationSelectionCount(){
+ const count=selectedFindingAssets.size;
+ $("remediationSelectionCount").textContent="Выбрано находок: "+count;
+ $("createRemediationPlanBtn").disabled=count===0;
+}
+
+function remediationStatusLabel(value){
+ const labels={
+  fix_available:"Исправление доступно в APT",
+  vendor_fix_pending:"Ожидается исправление поставщика",
+  not_applicable:"Не применимо к активу",
+  unfixed:"Исправление не планируется поставщиком",
+  unknown:"Недостаточно данных",
+  manual_review:"Требуется ручная проверка"
+ };
+ return labels[String(value||"unknown")]||"Недостаточно данных";
+}
+
+function renderRemediationPlans(items){
+ const root=$("remediationPlans");
+ if(!items.length){
+  root.innerHTML='<div class="empty">Планы ещё не создавались.</div>';
+  return;
+ }
+ root.innerHTML=items.map(plan=>{
+  const asset=plan.asset||{};
+  const summary=plan.summary||{};
+  const itemHtml=(plan.items||[]).map(item=>{
+   const vulnerabilityHtml=(item.vulnerabilities||[]).map(v=>{
+    const a=v.remediation||{};
+    const links=(a.source_urls||[]).map(url=>
+     '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">Источник</a>'
+    ).join(" · ");
+    return '<div class="remediation-item"><strong>'+esc(v.vulnerability_id)+'</strong>'+
+     '<p><span class="pill">'+esc(remediationStatusLabel(a.status))+'</span></p>'+
+     '<p class="muted">'+esc(a.reason||"")+'</p>'+
+     (a.apt_candidate_version?'<p class="muted">APT Candidate: '+esc(a.apt_candidate_version)+'</p>':'')+
+     (a.upstream_fixed_version?'<p class="muted">Upstream fixed: '+esc(a.upstream_fixed_version)+'</p>':'')+
+     (a.fixed_version_other_release?'<p class="muted">Fixed package version in another release: '+esc(a.fixed_version_other_release)+'</p>':'')+
+     (links?'<small>'+links+(a.reviewed_at?' · Проверено: '+esc(a.reviewed_at):'')+'</small>':'')+
+     '</div>';
+   }).join("");
+   return '<div class="remediation-item"><strong>'+esc(item.package)+'</strong>'+
+    '<p class="muted">Установлено: '+esc(item.installed_version)+' · '+esc(item.severity)+'</p>'+
+    '<p><span class="pill">'+esc(remediationStatusLabel(item.remediation_status))+'</span></p>'+
+    '<p>'+esc(item.proposed_operation==='apt_package_upgrade'?'Кандидат на обновление через APT':item.proposed_operation==='no_action'?'Действие не требуется по подтверждённой области применимости':'Требуется ручная проверка')+'</p>'+
+    (item.apt_candidate_version?'<p class="muted">APT Candidate: '+esc(item.apt_candidate_version)+'</p>':'')+
+    '<p class="muted">'+esc(item.reason||"")+'</p>'+
+    '<div class="remediation-items">'+vulnerabilityHtml+'</div></div>';
+  }).join("");
+  return '<article class="remediation-plan"><h3>'+esc(asset.hostname||asset.primary_ip||asset.asset_key||"Актив")+
+   ' · '+esc(plan.status)+'</h3><div class="muted">'+esc(plan.planner_version?'Planner v'+plan.planner_version:'План старого формата — создайте новый для обновлённой оценки')+
+   ' · '+esc(asset.os_name||"OS неизвестна")+' '+esc(asset.os_version||"")+' · '+esc(asset.architecture||"")+' · '+fmtDate(plan.created_at)+'</div>'+
+   '<p>Находок: '+Number(summary.selected_findings||0)+' · Пакетов: '+Number(summary.packages||0)+
+   ' · APT-кандидатов: '+Number(summary.apt_upgrade_candidates||0)+
+   ' · Исправление ожидается: '+Number(summary.vendor_fix_pending||0)+
+   ' · Не применимо: '+Number(summary.not_applicable||0)+
+   ' · Неизвестно: '+Number(summary.unknown||0)+
+   ' · Ручная проверка: '+Number(summary.manual_review||0)+'</p>'+
+   '<div class="remediation-items">'+itemHtml+'</div>'+
+   '<div class="remediation-toolbar"><button class="primary" onclick="queuePlanSimulation(\''+esc(plan.plan_id)+'\')">Поставить APT simulation в очередь</button> <button onclick="loadPlanSimulation(\''+esc(plan.plan_id)+'\')">Открыть последнюю симуляцию</button></div>'+
+   '<p class="muted">Симуляция ничего не устанавливает. Согласование привязывается к transaction digest и не включает исполнение.</p>'+
+   '<small>Plan ID: '+esc(plan.plan_id)+'</small>'+
+   '<div class="remediation-detail" id="simulation-'+esc(plan.plan_id)+'"><span class="muted">Откройте последнюю симуляцию для просмотра результата.</span></div></article>';
+ }).join("");
+}
+const remediationApi="/api/v1/platform/remediation";
+const jobsApi=remediationApi+"/execution-jobs";
+const executionLabels={
+ queued:"В очереди",claimed:"Получено исполнителем",preflight:"Повторная проверка",
+ running:"Установка",verifying:"Проверка версий",succeeded:"Выполнено",failed:"Ошибка",
+ stale:"Данные изменились",blocked:"Заблокировано",expired:"Срок истёк",cancelled:"Отменено",
+ interrupted_needs_reconciliation:"Результат неизвестен. Проверьте состояние хоста и DPKG вручную до следующего запуска."
+};
+function renderExecution(job){
+ const result=job.result||{};
+ const packages=(result.packages||[]).map(p=>esc(p.package)+" "+esc(p.observed_version)).join(", ");
+ const reasons=[job.error_summary,...(result.blocked_reasons||[])].filter(Boolean).map(esc).join(" · ");
+ return '<div class="remediation-item"><strong>'+esc(job.asset_key)+' · '+esc(executionLabels[job.status]||job.status)+'</strong>'+
+  '<p class="muted">'+esc(job.execution_id)+' · '+fmtDate(job.updated_at)+'</p>'+
+  (packages?'<p>Проверенные версии — '+packages+'</p>':'')+
+  (reasons?'<p class="bad">'+reasons+'</p>':'')+
+  (job.status==="succeeded"?'<p>Проверьте результат по следующему отчёту Grype.</p>':'')+
+  (job.status==="queued"?'<button data-cancel="'+esc(job.execution_id)+'">Отменить задание</button>':'')+'</div>';
+}
+let historyRequest=0;
+async function loadExecutionHistory(){
+ const request=++historyRequest,root=$("executionHistory");
+ try{
+  const data=await api(jobsApi+"?limit=30");
+  if(request!==historyRequest)return;
+  root.innerHTML=data.items.map(renderExecution).join("")||"Заданий пока нет.";
+ }catch(error){if(request===historyRequest)root.textContent="Не удалось загрузить задания. "+error.message;}
+}
+$("executionHistory").addEventListener("click",async event=>{
+ const button=event.target,id=button.dataset.cancel;
+ if(!id||!window.confirm("Отменить задание "+id+" в очереди?"))return;
+ button.disabled=true;
+ try{
+  await api(jobsApi+"/"+encodeURIComponent(id)+"/cancel",{method:"POST"});
+  $("remediationStatus").textContent="Задание отменено.";
+ }catch(error){$("remediationStatus").textContent="Не удалось отменить задание. "+error.message;}
+ await loadExecutionHistory();
+});
+async function showExecution(root,item){
+ const approval=item.approval;
+ if(item.status!=="passed"||item.executor_mode!=="apt_simulation"||
+    approval?.decision!=="approved"||approval.approval_scope!=="simulation_only")return;
+ const panel=document.createElement("div");
+ root.append(panel);
+ const id=encodeURIComponent(approval.approval_id);
+ try{
+  const data=await api(jobsApi+"?approval_id="+id);
+  const job=data.items.find(j=>j.approval_id===approval.approval_id);
+  if(job){
+   panel.textContent="Задание "+job.execution_id+" · "+(executionLabels[job.status]||job.status);
+   return;
+  }
+  if(approval.expired||Date.parse(approval.expires_at)<=Date.now()){
+   panel.textContent="Согласование истекло. Запросите новую симуляцию.";
+   return;
+  }
+  if(data.execution_enabled!==true){
+   panel.textContent="Установка пакетов отключена на сервере.";
+   return;
+  }
+  const button=document.createElement("button");
+  button.className="primary";
+  button.textContent="Разрешить установку на устройстве";
+  panel.append(button);
+  button.onclick=async()=>{
+   if(!window.confirm("Установить всю показанную транзакцию на "+item.asset_key+"?\n"+
+    "Скрипты пакетов выполнятся с правами root. Возможен перезапуск служб. Автоматического отката нет.\n"+
+    "Подтвердите наличие резервной копии и разрешение на установку."))return;
+   button.disabled=true;
+   try{
+    const response=await api(remediationApi+"/approvals/"+id+"/execution-jobs",{
+     method:"POST",headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({idempotency_key:"dashboard-"+approval.approval_id})
+    });
+    panel.textContent="Задание "+response.job.execution_id+" · "+(executionLabels[response.job.status]||response.job.status);
+   }catch(error){panel.textContent="Обновите статус перед повторной попыткой. "+error.message;}
+   await loadExecutionHistory();
+  };
+ }catch(error){panel.textContent="Не удалось проверить разрешение на установку. "+error.message;}
+}
+async function loadPlanSimulation(planId){
+ const root=$("simulation-"+planId);if(!root)return;
+ try{
+  const item=await api("/api/v1/platform/remediation/plans/"+encodeURIComponent(planId)+"/simulation");
+  const result=item.result||{},tx=Array.isArray(result.transaction)?result.transaction:[];
+  const decision=item.approval;
+  const rows=tx.map(change=>'<div class="remediation-item"><strong>'+esc(change.package)+'</strong><p class="muted">'+esc(change.current_version||"—")+' → '+esc(change.target_version||"—")+' · '+esc(change.action)+'</p></div>').join("");
+  const reasons=(result.blocked_reasons||[]).map(x=>'<li>'+esc(x)+'</li>').join("");
+  let decisionHtml="";
+  if(decision){
+   decisionHtml='<p><strong>Решение: '+esc(decision.decision)+'</strong> · '+esc(decision.approval_scope)+' · '+esc(decision.actor_id)+' · '+fmtDate(decision.created_at)+(decision.expired?' · <span class="bad">истекло</span>':'')+'</p>'+(decision.comment?'<p class="muted">'+esc(decision.comment)+'</p>':'');
+  }else if(item.status==="passed"){
+   decisionHtml='<p class="warn"><strong>Ожидает решения администратора</strong></p><button class="primary" onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'approve\')">Согласовать симуляцию</button> <button onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'reject\')">Отклонить</button>';
+  }
+  root.innerHTML='<h4>APT simulation · '+esc(item.status)+'</h4><p class="muted">Создана: '+esc(fmtDate(item.created_at))+' · Истекает: '+esc(fmtDate(item.expires_at))+'</p><p class="muted">Plan digest: <code>'+esc(item.plan_digest)+'</code></p><p class="muted">Transaction digest: <code>'+esc(item.transaction_digest||"—")+'</code></p>'+(rows?'<h5>Полная транзакция, включая зависимости</h5><div class="remediation-items">'+rows+'</div>':'')+(reasons?'<p class="bad">Причины блокировки:</p><ul>'+reasons+'</ul>':'')+(item.status==="passed"?'<div class="issue"><strong>Перед согласованием</strong><p>Будущая установка будет запускать package maintainer scripts с правами root и может перезапустить сервисы. Сейчас пакеты не изменяются.</p></div>':'')+decisionHtml+'<button onclick="loadPlanSimulation(\''+esc(planId)+'\')">Обновить статус</button>';
+  await showExecution(root,item);
+ }catch(error){root.innerHTML=error.message.includes("404")?'<p class="muted">Симуляция ещё не создавалась.</p>':'<p class="bad">Не удалось загрузить симуляцию: '+esc(error.message)+'</p>';}
+}
+async function submitPlanDecision(simulationId,planId,decision){
+ const approved=decision==="approve";
+ if(!window.confirm(approved?"Согласовать эту конкретную APT-транзакцию? Установка пакетов НЕ выполняется.":"Отклонить эту APT-транзакцию?"))return;
+ const comment=window.prompt(approved?"Комментарий к согласованию (необязательно):":"Причина отклонения (необязательно):","")||"";
+ try{
+  await api("/api/v1/platform/remediation/simulations/"+encodeURIComponent(simulationId)+"/"+decision,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idempotency_key:crypto.randomUUID(),comment})});
+  await loadPlanSimulation(planId);
+  $("remediationStatus").textContent=approved?"Согласование записано. Пакеты не устанавливались.":"Решение об отклонении записано. Пакеты не устанавливались.";
+  $("remediationStatus").className="status success";
+ }catch(error){$("remediationStatus").textContent="Ошибка регистрации решения: "+error.message;$("remediationStatus").className="status error";}
+}
+async function queuePlanSimulation(planId){
+ try{
+  await api("/api/v1/platform/remediation/plans/"+encodeURIComponent(planId)+"/simulate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idempotency_key:crypto.randomUUID()})});
+  await loadPlanSimulation(planId);
+  $("remediationStatus").textContent="Симуляция поставлена в очередь. Запустите Host Executor на целевом хосте.";
+  $("remediationStatus").className="status success";
+ }catch(error){$("remediationStatus").textContent="Не удалось поставить симуляцию в очередь: "+error.message;$("remediationStatus").className="status error";}
+}
+async function createRemediationPlans(){
+ if(!adminKey){$("remediationStatus").textContent="Сначала подключитесь по API-ключу.";return;}
+ if(!selectedFindingAssets.size)return;
+ const groups=new Map();
+ for(const [findingKey,assetKey] of selectedFindingAssets){
+  if(!groups.has(assetKey))groups.set(assetKey,[]);
+  groups.get(assetKey).push(findingKey);
+ }
+ const createdKeys=[];
+ const failures=[];
+ $("createRemediationPlanBtn").disabled=true;
+ $("remediationStatus").textContent="Формируются черновики планов...";
+ try{
+  for(const [assetKey,findingKeys] of groups){
+   try{
+    await api("/api/v1/platform/remediation/plans",{
+     method:"POST",
+     headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({asset_key:assetKey,finding_keys:findingKeys})
+    });
+    createdKeys.push(...findingKeys);
+   }catch(error){
+    failures.push(assetKey+": "+error.message);
+   }
+  }
+  for(const key of createdKeys)selectedFindingAssets.delete(key);
+  const data=await api("/api/v1/platform/remediation/plans?limit=30");
+  renderRemediationPlans(data.items||[]);
+  await loadFindings();
+  $("remediationStatus").textContent=failures.length
+   ?"Созданы не все планы. "+failures.join(" | ")
+   :"Планы сохранены. Никакие изменения на хостах не выполнялись.";
+  $("remediationStatus").className="status "+(failures.length?"error":"success");
+ }catch(error){
+  $("remediationStatus").textContent="Ошибка Planner: "+error.message;
+  $("remediationStatus").className="status error";
+ }finally{
+  updateRemediationSelectionCount();
+ }
 }
 async function loadTopologySample(){
  try{const response=await fetch("/api/sample");if(!response.ok)throw new Error("Не удалось загрузить пример");const data=await response.json();$("topologyJson").value=JSON.stringify(data,null,2);$("topologyUploadStatus").textContent="Демо-топология загружена.";}
