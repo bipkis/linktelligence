@@ -98,6 +98,57 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
  </details>
 </section>
 <section class="panel" style="margin-bottom:14px">
+ <h2>История топологии</h2>
+ <div class="scan">
+  <input id="historySite" placeholder="Все площадки" aria-label="Точное название площадки">
+  <button onclick="loadHistory(0)">Показать снимки</button>
+ </div>
+ <div class="tablewrap"><table>
+  <thead><tr><th>Дата снимка</th><th>Площадка · источник · коллектор</th><th>Узлы / связи</th><th>GNN</th><th>Сравнение</th></tr></thead>
+  <tbody id="historyRows"></tbody>
+ </table></div>
+ <div class="pager"><span class="muted" id="historyPage"></span><div>
+  <button id="historyPrev" disabled onclick="loadHistory(historyOffset-10)">Назад</button>
+  <button id="historyNext" disabled onclick="loadHistory(historyOffset+10)">Далее</button>
+ </div></div>
+ <div class="status" id="historyStatus" role="status"></div>
+ <div class="remediation-toolbar">
+  <span id="pairInfo">Выберите исходный и конечный снимки одной площадки.</span>
+  <button class="primary" id="compareButton" disabled onclick="compareHistory()">Сравнить</button>
+  <button onclick="resetPair()">Сбросить</button>
+ </div>
+ <label><input id="byNode" type="checkbox" onchange="clearDiff()"> Номера узлов стабильны. Сравнить по ним вместо ключей устройств</label>
+ <div id="historyDiff" aria-live="polite"></div>
+ <div id="archive" hidden>
+  <h3 id="archiveTitle" style="margin-top:20px"></h3>
+  <p id="archiveSummary" class="muted"></p>
+  <div class="two">
+   <div><svg id="archiveGraph" viewBox="0 0 960 420" style="width:100%" role="img" aria-label="Архивная схема"></svg>
+    <div id="archiveIssues"></div></div>
+   <div>
+    <h3>Оценка GNN по экспертной проверке</h3>
+    <p class="muted" id="sampleScope"></p>
+    <div id="metrics"></div>
+    <form id="reviewForm" hidden>
+     <h3 style="margin-top:15px">Экспертная проверка снимка</h3>
+     <small>Заполните только проверенные показатели. Пустое поле исключает показатель из расчёта.</small>
+     <div class="filters" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label>Перегрузка<select id="truthLoad"><option value="">Не проверено</option><option value="1">Есть</option><option value="0">Нет</option></select></label>
+      <label>Количество категорий риска<select id="truthRisk"><option value="">Не проверено</option><option>0</option><option>1</option><option>2</option></select></label>
+      <label>Эталонный балл от 0 до 1<input id="truthScore" type="number" min="0" max="1" step="any"></label>
+      <label>Эксперт<input id="reviewer" required maxlength="100"></label>
+     </div>
+     <small>Две категории риска — наличие хостов при отсутствии на схеме и межсетевого экрана, и IDS/IPS, а также прямая связь принтера с маршрутизатором.</small>
+     <div class="scan" style="margin:10px 0"><input id="reviewNote" required maxlength="1000" placeholder="Источник проверки и обоснование"></div>
+     <label><input type="checkbox" required id="isReal"> Подтверждаю реальные данные ЛВС и независимую проверку</label>
+     <p><button class="primary" id="saveReview">Сохранить проверку</button></p>
+    </form>
+    <div id="reviewStatus" role="status"></div>
+   </div>
+  </div>
+ </div>
+</section>
+<section class="panel" style="margin-bottom:14px">
  <h2>Внешнее сканирование сети</h2>
  <div class="scan">
   <input id="scanTarget" placeholder="Разрешённый IPv4/IPv6 или CIDR, например 10.20.0.0/24">
@@ -257,7 +308,7 @@ async function refreshAll(){
  const assetItems=assets.items||[];
  renderOverview(overview);renderAssets(assetItems);populateFindingHosts(assetItems);renderReports(reports.items||[]);
  renderRemediationPlans(plans.items||[]);
- await Promise.all([loadFindings(),loadExecutionHistory()]);
+ await Promise.all([loadFindings(),loadExecutionHistory(),loadHistory()]);
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
 function renderOverview(d){
@@ -350,8 +401,8 @@ function renderEvidence(snapshot){
   return "<tr>"+[edge.source+" ↔ "+edge.target,e.label,e.speed,e.load,e.time].map(x=>"<td>"+esc(x)+"</td>").join("")+"</tr>";
  }).join("");
 }
-function renderTopologyGraph(topology,assetLinks=[]){
- const svg=$("topologyGraph"),nodes=topology.nodes||[],edges=topology.edges||[];
+function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph")){
+ const nodes=topology.nodes||[],edges=topology.edges||[];
  const byNode=new Map(assetLinks.map(a=>[Number(a.node_id),a]));
  const W=960,H=420,cx=W/2,cy=H/2,rx=350,ry=155;
  if(!nodes.length){svg.innerHTML="";return;}
@@ -368,11 +419,148 @@ function renderTopologyGraph(topology,assetLinks=[]){
  nodes.forEach(node=>{
   const p=points.get(node.id),asset=byNode.get(Number(node.id)),baseColor=palette[node.type]||"#94a3b8";
   const color=asset?.critical_findings>0?"#fb7185":asset?.high_findings>0?"#fb923c":baseColor;
-  const details=asset?(" · "+(asset.hostname||asset.primary_ip||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
+  const details=asset&&asset.open_findings==null?" · "+asset.asset_key:asset?(" · "+(asset.hostname||asset.primary_ip||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
   markup+='<g><title>Node '+esc(node.id)+' · '+esc(node.type)+esc(details)+'</title><circle cx="'+p.x+'" cy="'+p.y+'" r="17" fill="'+baseColor+'" stroke="'+color+'" stroke-width="'+(asset?.critical_findings>0||asset?.high_findings>0?5:1.5)+'"/><text x="'+p.x+'" y="'+(p.y+4)+'" text-anchor="middle" fill="#07111f" font-size="11" font-weight="800">'+esc(node.id)+'</text><text x="'+p.x+'" y="'+(p.y+31)+'" text-anchor="middle" fill="#cbd5e1" font-size="11">'+esc(node.type)+'</text></g>';
  });
  svg.innerHTML=markup;
 }
+const topologyApi="/api/v1/platform/topology";
+let historyOffset=0, topologyHistoryRequest=0, archiveRequest=0, diffRequest=0;
+let historyItems=[], pair={}, archived=null;
+const snapshotLabel=s=>fmtDate(s.created_at)+" · "+s.snapshot_id.slice(0,8);
+const scopeLabel=s=>[s.site||"Без площадки",s.source,s.collector_id||"Без коллектора"].join(" · ");
+function clearDiff(){
+ diffRequest++;
+ $("historyDiff").textContent="";
+}
+function resetPair(){
+ pair={};
+ $("byNode").checked=false;
+ showPair();
+}
+function showPair(){
+ clearDiff();
+ $("pairInfo").textContent=["A","B"].map(key=>key+" · "+(pair[key]?snapshotLabel(pair[key]):"не выбран")).join(" → ");
+ $("compareButton").disabled=!pair.A||!pair.B||pair.A.snapshot_id===pair.B.snapshot_id;
+}
+async function loadHistory(offset=0){
+ const seq=++topologyHistoryRequest;
+ const params=new URLSearchParams({limit:10,offset:Math.max(0,offset)});
+ if($("historySite").value.trim())params.set("site",$("historySite").value.trim());
+ try{
+  const result=await api(topologyApi+"/history?"+params);
+  if(seq!==topologyHistoryRequest)return;
+  historyOffset=result.offset;
+  historyItems=result.items;
+  $("historyRows").innerHTML=historyItems.map((s,i)=>'<tr><td><button data-open="'+i+'">'+esc(snapshotLabel(s))+'</button></td>'+
+    '<td>'+esc(scopeLabel(s))+(s.demo?' · Демо':'')+'</td><td>'+s.nodes_count+' / '+s.edges_count+'</td>'+
+    '<td>'+(s.edges_count&&s.score!=null?Number(s.score).toFixed(3)+(s.provisional===0?'':' · предварительно'):'—')+'</td>'+
+    '<td><button data-side="A" data-index="'+i+'">A</button> <button data-side="B" data-index="'+i+'">B</button></td></tr>').join("");
+  $("historyPage").textContent=result.total?(historyOffset+1)+"–"+(historyOffset+historyItems.length)+" из "+result.total:"Снимков нет";
+  $("historyPrev").disabled=!historyOffset;
+  $("historyNext").disabled=historyOffset+historyItems.length>=result.total;
+  $("historyStatus").textContent=historyItems.length?"Нажмите дату, чтобы открыть граф и экспертную проверку. Сравнение идёт от A к B.":"";
+ }catch(e){if(seq===topologyHistoryRequest)$("historyStatus").textContent=e.message;}
+}
+$("historyRows").addEventListener("click",event=>{
+ const d=event.target.dataset;
+ if(d.open!==undefined)openArchive(historyItems[d.open].snapshot_id);
+ if(d.side){pair[d.side]=historyItems[d.index];showPair();}
+});
+function changeValue(value){
+ if(value==null)return "—";
+ if(typeof value==="string")return value;
+ return [(linkStyles[value.link]||linkStyles.unknown)[0],
+  value.bandwidth+" Мбит/с ("+metricNames[value.bandwidth_source]+")",
+  value.throughput+" Мбит/с ("+metricNames[value.throughput_source]+")"].join(" · ");
+}
+function renderDiff(d){
+ const rows=[];
+ for(const [kind,group] of [["Узел",d.nodes],["Связь",d.edges]]){
+  for(const [action,label] of [["added","Появление"],["removed","Исчезновение"],["changed","Изменение"]]){
+   for(const change of group[action]){
+    const key=Array.isArray(change.key)?change.key.join(" ↔ "):change.key;
+    rows.push("<tr><td>"+kind+" · "+label+"</td><td>"+esc(key)+"</td><td>"+esc(changeValue(change.before))+"</td><td>"+esc(changeValue(change.after))+"</td></tr>");
+   }
+  }
+ }
+ const messages=[];
+ if(d.by_id)messages.push("Сопоставление по номерам узлов. Перенумерация может исказить результат.");
+ if(d.excluded.some(x=>x.nodes))messages.push("Сопоставление неполное. Исключено узлов / связей в A и B — "+d.excluded.map(x=>x.nodes+" / "+x.edges).join(" и ")+".");
+ if(!d.same_model)messages.push("Версии модели различаются или неизвестны. Баллы напрямую несопоставимы.");
+ if(d.provisional)messages.push("Входные данные требуют проверки. Изменения относятся к снимкам и могут отражать разницу в полноте наблюдений.");
+ const table=rows.length?'<div class="tablewrap"><table><thead><tr><th>Событие</th><th>Объект</th><th>A</th><th>B</th></tr></thead><tbody>'+rows.join("")+'</tbody></table></div>':"<p>Среди сопоставленных данных изменений нет.</p>";
+ return '<p>Балл GNN · '+d.scores.map(x=>x==null?"—":Number(x).toFixed(3)).join(" → ")+'</p>'+
+  messages.map(m=>'<p class="warn">'+esc(m)+'</p>').join("")+table;
+}
+async function compareHistory(){
+ const seq=++diffRequest;
+ const params=new URLSearchParams({before:pair.A.snapshot_id,after:pair.B.snapshot_id,by_id:$("byNode").checked});
+ try{
+  const d=await api(topologyApi+"/compare?"+params);
+  if(seq===diffRequest)$("historyDiff").innerHTML=renderDiff(d);
+ }catch(e){if(seq===diffRequest)$("historyDiff").textContent=e.message;}
+}
+function renderMetrics(m){
+ const percent=v=>(v*100).toFixed(1)+"%";
+ const metrics=[["Точность по перегрузке",m.load_accuracy,m.load_n,percent],
+  ["Точность по классу риска",m.security_accuracy,m.security_n,percent],
+  ["Средняя ошибка балла (MAE)",m.score_mae,m.score_n,v=>v.toFixed(3)]];
+ return '<p>Проверено снимков — '+m.reviewed+' · С предварительной оценкой — '+m.provisional_count+'</p><table><thead><tr><th>Метрика</th><th>Значение</th><th>Снимки</th></tr></thead><tbody>'+
+  metrics.map(([label,value,n,format])=>"<tr><td>"+label+"</td><td>"+(n?format(value):"—")+"</td><td>"+n+"</td></tr>").join("")+"</tbody></table>";
+}
+async function openArchive(id, saved=false){
+ const seq=++archiveRequest;
+ const path=topologyApi+"/snapshots/"+encodeURIComponent(id);
+ $("archive").hidden=true;
+ archived=null;
+ try{
+  const [s,m]=await Promise.all([api(path),api(path+"/evaluation")]);
+  if(seq!==archiveRequest)return;
+  archived=s;
+  $("archiveTitle").textContent="Архив · "+snapshotLabel(s)+" · "+scopeLabel(s);
+  const model=s.model;
+  $("archiveSummary").textContent=!s.edges_count?"Нет связей для анализа":
+   model?.security&&model?.bottleneck?[
+    s.diagnostics.input_quality?.load_estimate===false?"Оценка GNN":"Предварительная оценка GNN",
+    "Балл "+model.score,"Перегрузка "+(model.bottleneck.predicted?"предсказана":"не предсказана"),
+    "Категорий риска по модели — "+model.security.predicted_class+" из 2"
+   ].join(" · "):s.summary;
+  renderTopologyGraph(s.topology,s.asset_links,$("archiveGraph"));
+  const issues=(s.diagnostics.issues||[]).map(i=>i.title);
+  $("archiveIssues").textContent=issues.length?"По правилам — "+issues.join(" · "):"";
+  $("sampleScope").textContent=m.model_sha256?"Та же площадка, источник, коллектор и модель "+m.model_sha256.slice(0,12)+". Учитывается последняя проверка каждого снимка.":"У этого снимка нет версии модели.";
+  $("metrics").innerHTML=m.model_sha256?renderMetrics(m):"";
+  const r=s.review||{};
+  $("truthLoad").value=r.bottleneck??"";
+  $("truthRisk").value=r.security_class??"";
+  $("truthScore").value=r.score??"";
+  $("reviewer").value=r.reviewer||"";
+  $("reviewNote").value=r.note||"";
+  $("isReal").checked=false;
+  $("reviewForm").hidden=!s.reviewable;
+  $("reviewStatus").textContent=$("reviewForm").hidden?"Этот снимок исключён из оценки.":(saved?"Проверка сохранена. ":"")+(r.revision?"Редакция "+r.revision+" · "+fmtDate(r.reviewed_at):"");
+  $("archive").hidden=false;
+  if(!saved)$("archive").scrollIntoView({block:"nearest"});
+ }catch(e){if(seq===archiveRequest)$("historyStatus").textContent=e.message;}
+}
+$("reviewForm").addEventListener("submit",async event=>{
+ event.preventDefault();
+ const s=archived;
+ if(!s)return;
+ const number=id=>$(id).value===""?null:Number($(id).value);
+ const load=number("truthLoad"),risk=number("truthRisk"),score=number("truthScore");
+ if(load===null&&risk===null&&score===null){$("reviewStatus").textContent="Укажите хотя бы один показатель.";return;}
+ const body={revision:s.review?.revision||0,real_network:$("isReal").checked,reviewer:$("reviewer").value,
+  note:$("reviewNote").value,bottleneck:load===null?null:Boolean(load),security_class:risk,score};
+ $("saveReview").disabled=true;
+ try{
+  await api(topologyApi+"/snapshots/"+encodeURIComponent(s.snapshot_id)+"/review",
+   {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  if(archived===s)await openArchive(s.snapshot_id,true);
+ }catch(e){if(archived===s)$("reviewStatus").textContent=e.message;}
+ finally{$("saveReview").disabled=false;}
+});
 function renderAssets(items){
  $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":(a.open_security_findings??a.open_findings)?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
 }
@@ -785,7 +973,7 @@ async function submitTopology(){
  if(!payload||!Array.isArray(payload.nodes)||!Array.isArray(payload.edges)){$("topologyUploadStatus").textContent="Ожидается объект с массивами nodes и edges.";return;}
  $("topologyUploadStatus").textContent="Выполняется GNN-анализ и сохранение снимка...";
  try{
-  const result=await api("/api/v1/platform/topology",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nodes:payload.nodes,edges:payload.edges,assets:payload.assets||[],source:"dashboard"})});
+  const result=await api("/api/v1/platform/topology",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nodes:payload.nodes,edges:payload.edges,assets:payload.assets||[],site:payload.site||"",collector_id:payload.collector_id||"",source:payload.source_file||["demo","simulate","synthetic","test"].includes(payload.source)?"demo":"dashboard"})});
   $("topologyUploadStatus").textContent="Сохранено: "+result.snapshot_id+" · активов связано: "+result.assets_linked;
   await refreshAll();
  }catch(e){$("topologyUploadStatus").textContent="Ошибка: "+e.message;}

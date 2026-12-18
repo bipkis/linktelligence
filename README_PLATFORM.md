@@ -63,6 +63,60 @@ Unified platform routes:
 
 Admin reads and external scans require X-API-Key with CVE_ADMIN_API_KEY; agent ingestion requires CVE_AGENT_API_KEY; topology uploads accept PLATFORM_COLLECTOR_API_KEY (collector) or CVE_ADMIN_API_KEY (manual dashboard upload). The internal scanner service has its own CVE_SCANNER_API_KEY and is not published to the host.
 
+## Topology history and expert evaluation
+
+Open **История топологии** in the dashboard. Filter by exact site name and select a
+date for the archived graph and the predictions originally saved with it. Archived
+nodes use snapshot-time asset keys. Current finding counts are intentionally omitted.
+
+Select **A** and **B**, then **Сравнить**. The direction is A → B, including when
+selecting across pages. Both snapshots must have the same site, collector and source.
+The comparison covers node membership and types, undirected links, bandwidth,
+throughput and evidence sources. Observation timestamps alone do not count as changes.
+An apparent disappearance can reflect incomplete observation or a changed asset key.
+IP and hostname identities are weaker than stable machine IDs or MACs.
+
+By default, the comparison excludes missing, ambiguous and ephemeral asset keys
+and their incident edges. Use **Номера узлов стабильны** only when the same node
+IDs refer to the same devices in both graphs. Different or unknown model versions
+are flagged. A change of GNN score alone does not establish a change in network health.
+
+### Evaluating a real LAN
+
+Open a real snapshot and enter independent references in **Экспертная проверка снимка**.
+Use contemporaneous measurements for congestion and an independently verified network
+diagram for the two structural risk categories. The first category is a graph with
+hosts but neither a firewall nor IDS/IPS. The second is a direct printer-router edge.
+Each category counts once. Supply a score in [0,1] only if an independent, consistent
+scoring rubric is available. Record the evidence in the note. Do not copy model outputs
+or calculated rule labels as ground truth.
+
+The application requires an administrator key. The reviewer name and real-network
+confirmation are user declarations, not authenticated personal identities or proof
+of measurement. Sample/demo graphs, marked synthetic or test sources, edgeless graphs
+and legacy graphs without a weights fingerprint cannot be reviewed. Blank fields are
+excluded from each metric. Resubmission replaces the entire set of labels for that
+snapshot, preserving older revisions. A stale revision returns HTTP 409.
+
+The panel groups snapshots by site, collector, source and SHA-256 of the original
+model weights. It reports exact-match accuracy separately for congestion and risk
+class, plus mean absolute error against the saved score. Each metric shows its own
+sample count. A dash means no references. Counts include provisional graphs and show
+their number separately. Repeated snapshots of one LAN may be correlated. This is
+descriptive monitoring of reviewed snapshots, not a held-out generalization estimate.
+No training or model replacement takes place.
+
+Schema migration 8 adds indexes and the revision table. It preserves old snapshots.
+All routes below require admin authentication under `/api/v1/platform/topology`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/history?site=lab&limit=10&offset=0` | Newest first, site optional |
+| GET | `/snapshots/{id}` | Archived graph, diagnostics and latest review |
+| GET | `/compare?before={idA}&after={idB}&by_id=false` | Compare A with B |
+| PUT | `/snapshots/{id}/review` | Save revision, starting with `revision=0`, `real_network=true`, reviewer, note and one or more of bottleneck, security_class, score |
+| GET | `/snapshots/{id}/evaluation` | Metrics for the selected snapshot's group |
+
 ## Quick start
 
 1. Copy .env.example to .env.

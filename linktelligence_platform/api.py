@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from cve_researcher.api import require_admin, require_collector
 from .topology_quality import assess_topology
+from .topology_history import history_router
 from .api_models import (
     ExecutorClaimRequest,
     ExecutorEnrollmentRequest,
@@ -68,6 +69,7 @@ from .remediation_jobs import (
 )
 
 router = APIRouter(prefix="/api/v1/platform", tags=["Unified Platform"])
+router.include_router(history_router)
 
 
 @router.post("/topology", dependencies=[Depends(require_collector)])
@@ -131,6 +133,11 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
     edges = [edge.model_dump(mode="json", exclude_none=True) for edge in payload.edges]
     quality = assess_topology(nodes, edges)
     diagnostics["input_quality"] = quality
+    diagnostics["model_sha256"] = server.MODEL_SHA256
+    sample = server._pick_sample()
+    diagnostics["demo"] = bool(
+        sample and nodes == sample["nodes"] and [e.model_dump() for e in request.edges] == sample["edges"]
+    )
     if not edges:
         summary = "Нет данных о связях. Нельзя оценить связность и перегрузку сети."
     elif quality["load_estimate"]:

@@ -110,3 +110,24 @@ test("graph distinguishes reported LLDP from inferred links and flags conflictin
   assert.equal(elements.linkDetails.hidden,true);
   assert.equal(elements.topologyWarnings.innerHTML,"");
 });
+
+test("comparison escapes identities and reports missing coverage", () => {
+  const {context} = dashboard(false);
+  const html = context.renderDiff({
+    nodes:{added:[{key:"<asset>",after:"switch"}],removed:[],changed:[]},
+    edges:{added:[],removed:[],changed:[]}, scores:[null,0],
+    same_model:false, provisional:true, excluded:[{nodes:1,edges:1},{nodes:0,edges:0}]
+  });
+  assert.match(html,/&lt;asset&gt;/);
+  assert.match(html,/Сопоставление неполное/);
+  assert.match(html,/несопоставимы/);
+  assert.match(html,/0\.000/);
+});
+
+test("zero accuracy remains distinct from an empty expert sample", () => {
+  const {context} = dashboard(false);
+  const html = context.renderMetrics({reviewed:1,provisional_count:0,load_n:1,
+    load_accuracy:0, security_n:0, score_n:0});
+  assert.match(html,/0\.0%/);
+  assert.match(html,/—<\/td><td>0/);
+});

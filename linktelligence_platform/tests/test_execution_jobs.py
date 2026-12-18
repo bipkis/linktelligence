@@ -158,7 +158,7 @@ def test_v5_migration_creates_execution_tables_without_changing_legacy_schema(tm
             row["version"]
             for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")
         ]
-        assert versions == [1, 2, 3, 4, 5, 6, 7]
+        assert versions == [1, 2, 3, 4, 5, 6, 7, 8]
 
         tables = {
             row["name"]
