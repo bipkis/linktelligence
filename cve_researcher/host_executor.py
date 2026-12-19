@@ -266,7 +266,9 @@ def _command_env() -> dict[str, str]:
         "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
         "LC_ALL": "C",
         "LANG": "C",
-        "HOME": "/root",
+        # ProtectHome hides /root. Avoid dpkg warnings about an unreadable
+        # ~/.dpkg.cfg for every inspection command, including --audit.
+        "HOME": "/",
         "DEBIAN_FRONTEND": "noninteractive",
     }
 
@@ -277,6 +279,7 @@ def _run_command(
     *,
     timeout: int,
     accepted_returncodes: set[int] | None = None,
+    stdout_only: bool = False,
 ) -> CommandResult:
     if not executable.startswith("/") or not Path(executable).is_file():
         raise ExecutorCommandError(f"Required system executable is unavailable: {executable}")
@@ -315,7 +318,7 @@ def _run_command(
         raise ExecutorCommandError(
             f"{Path(executable).name} exited with status {completed.returncode}: {detail}"
         )
-    return CommandResult(completed.returncode, output)
+    return CommandResult(completed.returncode, completed.stdout if stdout_only else output)
 
 
 def _validate_package_target(item: Any) -> dict[str, str]:
@@ -424,9 +427,12 @@ def _check_supported_host(
     architecture_values = _run_command(
         paths.dpkg,
         ["--print-architecture"],
+        stdout_only=True,
         timeout=min(timeout, 10),
     ).output.strip().splitlines()
-    if len(architecture_values) != 1 or architecture_values[0] not in {"amd64", "arm64"}:
+    if len(architecture_values) != 1:
+        raise ExecutorBlocked("dpkg --print-architecture must return exactly one line on stdout")
+    if architecture_values[0] not in {"amd64", "arm64"}:
         raise ExecutorBlocked("Native APT execution supports amd64 and arm64 only")
     try:
         actual = apt_platform(

@@ -19,6 +19,7 @@ from cve_researcher.host_executor import (
     HostExecutor,
     _acquire_package_manager_read_locks,
     _check_apt_lists_fresh,
+    _check_supported_host,
     _release_package_manager_read_locks,
     load_config,
     parse_apt_simulation,
@@ -754,3 +755,20 @@ def test_legacy_unbound_simulation_is_blocked(tmp_path):
     result = simulator.simulate(request, MACHINE_ID)
     assert result.result_status == "blocked"
     assert not capture.exists()
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64", "", "amd64\narm64", "armhf"])
+def test_dpkg_architecture_uses_only_stdout_under_protect_home(tmp_path, arch):
+    simulator, _, machine_id = _fake_host(tmp_path)
+    _executable(Path(simulator.paths.dpkg), f"""
+import os, sys
+assert os.environ["HOME"] == "/"
+assert sys.argv[1:] == ["--print-architecture"]
+print("dpkg: warning: configuration file inaccessible", file=sys.stderr)
+print({arch!r})
+""")
+    args = (simulator.paths, machine_id, simulator.os_release_path, 10)
+    if arch in {"amd64", "arm64"}:
+        assert _check_supported_host(*args) == (MACHINE_ID, arch)
+    else:
+        with pytest.raises(ExecutorBlocked):
+            _check_supported_host(*args)
