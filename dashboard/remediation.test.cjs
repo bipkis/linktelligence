@@ -131,3 +131,47 @@ test("zero accuracy remains distinct from an empty expert sample", () => {
   assert.match(html,/0\.0%/);
   assert.match(html,/—<\/td><td>0/);
 });
+
+test("network observations do not mask stale reports or partial APT coverage", () => {
+  const {context, elements} = dashboard(false);
+  const asset = {
+    asset_key:"a", hostname:"<test>", last_seen:"2026-12-20T00:00:00Z",
+    last_agent_seen:"2026-12-15T00:00:00Z",
+    metadata:{apt_policy:{status:"checked", checked_at:"2026-12-15T00:00:00Z",
+      checked_package_count:128, requested_package_count:540, truncated:true}},
+    remediation_readiness:{agent_freshness:"stale", apt_freshness:"stale",
+      registration:"not_enrolled", executor_mode:"disabled"}
+  };
+  context.renderAssets([asset]);
+  vm.runInContext('selectedFindingAssets.set("finding","a");updateRemediationSelectionCount()',context);
+  assert.match(elements.assetsRows.innerHTML,/Отчёт устарел/);
+  assert.match(elements.assetsRows.innerHTML,/128 из 540/);
+  const warning=elements.selectionReadiness.innerHTML;
+  assert.match(warning,/Данные APT устарели/);
+  assert.match(warning,/Симуляция отключена/);
+  assert.match(warning,/Нет регистрации/);
+  assert.match(warning,/&lt;test&gt;/);
+  assert.doesNotMatch(warning,/поставщик/);
+  assert.equal(elements.createRemediationPlanBtn.disabled,false);
+});
+
+test("only eligible drafts can queue, even after an APT refresh", () => {
+  const {context,elements}=dashboard(false);
+  const asset={asset_key:"a",metadata:{apt_policy:{status:"checked",checked_at:"t1"}},
+    remediation_readiness:{apt_freshness:"fresh",registration:"enrolled",executor_mode:"apt_simulation"}};
+  context.renderAssets([asset]);
+  const plan={asset:{asset_key:"a",apt_policy_checked_at:"t1"},plan_id:"p",items:[{
+    proposed_operation:"apt_package_upgrade", remediation_status:"fix_available",apt_identity_verified:true}]};
+  const render=()=>{
+    context.renderRemediationPlans([plan]);
+    return elements.remediationPlans.innerHTML;
+  };
+  assert.doesNotMatch(render(),/disabled onclick="queuePlanSimulation/);
+  asset.metadata.apt_policy.checked_at="t2";
+  assert.match(render(),/Данные APT изменились/);
+  assert.match(render(),/disabled onclick="queuePlanSimulation/);
+  assert.match(render(),/button onclick="loadPlanSimulation/);
+  plan.asset.apt_policy_checked_at="t2";
+  plan.items[0].apt_identity_verified=false;
+  assert.match(render(),/disabled onclick="queuePlanSimulation/);
+});

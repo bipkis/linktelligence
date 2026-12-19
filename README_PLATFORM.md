@@ -261,6 +261,25 @@ API lifecycle are now integrated, but package installation remains **disabled by
 See [Remediation Executor design proposal](docs/REMEDIATION_EXECUTOR_DESIGN.md) for the
 security architecture, approval binding, audit trail and release gates.
 
+### APT coverage and host readiness
+
+The host agent queries local APT metadata for eligible Debian packages in existing
+findings in batches of up to 128 names. The checked count includes successful queries
+even when APT returns no candidate. Failed batches leave the report incomplete with
+status `error`. Their packages are excluded from the checked count. These read-only
+queries neither refresh package lists nor install packages.
+
+The admin asset list and detail endpoints expose `remediation_readiness`.
+The dashboard shows the last agent report and APT check separately from network
+observations, plus executor registration and last contact. Registration alone does
+not establish that the executor is currently online. Review warnings before creating
+a plan. Server-side checks still apply to simulation and execution.
+
+Deploy the updated API and dashboard together. Update the agent separately on each
+reporting host. Existing reports retain their original coverage until a new report
+arrives. Recreate plans that reference an older APT check. This change does not
+enroll executors or enable package installation.
+
 ### Simulation approval versus execution authorization
 
 Native `apt_simulation` results can be approved or rejected only after the API revalidates

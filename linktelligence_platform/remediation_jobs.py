@@ -351,6 +351,68 @@ def require_executor(
     return enrollment
 
 
+def apt_max_age_seconds() -> int:
+    try:
+        max_age = int(os.getenv(
+            "REMEDIATION_APT_MAX_AGE_SECONDS", str(DEFAULT_APT_MAX_AGE_SECONDS)
+        ))
+    except ValueError:
+        raise RemediationJobError(503, "REMEDIATION_APT_MAX_AGE_SECONDS is invalid")
+    return max(60, min(max_age, 7 * 86400))
+
+
+def annotate_remediation_status(items: list[dict[str, Any]]) -> None:
+    """Expose current readiness without changing saved plan or report data."""
+    if not items:
+        return
+    mode = os.getenv("REMEDIATION_EXECUTOR_MODE", "disabled").strip().lower()
+    try:
+        max_age = apt_max_age_seconds()
+    except RemediationJobError:
+        max_age = None
+    now = _now()
+
+    def freshness(value):
+        stamp = _parse_time(value)
+        if not stamp or max_age is None:
+            return "unknown"
+        age = (now - stamp).total_seconds()
+        return "future" if age < -60 else "stale" if age > max_age else "fresh"
+
+    keys = [item["asset_key"] for item in items]
+    conn = storage._connect()
+    try:
+        # Keep machine IDs and credentials out of the readiness response.
+        rows = conn.execute(f"""
+            SELECT e.asset_key, e.last_seen_at,
+                   COUNT(DISTINCT a.alias_value) AS identities,
+                   MAX(a.alias_value = e.machine_id) AS matched
+            FROM executor_enrollments e
+            LEFT JOIN asset_aliases a ON a.asset_key=e.asset_key AND a.alias_type='machine_id'
+            WHERE e.status='active' AND e.asset_key IN ({",".join("?" for _ in keys)})
+            GROUP BY e.asset_key
+        """, keys).fetchall()
+    finally:
+        conn.close()
+    registrations = {r["asset_key"]: r for r in rows}
+    for item in items:
+        row = registrations.get(item["asset_key"])
+        policy = item["metadata"].get("apt_policy") or {}
+        if not isinstance(policy, dict):
+            policy = {}
+        registration = "not_enrolled"
+        if row:
+            registration = "enrolled" if row["identities"] == 1 and row["matched"] else "identity_mismatch"
+        item["remediation_readiness"] = {
+            "executor_mode": mode if mode in {MOCK_MODE, APT_SIMULATION_MODE, "disabled"} else "invalid",
+            "registration": registration,
+            "executor_last_seen": row["last_seen_at"] if row else None,
+            "max_age_seconds": max_age,
+            "agent_freshness": freshness(item.get("last_agent_seen")),
+            "apt_freshness": freshness(policy.get("checked_at")),
+        }
+
+
 def _validate_plan_current(
     conn, plan: dict[str, Any], mode: str,
 ) -> tuple[str, dict[str, Any]]:
@@ -399,13 +461,7 @@ def _validate_plan_current(
     checked_time = _parse_time(checked_at)
     if checked_time is None:
         raise RemediationJobError(409, "APT metadata timestamp is invalid")
-    try:
-        max_age = int(os.getenv(
-            "REMEDIATION_APT_MAX_AGE_SECONDS", str(DEFAULT_APT_MAX_AGE_SECONDS)
-        ))
-    except ValueError:
-        raise RemediationJobError(503, "REMEDIATION_APT_MAX_AGE_SECONDS is invalid")
-    max_age = max(60, min(max_age, 7 * 86400))
+    max_age = apt_max_age_seconds()
     age_seconds = (_now() - checked_time).total_seconds()
     if age_seconds < -60 or age_seconds > max_age:
         raise RemediationJobError(409, "APT metadata is stale; refresh inventory and create a fresh plan")

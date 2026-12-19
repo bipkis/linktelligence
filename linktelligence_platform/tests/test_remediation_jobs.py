@@ -803,3 +803,75 @@ def test_executor_cannot_claim_a_second_job_while_one_is_running(
                 first["simulation_id"]: "running",
                 second["simulation_id"]: "queued",
             }
+
+
+def test_asset_readiness_tracks_reports_separately_from_enrollment(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from linktelligence_platform import remediation_jobs as jobs
+    db, key, plan = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_APT_MAX_AGE_SECONDS", "600")
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(jobs, "_now", lambda: now)
+    url = "/api/v1/platform/assets"
+    with TestClient(app, headers=_admin_headers()) as client:
+        assert client.get(url, headers={"X-API-Key": "wrong"}).status_code in (401, 403)
+        status = client.get(url).json()["items"][0]["remediation_readiness"]
+        assert status["registration"] == "not_enrolled"
+        assert status["agent_freshness"] == status["apt_freshness"] == "fresh"
+        assert status["max_age_seconds"] == 600
+        assert status["executor_mode"] == "mock"
+        enrollment = _enroll(client, key)
+        monkeypatch.setattr(jobs, "_now", lambda: now + timedelta(seconds=601))
+        with sqlite3.connect(db) as conn:
+            conn.execute("UPDATE assets SET last_seen=?", (jobs._now_text(),))
+        status = client.get(url + "/" + key).json()["remediation_readiness"]
+        assert status["registration"] == "enrolled"
+        assert status["agent_freshness"] == status["apt_freshness"] == "stale"
+        assert enrollment["token"] not in str(status)
+        with pytest.raises(jobs.RemediationJobError, match="stale"):
+            jobs.create_simulation(plan["plan_id"], "expired-test")
+        jobs.revoke_executor(enrollment["executor_id"])
+        monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "disabled")
+        status = client.get(url).json()["items"][0]["remediation_readiness"]
+        assert status["registration"] == "not_enrolled"
+        assert status["executor_mode"] == "disabled"
+
+
+def test_second_apt_batch_reaches_draft_plan(tmp_path, monkeypatch):
+    import subprocess
+    from cve_researcher.agent import _apt_policy_for_packages
+
+    monkeypatch.setenv("LINKTELLIGENCE_DB_PATH", str(tmp_path / "coverage.sqlite3"))
+    monkeypatch.setenv("CVE_DB_PATH", str(tmp_path / "coverage.sqlite3"))
+    (tmp_path / "var/lib/dpkg").mkdir(parents=True)
+    (tmp_path / "var/lib/dpkg/status").touch()
+    (tmp_path / "var/lib/apt/lists").mkdir(parents=True)
+    findings = [{
+        "package": f"pkg{i:03}", "package_type": "deb", "severity": "High",
+        "vulnerability_id": f"CVE-2099-{1000+i}",
+        "installed_version": "1.0-1", "fixed_versions": ["1.0-2"], "fix_state": "fixed",
+        "purl": f"pkg:deb/debian/pkg{i:03}@1.0-1?arch=amd64",
+    } for i in range(129)]
+
+    def policy_output(cmd, **kwargs):
+        names = cmd[cmd.index("policy") + 1:]
+        output = "".join(f"{n}:\n  Installed: 1.0-1\n  Candidate: 1.0-2\n" for n in names)
+        return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("cve_researcher.agent.shutil.which", lambda _: "/usr/bin/apt-cache")
+        patch.setattr("cve_researcher.agent.subprocess.run", policy_output)
+        policy = _apt_policy_for_packages(
+            findings, host_root=str(tmp_path), os_id="debian", architecture="amd64"
+        )
+    key = record_agent_report("coverage-report", {
+        "hostname": "coverage", "machine_id": "coverage-machine-01",
+        "os_name": "Debian GNU/Linux", "os_version": "13", "os_id": "debian",
+        "os_codename": "trixie", "architecture": "amd64",
+        "apt_policy": policy, "findings": findings,
+    })
+    rows, _ = list_findings_page(asset_key=key, source="grype", status="open", limit=200)
+    finding = next(row for row in rows if row["package"] == "pkg128")
+    plan = create_draft_plan(key, [finding["finding_key"]])
+    assert plan["items"][0]["remediation_status"] == "fix_available"
+    assert plan["items"][0]["proposed_operation"] == "apt_package_upgrade"

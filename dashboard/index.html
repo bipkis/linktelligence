@@ -52,7 +52,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
 <section class="grid">
  <div class="panel"><div class="kpi-label">Активы</div><div class="kpi" id="assetsTotal">—</div><small id="assetsHint">Обнаруженные устройства</small></div>
  <div class="panel"><div class="kpi-label">Открытые находки</div><div class="kpi" id="findingsTotal">—</div><small>Наблюдения сканеров требуют триажа</small></div>
- <div class="panel"><div class="kpi-label">Агенты на связи</div><div class="kpi" id="agentsTotal">—</div><small>Уникальные хосты, присылавшие отчёт</small></div>
+ <div class="panel"><div class="kpi-label">Хосты с отчётами</div><div class="kpi" id="agentsTotal">—</div><small>Уникальные хосты, присылавшие отчёт</small></div>
  <div class="panel"><div class="kpi-label">Оценка топологии GNN</div><div class="kpi" id="gnnScore">—</div><small id="topologyMeta">Ожидание снимка топологии</small></div>
 </section>
 <section class="two">
@@ -172,7 +172,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
 </section>
 <section class="panel" style="margin-bottom:14px">
  <h2>Активы и инвентаризация</h2>
- <div class="tablewrap"><table><thead><tr><th>Hostname / Asset key</th><th>IP</th><th>Тип</th><th>ОС</th><th>Находки</th><th>Последнее наблюдение</th><th>Агент</th></tr></thead><tbody id="assetsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <div class="tablewrap"><table><thead><tr><th>Hostname / Asset key</th><th>IP</th><th>Тип</th><th>ОС</th><th>Находки</th><th>Последнее наблюдение</th><th>Отчёт агента и APT</th></tr></thead><tbody id="assetsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
 </section>
 <section class="panel">
  <h2>Реестр находок безопасности</h2>
@@ -245,6 +245,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   <span id="remediationSelectionCount" class="muted">Выбрано находок: 0</span>
   <button class="primary" id="createRemediationPlanBtn" onclick="createRemediationPlans()" disabled>Сформировать план</button>
  </div>
+ <div id="selectionReadiness" aria-live="polite"></div>
  <div id="remediationStatus" class="status"></div>
  <details open>
   <summary>Последние 30 заданий установки</summary>
@@ -561,8 +562,57 @@ $("reviewForm").addEventListener("submit",async event=>{
  }catch(e){if(archived===s)$("reviewStatus").textContent=e.message;}
  finally{$("saveReview").disabled=false;}
 });
+const remediationAssets=new Map();
+function aptCoverage(policy){
+ const total=Number(policy.requested_package_count||0);
+ const checked=Number(policy.checked_package_count||0);
+ if(!total)return policy.truncated?"Неполные данные APT":"";
+ return "APT · "+checked+" из "+total+" пакетов"+(policy.truncated||checked<total?" (неполные данные)":"");
+}
+function agentDetails(asset){
+ const r=asset.remediation_readiness||{}, p=asset.metadata?.apt_policy||{};
+ const age={fresh:"Актуальный отчёт",stale:"Отчёт устарел",future:"Дата в будущем"};
+ const label=asset.last_agent_seen?(age[r.agent_freshness]||"Давность неизвестна"):"Нет отчёта";
+ const registration={enrolled:"Зарегистрирован",not_enrolled:"Нет регистрации",identity_mismatch:"Идентификатор изменился"};
+ const rows=[asset.last_agent_seen?fmtDate(asset.last_agent_seen):"",aptCoverage(p),
+  p.checked_at?"APT · "+(age[r.apt_freshness]||"Давность неизвестна")+" · "+fmtDate(p.checked_at):"",
+  "Executor · "+(registration[r.registration]||"Статус неизвестен"),
+  r.executor_last_seen?"Контакт · "+fmtDate(r.executor_last_seen):""];
+ return '<span class="pill '+(r.agent_freshness==="fresh"?"ok":"warn")+'">'+label+'</span>'+
+  rows.filter(Boolean).map(row=>'<br><small>'+row+'</small>').join("");
+}
+function simulationBlockers(asset,plan){
+ const r=asset?.remediation_readiness, p=asset?.metadata?.apt_policy||{};
+ const reasons=[];
+ if(r){
+  if(r.executor_mode==="disabled")reasons.push("Симуляция отключена на сервере");
+  if(r.executor_mode==="invalid")reasons.push("Проверьте режим Executor на сервере");
+  if(r.registration==="not_enrolled")reasons.push("Нет регистрации Executor");
+  if(r.registration==="identity_mismatch")reasons.push("Регистрация не соответствует идентификатору хоста");
+  if(p.status!=="checked")reasons.push(p.status==="error"?"Ошибка проверки APT":"Нет подтверждённых данных APT");
+  else if(r.apt_freshness!=="fresh")reasons.push(r.apt_freshness==="stale"?
+   "Данные APT устарели. Нужны новый отчёт и новый план":"Проверьте время APT и настройки срока действия");
+  else if(plan && plan.asset?.apt_policy_checked_at!==p.checked_at)reasons.push("Данные APT изменились. Создайте новый план");
+ }
+ if(plan && !(plan.items?.length && plan.items.every(i=>i.proposed_operation==="apt_package_upgrade" &&
+    i.remediation_status==="fix_available" && i.apt_identity_verified===true))){
+  reasons.push("Для симуляции каждый пакет должен иметь подтверждённое обновление APT");
+ }
+ return reasons;
+}
+function readinessMessage(asset,plan){
+ const notices=simulationBlockers(asset,plan);
+ const p=asset?.metadata?.apt_policy;
+ if(p?.truncated)notices.push(aptCoverage(p));
+ if(asset?.remediation_readiness?.executor_mode==="mock")notices.push("Тестовый режим без запуска APT");
+ if(!asset?.remediation_readiness)notices.push("Статус хоста неизвестен. Обновите данные");
+ return notices.length?'<p class="warn">'+notices.map(esc).join(" · ")+'</p>':"";
+}
 function renderAssets(items){
- $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":(a.open_security_findings??a.open_findings)?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
+ remediationAssets.clear();
+ for(const asset of items)remediationAssets.set(asset.asset_key,asset);
+ updateRemediationSelectionCount();
+ $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":(a.open_security_findings??a.open_findings)?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+agentDetails(a)+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
 }
 function renderReports(items){
  $("scanRows").innerHTML=items.length?items.map(report=>{
@@ -738,6 +788,10 @@ function updateRemediationSelectionCount(){
  const count=selectedFindingAssets.size;
  $("remediationSelectionCount").textContent="Выбрано находок: "+count;
  $("createRemediationPlanBtn").disabled=count===0;
+ $("selectionReadiness").innerHTML=[...new Set(selectedFindingAssets.values())].map(key=>{
+  const asset=remediationAssets.get(key),message=readinessMessage(asset);
+  return message?"<strong>"+esc(asset?.hostname||key)+"</strong>"+message:"";
+ }).join("");
 }
 
 function remediationStatusLabel(value){
@@ -760,6 +814,8 @@ function renderRemediationPlans(items){
  }
  root.innerHTML=items.map(plan=>{
   const asset=plan.asset||{};
+  const current=remediationAssets.get(asset.asset_key);
+  const blocked=simulationBlockers(current,plan).length>0;
   const summary=plan.summary||{};
   const itemHtml=(plan.items||[]).map(item=>{
    const vulnerabilityHtml=(item.vulnerabilities||[]).map(v=>{
@@ -768,7 +824,7 @@ function renderRemediationPlans(items){
      '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">Источник</a>'
     ).join(" · ");
     return '<div class="remediation-item"><strong>'+esc(v.vulnerability_id)+'</strong>'+
-     '<p><span class="pill">'+esc(remediationStatusLabel(a.status))+'</span></p>'+
+     '<p><span class="pill">'+esc(a.apt_identity_status==="package_not_checked"?"Пакет отсутствует в отчёте APT":remediationStatusLabel(a.status))+'</span></p>'+
      '<p class="muted">'+esc(a.reason||"")+'</p>'+
      (a.apt_candidate_version?'<p class="muted">APT Candidate: '+esc(a.apt_candidate_version)+'</p>':'')+
      (a.upstream_fixed_version?'<p class="muted">Upstream fixed: '+esc(a.upstream_fixed_version)+'</p>':'')+
@@ -794,7 +850,8 @@ function renderRemediationPlans(items){
    ' · Неизвестно: '+Number(summary.unknown||0)+
    ' · Ручная проверка: '+Number(summary.manual_review||0)+'</p>'+
    '<div class="remediation-items">'+itemHtml+'</div>'+
-   '<div class="remediation-toolbar"><button class="primary" onclick="queuePlanSimulation(\''+esc(plan.plan_id)+'\')">Поставить APT simulation в очередь</button> <button onclick="loadPlanSimulation(\''+esc(plan.plan_id)+'\')">Открыть последнюю симуляцию</button></div>'+
+   readinessMessage(current,plan)+
+   '<div class="remediation-toolbar"><button class="primary" '+(blocked?'disabled ':'')+'onclick="queuePlanSimulation(\''+esc(plan.plan_id)+'\')">Поставить APT simulation в очередь</button> <button onclick="loadPlanSimulation(\''+esc(plan.plan_id)+'\')">Открыть последнюю симуляцию</button></div>'+
    '<p class="muted">Симуляция ничего не устанавливает. Согласование привязывается к transaction digest и не включает исполнение.</p>'+
    '<small>Plan ID: '+esc(plan.plan_id)+'</small>'+
    '<div class="remediation-detail" id="simulation-'+esc(plan.plan_id)+'"><span class="muted">Откройте последнюю симуляцию для просмотра результата.</span></div></article>';

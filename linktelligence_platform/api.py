@@ -53,6 +53,7 @@ from .execution_jobs import (
 )
 from .remediation_jobs import (
     RemediationJobError,
+    annotate_remediation_status,
     approve_simulation,
     configured_admin_principal,
     reject_simulation,
@@ -180,6 +181,7 @@ def topology_latest() -> dict[str, Any]:
 @router.get("/assets", dependencies=[Depends(require_admin)])
 def assets(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
     items = list_assets(limit=limit)
+    annotate_remediation_status(items)
     return {
         "items": items,
         "count": len(items),
@@ -192,6 +194,7 @@ def asset_detail(asset_key: str) -> dict[str, Any]:
     item = get_asset(asset_key)
     if item is None:
         raise HTTPException(status_code=404, detail="Asset not found")
+    annotate_remediation_status([item])
     return item
 
 
