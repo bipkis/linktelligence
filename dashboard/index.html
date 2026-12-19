@@ -90,7 +90,7 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
  <div class="muted" id="graphMeta">Топология появится после отправки снимка коллектором.</div>
  <svg id="topologyGraph" viewBox="0 0 960 420" role="img" aria-label="Граф топологии" style="width:100%;height:auto;min-height:180px;background:#0d1829;border:1px solid var(--border);border-radius:8px;margin-top:10px"></svg>
  <p id="graphEvidence"></p>
- <div class="muted">Сплошные линии — LLDP или инвентаризация. Пунктир — косвенные, расчётные или неизвестные связи.</div>
+ <div class="muted">Сплошные линии — LLDP или инвентаризация. Пунктир — косвенные, расчётные или неизвестные связи. Узел без линий может означать, что точка подключения неизвестна. Наведи курсор на узел, чтобы увидеть данные устройства.</div>
  <details id="linkDetails" hidden>
   <summary style="cursor:pointer;margin-top:12px">Источники и метрики каналов</summary>
   <div class="tablewrap"><table><thead><tr><th>Узлы</th><th>Источник</th><th>Скорость</th><th>Нагрузка</th><th>Наблюдение</th></tr></thead>
@@ -419,7 +419,7 @@ function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph")){
  nodes.forEach(node=>{
   const p=points.get(node.id),asset=byNode.get(Number(node.id)),baseColor=palette[node.type]||"#94a3b8";
   const color=asset?.critical_findings>0?"#fb7185":asset?.high_findings>0?"#fb923c":baseColor;
-  const details=asset&&asset.open_findings==null?" · "+asset.asset_key:asset?(" · "+(asset.hostname||asset.primary_ip||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
+  const details=asset&&asset.open_findings==null?" · "+asset.asset_key:asset?(" · "+([asset.hostname,asset.primary_ip].filter(Boolean).join(" · ")||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
   markup+='<g><title>Node '+esc(node.id)+' · '+esc(node.type)+esc(details)+'</title><circle cx="'+p.x+'" cy="'+p.y+'" r="17" fill="'+baseColor+'" stroke="'+color+'" stroke-width="'+(asset?.critical_findings>0||asset?.high_findings>0?5:1.5)+'"/><text x="'+p.x+'" y="'+(p.y+4)+'" text-anchor="middle" fill="#07111f" font-size="11" font-weight="800">'+esc(node.id)+'</text><text x="'+p.x+'" y="'+(p.y+31)+'" text-anchor="middle" fill="#cbd5e1" font-size="11">'+esc(node.type)+'</text></g>';
  });
  svg.innerHTML=markup;

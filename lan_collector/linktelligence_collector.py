@@ -111,8 +111,10 @@ OUI_VENDOR = {
     # Arista
     "00:90:fb": "arista", "00:1c:73": "arista", "24:8a:07": "arista",
     "28:99:3a": "arista", "3c:5a:b6": "arista",
+    # A VMware virtual NIC does not identify a forwarding device.
+    "00:0c:29": "vmware",
     # Huawei
-    "00:0c:29": "huawei", "00:e0:fc": "huawei", "00:24:a8": "huawei",
+    "00:e0:fc": "huawei", "00:24:a8": "huawei",
     "00:18:82": "huawei", "00:1e:10": "huawei", "48:46:fb": "huawei",
     "cc:a2:22": "huawei", "70:66:9f": "huawei",
     # MikroTik (чаще router)
@@ -370,36 +372,24 @@ def local_arp() -> List[Dict]:
                 r"(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)?",
                 line,
             )
-            if m:
-                rows.append(
-                    {
-                        "ip": m.group(1),
-                        "dev": m.group(2),
-                        "mac": m.group(3).lower(),
-                        "state": m.group(4) or "",
-                    }
-                )
-            else:
-                # "10.0.0.5 dev eth0 FAILED"
-                m = re.match(r"(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+(\S+)?", line)
-                if m:
-                    rows.append(
-                        {
-                            "ip": m.group(1),
-                            "dev": m.group(2),
-                            "mac": "",
-                            "state": m.group(3) or "",
-                        }
-                    )
-        if rows:
-            return rows
+            if not m or not _mac_key(m.group(3)):
+                continue
+            flags = line[m.end(3):].upper().split()
+            if {"FAILED", "INCOMPLETE"} & set(flags):
+                continue
+            rows.append({
+                "ip": m.group(1), "dev": m.group(2),
+                "mac": m.group(3).lower(), "state": flags[-1] if flags else "",
+            })
+        # A successful but empty neighbour table is authoritative.
+        return rows
     rc, out, _ = run(["arp", "-n"])
     if rc == 0:
         for line in out.splitlines():
             m = re.match(
                 r"([0-9.]+).*?ether\s+([0-9a-fA-F:]{17})\s+C\s+(\S+)", line
             )
-            if m:
+            if m and _mac_key(m.group(2)):
                 rows.append(
                     {"ip": m.group(1), "dev": m.group(3), "mac": m.group(2).lower(), "state": ""}
                 )
@@ -861,7 +851,7 @@ def build_edges(nodes: List[Dict], lldp: Dict[int, List[int]],
         return list(edges.values())
 
     # 3) Эвристика collapsed-core: образуем остов из сетевых узлов, конечные
-    # устройства подключаем к ближайшему switch/l3_switch.
+    # устройства подключаем только при однозначном выборе родителя.
     if backbone_mode in ("collapsed-core", "auto"):
         backbone_types = {"router", "firewall", "l3_switch"}
         switch_types = {"switch", "l3_switch"}
@@ -887,12 +877,12 @@ def build_edges(nodes: List[Dict], lldp: Dict[int, List[int]],
             for i in range(len(switches) - 1):
                 add(switches[i]["id"], switches[i + 1]["id"])
 
-        # Конечные узлы -> ближайший switch, иначе -> router/firewall
-        for e in ends:
-            if switches:
-                add(switches[0]["id"], e["id"])
-            elif routers:
-                add(routers[0]["id"], e["id"])
+        # List order is not evidence of adjacency. Keep ambiguous endpoints
+        # visible as isolated nodes until an observation supplies their links.
+        parents = switches or routers
+        if len(parents) == 1:
+            for e in ends:
+                add(parents[0]["id"], e["id"])
 
     return list(edges.values())
 
