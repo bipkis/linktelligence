@@ -968,6 +968,7 @@ class ExecutorAPI:
                 "Content-Type": "application/json",
                 "Accept": "application/json",
                 "X-Executor-Token": self.config.token,
+                "X-APT-Refresh": "1",
             },
             method="POST",
         )
@@ -993,6 +994,9 @@ class ExecutorAPI:
         if not isinstance(data, dict):
             raise ExecutorAPIError(0, "API returned an unexpected response object")
         return data
+
+    def submit_refresh(self, refresh_id, payload):
+        return self._post(f"/api/v1/executor/apt-refresh/{refresh_id}/result", payload)
 
     def claim(self, machine_id: str) -> dict[str, Any] | None:
         payload = self._post("/api/v1/executor/jobs/claim", {"machine_id": machine_id})
@@ -1093,6 +1097,49 @@ class ExecutorAPI:
         return updated
 
 
+def _read_known_packages(paths, names, timeout):
+    """Read installed and candidate versions only for the explicit request."""
+    if (not isinstance(names, list) or not 1 <= len(names) <= 3000
+            or any(not isinstance(n, str) or len(n) > 255 or not PACKAGE_RE.fullmatch(n)
+                   for n in names) or len(set(names)) != len(names)):
+        raise ExecutorBlocked("Invalid APT package list")
+    result = {}
+    deadline = time.monotonic() + timeout
+    for start in range(0, len(names), 128):
+        batch = names[start:start + 128]
+        remaining = int(deadline - time.monotonic())
+        if remaining < 1:
+            raise ExecutorBlocked("APT refresh timed out")
+        output = _run_command(
+            paths.apt_cache,
+            ["-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=", "policy", *batch],
+            timeout=min(remaining, 30), stdout_only=True,
+        ).output
+        current = None
+        for line in output.splitlines():
+            if line and not line[0].isspace():
+                name = line.rstrip().removesuffix(":")
+                current = name if name in batch else None
+                if current:
+                    result[current] = {}
+            elif current:
+                match = re.fullmatch(r"\s*(Installed|Candidate):\s*(\S+)\s*", line)
+                if match:
+                    value = match[2]
+                    if value == "(none)":
+                        value = ""
+                    elif len(value) > 128 or not VERSION_RE.fullmatch(value):
+                        raise ExecutorBlocked("Invalid APT version")
+                    result[current][match[1].lower() + "_version"] = value
+        for name in batch:
+            if name not in result:
+                # APT omits names absent from both dpkg and available indexes.
+                result[name] = {"installed_version": "", "candidate_version": ""}
+            elif len(result[name]) != 2:
+                raise ExecutorBlocked("Incomplete APT policy output")
+    return result
+
+
 class HostExecutor:
     def __init__(
         self,
@@ -1109,6 +1156,31 @@ class HostExecutor:
         )
         self.api = api or ExecutorAPI(config)
         self.machine_id_path = machine_id_path
+
+    def _refresh(self, job, machine_id):
+        rid = job.get("refresh_id")
+        if not isinstance(rid, str) or not re.fullmatch(r"[a-f0-9-]{36}", rid):
+            raise ExecutorAPIError(0, "Invalid APT refresh identifier")
+        sim = self.simulator
+        error = "platform"
+        payload = {"machine_id": machine_id}
+        try:
+            if not isinstance(job.get("platform"), dict):
+                raise ExecutorBlocked("Missing platform")
+            _check_supported_host(sim.paths, self.machine_id_path, sim.os_release_path,
+                                  10, job["platform"])
+            error = "index_check"
+            _check_apt_lists_fresh(sim.apt_lists_dir, sim.apt_list_max_age_seconds,
+                                   apt_get=sim.paths.apt_get, platform=job["platform"],
+                                   timeout=sim.command_timeout_seconds)
+            error = "policy_query"
+            payload["packages"] = _read_known_packages(
+                sim.paths, job.get("packages"), sim.command_timeout_seconds,
+            )
+        except ExecutorError as exc:
+            LOG.warning("APT refresh failed: %s", exc)
+            payload["error"] = error
+        self.api.submit_refresh(rid, payload)
 
     def run_once(self) -> bool:
         machine_id, architecture = _check_supported_host(
@@ -1128,6 +1200,9 @@ class HostExecutor:
             raise ExecutorAPIError(0, "Executor refuses a job with execution enabled")
         if job.get("machine_id") != machine_id:
             raise ExecutorAPIError(0, "Claimed job machine identity does not match this host")
+        if job.get("kind") == "apt_refresh":
+            self._refresh(job, machine_id)
+            return True
         simulation_id = str(job.get("simulation_id") or "")
         plan_digest = str(job.get("plan_digest") or "")
         request = job.get("request")

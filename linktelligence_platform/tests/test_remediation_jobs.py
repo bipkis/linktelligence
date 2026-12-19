@@ -875,3 +875,96 @@ def test_second_apt_batch_reaches_draft_plan(tmp_path, monkeypatch):
     plan = create_draft_plan(key, [finding["finding_key"]])
     assert plan["items"][0]["remediation_status"] == "fix_available"
     assert plan["items"][0]["proposed_operation"] == "apt_package_upgrade"
+
+
+def test_idle_heartbeat_and_independent_apt_refresh(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from linktelligence_platform import remediation_jobs as jobs
+    db, key, plan = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+    # Upgrade a populated database from the previous release.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DROP TABLE apt_refreshes")
+        conn.execute("DELETE FROM schema_migrations WHERE version=9")
+    base = datetime.now(timezone.utc) + timedelta(days=2)
+    monkeypatch.setattr(jobs, "_now", lambda: base)
+    path = "/api/v1/platform/remediation/apt-refresh"
+    with TestClient(app) as client:
+        def asset():
+            return client.get("/api/v1/platform/assets/" + key, headers=_admin_headers()).json()
+
+        def request():
+            return client.post(path, headers=_admin_headers(), json={"asset_key": key})
+
+        token = _enroll(client, key)["token"]
+        old = asset()
+        assert _claim(client, token, "wrong").status_code == 403
+        assert asset()["remediation_readiness"]["executor_status"] == "never_connected"
+        assert _claim(client, token).json()["job"] is None
+        for seconds, expected in [(0, "online"), (60, "delayed"), (180, "delayed"), (181, "offline")]:
+            monkeypatch.setattr(jobs, "_now", lambda: base + timedelta(seconds=seconds))
+            assert asset()["remediation_readiness"]["executor_status"] == expected
+        assert client.post(path, json={"asset_key": key}).status_code in (401, 403)
+        queued = request()
+        assert queued.status_code == 202, queued.text
+        assert request().json() == queued.json()
+        assert _claim(client, token).json()["job"] is None  # legacy worker
+        headers = {"X-Executor-Token": token, "X-APT-Refresh": "1"}
+        identity = {"machine_id": "phase1-machine-id-01"}
+
+        def claim():
+            return client.post("/api/v1/executor/jobs/claim", headers=headers, json=identity).json()["job"]
+
+        job = claim()
+        assert job["packages"] == ["openssl"] and job["kind"] == "apt_refresh"
+        assert claim() is None
+        url = "/api/v1/executor/apt-refresh/" + job["refresh_id"] + "/result"
+        assert client.post(url, headers=headers, json=identity).status_code == 422
+        result = {**identity, "packages": {"openssl": {
+            "installed_version": "3.0.14-1", "candidate_version": "3.0.17-1"}}}
+        assert client.post(url, headers=headers, json=result).json()["status"] == "completed"
+        assert client.post(url, headers=headers, json=result).status_code == 409
+        new = asset()
+        assert new["last_agent_seen"] == old["last_agent_seen"]
+        assert new["remediation_readiness"]["agent_freshness"] == "stale"
+        assert new["remediation_readiness"]["apt_freshness"] == "fresh"
+        assert new["metadata"]["apt_policy"]["packages"]["openssl"]["candidate_version"] == "3.0.17-1"
+        with pytest.raises(jobs.RemediationJobError, match="metadata changed"):
+            jobs.create_simulation(plan["plan_id"], "invalidated-plan")
+        findings, _ = list_findings_page(asset_key=key, source="grype", status="open", limit=10)
+        updated = create_draft_plan(key, [findings[0]["finding_key"]])
+        assert updated["items"][0]["apt_candidate_version"] == "3.0.17-1"
+        for state in ("failed", "superseded"):
+            request()
+            rid = claim()["refresh_id"]
+            if state == "superseded":
+                with sqlite3.connect(db) as conn:
+                    conn.execute("UPDATE assets SET last_agent_seen=?", (jobs._now_text(),))
+            response = client.post("/api/v1/executor/apt-refresh/" + rid + "/result", headers=headers,
+                                   json=result if state == "superseded" else {**identity, "error": "policy_query"})
+            assert response.json()["status"] == state
+            assert asset()["metadata"]["apt_policy"] == new["metadata"]["apt_policy"]
+
+
+def test_refresh_expires_and_cannot_cross_enrollments(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from linktelligence_platform import remediation_jobs as jobs
+    _, key, _ = _prepare_plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("REMEDIATION_EXECUTOR_MODE", "apt_simulation")
+    with TestClient(app) as client:
+        enrollment = _enroll(client, key)
+        jobs.queue_apt_refresh(key)
+        headers = {"X-Executor-Token": enrollment["token"], "X-APT-Refresh": "1"}
+        identity = {"machine_id": enrollment["machine_id"]}
+        job = client.post("/api/v1/executor/jobs/claim", headers=headers, json=identity).json()["job"]
+        path = "/api/v1/executor/apt-refresh/" + job["refresh_id"] + "/result"
+        later = jobs._now() + timedelta(seconds=601)
+        monkeypatch.setattr(jobs, "_now", lambda: later)
+        asset = client.get("/api/v1/platform/assets?compact=true", headers=_admin_headers()).json()["items"][0]
+        assert "metadata_json" not in asset and "packages" not in asset["metadata"]["apt_policy"]
+        assert asset["remediation_readiness"]["apt_refresh"]["status"] == "expired"
+        assert client.post(path, headers=headers, json=identity).status_code == 409
+        jobs.revoke_executor(enrollment["executor_id"])
+        assert client.post(path, headers=headers, json=identity).status_code == 401
+        headers["X-Executor-Token"] = _enroll(client, key)["token"]
+        assert client.post(path, headers=headers, json=identity).status_code == 409

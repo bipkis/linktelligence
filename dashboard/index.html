@@ -302,7 +302,7 @@ async function refreshAll(){
  if(!adminKey) throw new Error("Сначала подключитесь по API-ключу");
  const [overview,assets,reports,plans]=await Promise.all([
   api("/api/v1/platform/overview"),
-  api("/api/v1/platform/assets?limit=500"),
+  api("/api/v1/platform/assets?limit=500&compact=true"),
   api("/api/v1/cve/reports?limit=30"),
   api("/api/v1/platform/remediation/plans?limit=30")
  ]);
@@ -563,6 +563,60 @@ $("reviewForm").addEventListener("submit",async event=>{
  finally{$("saveReview").disabled=false;}
 });
 const remediationAssets=new Map();
+let displayedPlans=[],assetsTimer,assetsRevision=0;
+function pendingRefresh(r){
+ return ["queued","running"].includes(r?.apt_refresh?.status);
+}
+function scheduleAssetUpdate(){
+ if(typeof setTimeout==="undefined"||!adminKey)return;
+ clearTimeout(assetsTimer);
+ const fast=[...remediationAssets.values()].some(a=>pendingRefresh(a.remediation_readiness));
+ assetsTimer=setTimeout(async()=>{
+  if(!adminKey)return;
+  if(document.hidden){scheduleAssetUpdate();return;}
+  const revision=assetsRevision;
+  try{
+   const data=await api("/api/v1/platform/assets?limit=500&compact=true");
+   if(revision!==assetsRevision||!adminKey)return;
+   const changed=data.items.some(a=>{
+    const old=remediationAssets.get(a.asset_key);
+    return old?.metadata?.apt_policy?.checked_at!==a.metadata?.apt_policy?.checked_at ||
+      old?.remediation_readiness?.apt_freshness!==a.remediation_readiness?.apt_freshness;
+   });
+   renderAssets(data.items);
+   if(changed)renderRemediationPlans(displayedPlans);
+  }catch(e){status("Не удалось обновить статусы: "+e.message,"error");scheduleAssetUpdate();}
+ },fast?5000:30000);
+}
+async function refreshAssetApt(button){
+ const asset=remediationAssets.get(button.dataset.asset);
+ if(!asset||button.disabled)return;
+ button.disabled=true;
+ try{
+  const result=await api("/api/v1/platform/remediation/apt-refresh",{
+   method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({asset_key:asset.asset_key})
+  });
+  const current=remediationAssets.get(asset.asset_key);
+  if(current)current.remediation_readiness.apt_refresh=result;
+  renderAssets([...remediationAssets.values()]);
+  status("Запрошены данные APT для "+(asset.hostname||asset.asset_key),"success");
+ }catch(e){button.disabled=false;status(e.message,"error");}
+}
+function executorDetails(asset){
+ const r=asset.remediation_readiness||{};
+ if(r.registration!=="enrolled")return "";
+ const [label,color]=({online:["В сети","ok"],delayed:["Задержка","warn"],
+  offline:["Нет связи","bad"],never_connected:["Ещё не подключался","warn"]})[r.executor_status]||["Нет данных","warn"];
+ let html='<br><span class="pill '+color+'">Executor · '+label+'</span>';
+ if(r.executor_mode!=="apt_simulation")return html;
+ const job=r.apt_refresh||{};
+ const errors={index_check:"Проверьте индексы APT",policy_query:"Ошибка чтения APT",platform:"Платформа изменилась"};
+ const messages={queued:"В очереди",running:"Чтение данных APT",completed:"Данные APT обновлены",
+  failed:errors[job.error]||"Ошибка обновления",superseded:"Поступили новые данные",expired:"Время ожидания истекло"};
+ if(messages[job.status])html+='<br><small>'+esc(messages[job.status])+' · '+fmtDate(job.updated_at)+'</small>';
+ return html+'<br><button data-asset="'+esc(asset.asset_key)+'" onclick="refreshAssetApt(this)" '+
+  (pendingRefresh(r)?"disabled ":"")+'title="Прочитать локальные версии известных пакетов без установки и обновления индексов">Обновить данные APT</button>';
+}
 function aptCoverage(policy){
  const total=Number(policy.requested_package_count||0);
  const checked=Number(policy.checked_package_count||0);
@@ -579,7 +633,7 @@ function agentDetails(asset){
   "Executor · "+(registration[r.registration]||"Статус неизвестен"),
   r.executor_last_seen?"Контакт · "+fmtDate(r.executor_last_seen):""];
  return '<span class="pill '+(r.agent_freshness==="fresh"?"ok":"warn")+'">'+label+'</span>'+
-  rows.filter(Boolean).map(row=>'<br><small>'+row+'</small>').join("");
+  rows.filter(Boolean).map(row=>'<br><small>'+row+'</small>').join("")+executorDetails(asset);
 }
 function simulationBlockers(asset,plan){
  const r=asset?.remediation_readiness, p=asset?.metadata?.apt_policy||{};
@@ -602,6 +656,7 @@ function simulationBlockers(asset,plan){
 }
 function readinessMessage(asset,plan){
  const notices=simulationBlockers(asset,plan);
+ if(asset?.remediation_readiness?.agent_freshness==="stale")notices.push("Отчёт агента устарел. Обновление APT не меняет дату отчёта");
  const p=asset?.metadata?.apt_policy;
  if(p?.truncated)notices.push(aptCoverage(p));
  if(asset?.remediation_readiness?.executor_mode==="mock")notices.push("Тестовый режим без запуска APT");
@@ -609,8 +664,10 @@ function readinessMessage(asset,plan){
  return notices.length?'<p class="warn">'+notices.map(esc).join(" · ")+'</p>':"";
 }
 function renderAssets(items){
+ assetsRevision++;
  remediationAssets.clear();
  for(const asset of items)remediationAssets.set(asset.asset_key,asset);
+ scheduleAssetUpdate();
  updateRemediationSelectionCount();
  $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":(a.open_security_findings??a.open_findings)?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+agentDetails(a)+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
 }
@@ -807,6 +864,7 @@ function remediationStatusLabel(value){
 }
 
 function renderRemediationPlans(items){
+ displayedPlans=items;
  const root=$("remediationPlans");
  if(!items.length){
   root.innerHTML='<div class="empty">Планы ещё не создавались.</div>';

@@ -280,6 +280,40 @@ reporting host. Existing reports retain their original coverage until a new repo
 arrives. Recreate plans that reference an older APT check. This change does not
 enroll executors or enable package installation.
 
+### Executor heartbeat and independent APT refresh
+
+Each authenticated simulation queue poll with the enrolled machine ID updates
+`executor_last_seen`, including an empty poll. The status in the Assets table is
+`online` for less than 60 seconds, `delayed` through 180 seconds, `offline` after
+180 seconds and `never_connected` before the first contact. The clock measures
+polls. A long-running job can temporarily move a healthy worker to delayed or
+offline. Use the default 15-second polling interval for these thresholds.
+
+Upgrade the API and dashboard together, then replace the deployed
+`/opt/linktelligence/cve_researcher/host_executor.py` from the same commit and
+restart `linktelligence-remediation-executor.service`. Existing credentials and
+tunnel settings remain valid. Database migration 9 adds the refresh queue.
+Only workers advertising `X-APT-Refresh: 1` receive these jobs. Legacy simulation
+workers can still poll, but their online status does not demonstrate support for
+refresh. Update the worker if a request remains queued.
+
+In **Активы**, select **Обновить данные APT** on a registered host in
+`apt_simulation` mode. The dashboard polls assets every 5 seconds while pending
+and 30 seconds otherwise when visible. The admin endpoint
+`POST /api/v1/platform/remediation/apt-refresh` accepts an `asset_key` only.
+It coalesces pending requests for the enrollment and expires them after 10 minutes.
+Read `remediation_readiness.apt_refresh` on the asset for the latest outcome.
+
+The executor checks the host platform and index freshness, then reads local
+`apt-cache policy` in batches of 128 for up to 3,000 distinct Debian package
+names in existing open findings. It never refreshes repository indexes, runs a
+new finding collection or installs packages. The server requires the complete
+requested set, validates enrollment, and discards results superseded by newer
+reports. Errors preserve the previous APT policy. Successful refresh replaces
+only the asset's APT metadata. Agent timestamps, findings and archived reports
+stay unchanged. Create a new draft after a successful refresh. All package
+identity, fixed version and simulation checks still apply.
+
 ### Simulation approval versus execution authorization
 
 Native `apt_simulation` results can be approved or rejected only after the API revalidates

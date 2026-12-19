@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Header
 from pydantic import ValidationError
 
 from cve_researcher.api import require_admin, require_collector
@@ -11,6 +11,7 @@ from .topology_quality import assess_topology
 from .topology_history import history_router
 from .api_models import (
     ExecutorClaimRequest,
+    AptRefreshResult,
     ExecutorEnrollmentRequest,
     ExecutorExecutionClaimRequest,
     ExecutorExecutionHeartbeatRequest,
@@ -58,6 +59,8 @@ from .remediation_jobs import (
     configured_admin_principal,
     reject_simulation,
     claim_simulation,
+    queue_apt_refresh,
+    finish_apt_refresh,
     create_simulation,
     enroll_executor,
     get_execution,
@@ -179,9 +182,15 @@ def topology_latest() -> dict[str, Any]:
 
 
 @router.get("/assets", dependencies=[Depends(require_admin)])
-def assets(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
+def assets(limit: int = Query(default=200, ge=1, le=500), compact: bool = False) -> dict[str, Any]:
     items = list_assets(limit=limit)
     annotate_remediation_status(items)
+    if compact:
+        for item in items:
+            item.pop("metadata_json", None)
+            policy = item["metadata"].get("apt_policy")
+            if isinstance(policy, dict):
+                policy.pop("packages", None)
     return {
         "items": items,
         "count": len(items),
@@ -471,13 +480,34 @@ executor_router = APIRouter(
 )
 
 
-@executor_router.post("/jobs/claim")
-def executor_job_claim(
-    payload: ExecutorClaimRequest,
+@router.post("/remediation/apt-refresh", status_code=202, dependencies=[Depends(require_admin)])
+def request_apt_refresh(payload: ExecutorEnrollmentRequest) -> dict[str, Any]:
+    try:
+        return queue_apt_refresh(payload.asset_key)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/apt-refresh/{refresh_id}/result")
+def apt_refresh_result(
+    refresh_id: str,
+    payload: AptRefreshResult,
     enrollment: dict[str, Any] = Depends(require_executor),
 ) -> dict[str, Any]:
     try:
-        job = claim_simulation(enrollment, payload.machine_id)
+        return finish_apt_refresh(enrollment, refresh_id, payload)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/jobs/claim")
+def executor_job_claim(
+    payload: ExecutorClaimRequest,
+    refresh_version: str = Header(default="", alias="X-APT-Refresh"),
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = claim_simulation(enrollment, payload.machine_id, can_refresh=refresh_version == "1")
         return {"job": job, "execution_enabled": False}
     except RemediationJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

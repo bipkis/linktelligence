@@ -82,6 +82,19 @@ class RemediationSimulationRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
 
 
+class AptRefreshPackage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    installed_version: str = Field(max_length=128, pattern=r"^[0-9A-Za-z.+:~_-]*$")
+    candidate_version: str = Field(max_length=128, pattern=r"^[0-9A-Za-z.+:~_-]*$")
+
+
+class AptRefreshResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    machine_id: str = Field(min_length=1, max_length=128)
+    error: Literal["", "index_check", "policy_query", "platform"] = ""
+    packages: dict[str, AptRefreshPackage] = Field(default_factory=dict, max_length=3000)
+
+
 class ExecutorClaimRequest(BaseModel):
     """Host identity asserted by the enrolled executor when claiming a simulation job."""
 

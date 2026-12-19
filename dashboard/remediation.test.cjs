@@ -175,3 +175,47 @@ test("only eligible drafts can queue, even after an APT refresh", () => {
   plan.items[0].apt_identity_verified=false;
   assert.match(render(),/disabled onclick="queuePlanSimulation/);
 });
+
+test("executor availability and read-only APT refresh are scoped to one registered asset",async()=>{
+  const {context,elements,posts}=dashboard(false);
+  const asset={asset_key:'mac:00:11',remediation_readiness:{
+    registration:"enrolled",executor_mode:"apt_simulation",executor_status:"online"
+  }};
+  context.renderAssets([asset]);
+  assert.match(elements.assetsRows.innerHTML,/В сети/);
+  assert.match(elements.assetsRows.innerHTML,/Обновить данные APT/);
+  const button={dataset:{asset:asset.asset_key},disabled:false};
+  await context.refreshAssetApt(button);
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].path,"/api/v1/platform/remediation/apt-refresh");
+  assert.deepEqual(JSON.parse(posts[0].body),{asset_key:asset.asset_key});
+  asset.remediation_readiness.apt_refresh={status:"running"};
+  context.renderAssets([asset]);
+  assert.match(elements.assetsRows.innerHTML,/Чтение данных APT/);
+  assert.match(elements.assetsRows.innerHTML,/disabled title=/);
+  asset.remediation_readiness.executor_mode="mock";
+  context.renderAssets([asset]);
+  assert.doesNotMatch(elements.assetsRows.innerHTML,/Обновить данные APT/);
+});
+
+test("visible assets poll faster during a refresh and invalidate the old draft on completion",async()=>{
+  const {context,elements}=dashboard(false);
+  let timer;
+  context.setTimeout=(callback,delay)=>{timer={callback,delay};return 1;};
+  context.clearTimeout=()=>{};
+  vm.runInContext('adminKey="test";',context);
+  const asset={asset_key:"test",metadata:{apt_policy:{status:"checked",checked_at:"old"}},
+    remediation_readiness:{executor_status:"online",registration:"enrolled",executor_mode:"apt_simulation",
+      apt_freshness:"fresh",apt_refresh:{status:"queued"}}};
+  context.renderAssets([asset]);
+  context.renderRemediationPlans([{plan_id:"p",asset:{asset_key:"test",apt_policy_checked_at:"old"},items:[]}]);
+  assert.equal(timer.delay,5000);
+  const fresh=JSON.parse(JSON.stringify(asset));
+  fresh.metadata.apt_policy.checked_at="new";
+  fresh.remediation_readiness.apt_refresh.status="completed";
+  context.fetch=async()=>({ok:true,text:async()=>JSON.stringify({items:[fresh]})});
+  await timer.callback();
+  assert.match(elements.assetsRows.innerHTML,/Данные APT обновлены/);
+  assert.match(elements.remediationPlans.innerHTML,/Данные APT изменились/);
+  assert.equal(timer.delay,30000);
+});

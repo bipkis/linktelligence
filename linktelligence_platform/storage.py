@@ -811,6 +811,21 @@ def _connect() -> sqlite3.Connection:
         """)
         conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (8, ?)", (utc_now(),))
 
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=9").fetchone():
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS apt_refreshes (
+                executor_id TEXT PRIMARY KEY REFERENCES executor_enrollments(executor_id),
+                refresh_id TEXT UNIQUE NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','superseded')),
+                snapshot TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                error TEXT NOT NULL DEFAULT ''
+            );
+        """)
+        conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (9, ?)", (utc_now(),))
+
     conn.commit()
     return conn
 
