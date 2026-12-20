@@ -128,6 +128,16 @@ details[open]>summary{margin-bottom:8px}
  .kpi-label{font-size:10px}
  .remediation-toolbar button{flex:auto}
 }
+.netFilters,#netCards{display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px}
+.netFilters label{min-width:0;font-size:13px;color:var(--muted)}
+.netFilters select{width:100%;margin-top:6px;border:1px solid var(--border);border-radius:8px;background:#0b1525;color:inherit;padding:10px}
+#netCards{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}
+#netCards>div{border:1px solid var(--border);border-radius:10px;padding:14px;background:#0d1829}
+#netCards strong{display:block;font-size:clamp(16px,2vw,24px);margin:7px 0;overflow-wrap:anywhere}
+#netChart{background:#0b1525;border-radius:10px;cursor:crosshair;touch-action:pan-y}
+#netChart svg{display:block;width:100%}
+#netPoint{min-height:44px;padding:10px 0;font-size:13px}
+@media(max-width:680px){.netFilters,#netCards{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.netFilters label:first-child,#netCards>div:last-child{grid-column:span 2}#netCards>div{padding:9px}}
 </style>
 </head>
 <body>
@@ -143,6 +153,7 @@ details[open]>summary{margin-bottom:8px}
 <a href="#overview">Обзор</a>
 <a href="#topology">Топология</a>
 <a href="#history">Снимки</a>
+<a href="#monitor">Мониторинг</a>
 <a href="#assets">Активы</a>
 <a href="#reports">Сканирования</a>
 <a href="#findings">Находки</a>
@@ -185,6 +196,7 @@ details[open]>summary{margin-bottom:8px}
  <h2>Граф инфраструктуры</h2>
  <div class="muted" id="graphMeta">Топология появится после отправки снимка коллектором.</div>
  <svg id="topologyGraph" viewBox="0 0 960 420" role="img" aria-label="Граф топологии" style="width:100%;height:auto;min-height:180px;background:#0d1829;border:1px solid var(--border);border-radius:8px;margin-top:10px"></svg>
+ <div id="nodeMetrics" hidden></div>
  <div id="collectorInterfaces"></div>
  <p id="graphEvidence"></p>
  <div class="muted">Сплошные линии — LLDP или инвентаризация. Пунктир — косвенные, расчётные или неизвестные связи. Узел без линий может означать, что точка подключения неизвестна. Наведи курсор на узел, чтобы увидеть данные устройства.</div>
@@ -226,6 +238,7 @@ details[open]>summary{margin-bottom:8px}
   <p id="archiveSummary" class="muted"></p>
   <div class="two">
    <div><svg id="archiveGraph" viewBox="0 0 960 420" style="width:100%" role="img" aria-label="Архивная схема"></svg>
+    <div id="archiveMetrics" hidden></div>
     <div id="archiveInterfaces"></div>
     <div id="archiveIssues"></div></div>
    <div>
@@ -250,6 +263,27 @@ details[open]>summary{margin-bottom:8px}
    </div>
   </div>
  </div></section>
+</div>
+<div class="page" data-page="monitor" hidden>
+ <div class="pageTitle"><h2>Мониторинг сети</h2><button onclick="updateMonitor()">Обновить</button></div>
+ <section class="panel">
+  <div class="netFilters">
+   <label>Хост<select id="netHost" onchange="updateMonitor(true)"></select></label>
+   <label>Интерфейс<select id="netNic" onchange="updateMonitor()"></select></label>
+   <label>Период<select id="netWindow" onchange="updateMonitor()">
+    <option value="15m">15 минут</option><option value="1h" selected>1 час</option>
+    <option value="24h">24 часа</option><option value="7d">7 дней</option><option value="30d">30 дней</option>
+   </select></label>
+  </div>
+  <p id="netStatus" role="status" class="muted">Подключитесь к API, чтобы увидеть замеры.</p>
+  <div id="netBody" hidden>
+   <div id="netCards"></div>
+   <div class="pageTitle"><h3>Трафик · Мбит/с</h3><span id="netLegend" class="muted"></span></div>
+   <div id="netChart" tabindex="0" role="group" aria-label="График трафика. Стрелки вправо и влево выбирают замер."></div>
+   <div id="netPoint" class="muted"></div>
+   <details><summary style="cursor:pointer">Все интерфейсы хоста</summary><div id="netAll"></div></details>
+  </div>
+ </section>
 </div>
 <div class="page" data-page="assets" hidden>
 <section class="panel" style="margin-bottom:14px">
@@ -404,7 +438,7 @@ function findingStatusLabel(value){
 async function connect(){
  adminKey=$("apiKey").value.trim();
  if(!adminKey){status("Необходимо указать административный ключ.","error");return;}
- try{await refreshAll();status("Подключено. Данные загружены.","success");}
+ try{await refreshAll();monitorRoute();status("Подключено. Данные загружены.","success");}
  catch(e){adminKey="";status(e.message,"error");}
 }
 async function refreshAll(){
@@ -427,13 +461,14 @@ function renderOverview(d){
  $("agentsTotal").textContent=d.agents_reporting??0;
  const t=d.latest_topology;
  renderEvidence(t);
+ nodeMetrics(t,"nodeMetrics");
  renderInterfaces(t,"collectorInterfaces");
  if(t){
   const score=t.model?.score;
   $("gnnScore").textContent=typeof score==="number"&&t.edges_count?score.toFixed(2)+" / 1":"—";
   $("topologyMeta").textContent=(t.edges_count&&t.diagnostics?.input_quality?.load_estimate!==false?"Предварительная оценка · ":"")+(t.nodes_count??0)+" узлов · "+(t.edges_count??0)+" связей · "+fmtDate(t.created_at);
   $("topologySummary").textContent=t.edges_count&&!$("modelComparison").innerHTML?(t.summary||"Анализ завершён."):"";
-  renderTopologyGraph(t.topology||{nodes:[],edges:[]},t.asset_links||[]);
+  renderTopologyGraph(t.topology||{nodes:[],edges:[]},t.asset_links||[],$("topologyGraph"),t.diagnostics?.interface_metrics);
   $("graphMeta").textContent=(t.nodes_count||0)+" узлов · "+(t.edges_count||0)+" связей";
   const issues=t.diagnostics?.issues||[];
   $("topologyIssues").innerHTML=!t.edges_count?"":issues.length?issues.map(x=>'<div class="issue"><strong>'+esc(x.title||x.code)+'</strong><span>'+esc(x.description||"")+'</span></div>').join(""):'<div class="issue"><strong class="ok">Проверка по правилам не выявила проблем</strong></div>';
@@ -540,7 +575,30 @@ function renderInterfaces(snapshot,id){
   (virtual.length?'<details '+(expanded?"open":"")+'><summary style="cursor:pointer;margin:10px 0">Виртуальные интерфейсы ('+virtual.length+')</summary>'+table(virtual)+'</details>':"")+
   '<p class="muted">Максимум определён по режимам, которые драйвер сообщает через ethtool. Скорость соединения зависит от обоих концов линии. Прочерк означает, что данных нет. В виртуальной машине видны параметры гостевого адаптера.</p>';
 }
-function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph")){
+function nodeMetrics(snapshot,id){
+ const panel=$(id),metrics=snapshot?.diagnostics?.interface_metrics;
+ panel.hidden=!metrics;
+ if(!metrics){panel.innerHTML="";return;}
+ const rows=metrics.nodes;
+ if(!rows.length){
+  panel.innerHTML='<p class="muted">На момент снимка не удалось сопоставить узлы со свежими замерами интерфейсов.</p>';
+  return;
+ }
+ const reasons={legacy:"Нет MAC интерфейса",adapter:"Физический порт не подтверждён",
+  speed:"Скорость неизвестна",ambiguous:"Нет однозначной привязки",unconfirmed:"Связь не подтверждена",
+  stale:"Связь устарела",existing:"У связи есть свои измерения",rates:"Проверьте RX и TX"};
+ const status=r=>r.applied?"В модели · "+r.source+" ↔ "+r.target:"Только узел · "+(reasons[r.reason]||"Нет привязки");
+ panel.innerHTML='<h3>Трафик узлов на момент снимка</h3>'+
+  '<p class="muted">Узлов с замерами (голубое кольцо) — '+rows.length+' · Связей с телеметрией в GNN — '+metrics.applied_edges+
+  '. Расчётные связи сохраняют исходные оценки.</p>'+
+  '<div class="tablewrap"><table style="min-width:620px"><thead><tr><th>Узел</th><th>Интерфейс</th><th>Скорость</th><th>RX, Мбит/с</th><th>TX, Мбит/с</th><th>Использование</th><th>Замер</th></tr></thead><tbody>'+
+  rows.map(r=>'<tr><td>'+esc(r.node_id)+' · '+esc(r.hostname)+'</td><td>'+esc(r.interface)+'</td><td>'+
+  interfaceSpeed(r.speed_mbps)+'</td><td>'+trafficValue(r.rx_mbps)+'</td><td>'+trafficValue(r.tx_mbps)+
+  '</td><td class="'+(r.applied?"ok":"muted")+'">'+esc(status(r))+'</td><td>'+fmtDate(r.observed_at)+'</td></tr>').join("")+
+  '</tbody></table></div>'+(metrics.applied_edges?'<small>GNN и правила используют более высокую из скоростей RX и TX с округлением до целых Мбит/с.</small>':"");
+}
+function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph"),metrics){
+ const readings=new Map((metrics?.nodes||[]).map(r=>[r.node_id,r]));
  const nodes=topology.nodes||[],edges=topology.edges||[];
  const byNode=new Map(assetLinks.map(a=>[Number(a.node_id),a]));
  const W=960,H=420,cx=W/2,cy=H/2,rx=350,ry=155;
@@ -551,6 +609,8 @@ function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph")){
  edges.forEach(edge=>{
   const a=points.get(edge.source),b=points.get(edge.target);if(!a||!b)return;
   const e=edgeInfo(edge);
+  const applied=metrics?.nodes.find(r=>r.applied&&r.source===edge.source&&r.target===edge.target);
+  if(applied)e.label+=" · "+applied.interface+" · телеметрия";
   const title=[edge.source+" ↔ "+edge.target,e.label,"Скорость "+e.speed,"Нагрузка "+e.load,e.time].join("\n");
   markup+='<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="'+e.color+'" stroke-width="2.5" stroke-dasharray="'+(e.dash||"none")+'" opacity=".85"><title>'+esc(title)+'</title></line>';
  });
@@ -558,8 +618,11 @@ function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph")){
  nodes.forEach(node=>{
   const p=points.get(node.id),asset=byNode.get(Number(node.id)),baseColor=palette[node.type]||"#94a3b8";
   const color=asset?.critical_findings>0?"#fb7185":asset?.high_findings>0?"#fb923c":baseColor;
+  const reading=readings.get(node.id);
+  const traffic=reading?" · "+reading.interface+" · RX "+(reading.rx_mbps??"—")+" · TX "+(reading.tx_mbps??"—")+" Мбит/с":"";
+  if(reading)markup+='<circle cx="'+p.x+'" cy="'+p.y+'" r="24" fill="none" stroke="#71adff" stroke-width="2"/>';
   const details=asset&&asset.open_findings==null?" · "+asset.asset_key:asset?(" · "+([asset.hostname,asset.primary_ip].filter(Boolean).join(" · ")||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
-  markup+='<g><title>Node '+esc(node.id)+' · '+esc(node.type)+esc(details)+'</title><circle cx="'+p.x+'" cy="'+p.y+'" r="17" fill="'+baseColor+'" stroke="'+color+'" stroke-width="'+(asset?.critical_findings>0||asset?.high_findings>0?5:1.5)+'"/><text x="'+p.x+'" y="'+(p.y+4)+'" text-anchor="middle" fill="#07111f" font-size="11" font-weight="800">'+esc(node.id)+'</text><text x="'+p.x+'" y="'+(p.y+31)+'" text-anchor="middle" fill="#cbd5e1" font-size="11">'+esc(node.type)+'</text></g>';
+  markup+='<g><title>Node '+esc(node.id)+' · '+esc(node.type)+esc(details+traffic)+'</title><circle cx="'+p.x+'" cy="'+p.y+'" r="17" fill="'+baseColor+'" stroke="'+color+'" stroke-width="'+(asset?.critical_findings>0||asset?.high_findings>0?5:1.5)+'"/><text x="'+p.x+'" y="'+(p.y+4)+'" text-anchor="middle" fill="#07111f" font-size="11" font-weight="800">'+esc(node.id)+'</text><text x="'+p.x+'" y="'+(p.y+31)+'" text-anchor="middle" fill="#cbd5e1" font-size="11">'+esc(node.type)+'</text></g>';
  });
  svg.innerHTML=markup;
 }
@@ -665,8 +728,9 @@ async function openArchive(id, saved=false){
     "Балл "+model.score,"Перегрузка "+(model.bottleneck.predicted?"предсказана":"не предсказана"),
     "Категорий риска по модели — "+model.security.predicted_class+" из 2"
    ].join(" · "):s.summary;
+  nodeMetrics(s,"archiveMetrics");
   renderInterfaces(s,"archiveInterfaces");
-  renderTopologyGraph(s.topology,s.asset_links,$("archiveGraph"));
+  renderTopologyGraph(s.topology,s.asset_links,$("archiveGraph"),s.diagnostics?.interface_metrics);
   const issues=(s.diagnostics.issues||[]).map(i=>i.title);
   $("archiveIssues").textContent=issues.length?"По правилам — "+issues.join(" · "):"";
   $("sampleScope").textContent=m.model_sha256?"Та же площадка, источник, коллектор и модель "+m.model_sha256.slice(0,12)+". Учитывается последняя проверка каждого снимка.":"У этого снимка нет версии модели.";
@@ -1054,6 +1118,108 @@ function remediationStatusLabel(value){
 const severityLabels={critical:"Критический",high:"Высокий",medium:"Средний",low:"Низкий",info:"Справочный",negligible:"Незначительный",unknown:"Неизвестный"};
 function severityLabel(value){return severityLabels[String(value||"").toLowerCase()]||value||"—";}
 let selectedPlanId="",currentPage="overview";
+let netTimer,netVersion=0,netData=null;
+const netColors=["#45d6af","#71adff"];
+function netCard(label,value,speed,color){
+ const pct=speed>0&&Number.isFinite(value)?100*value/speed:null;
+ const note=pct===null?"Загрузка неизвестна":trafficValue(pct)+"%"+(pct>=95?" · Критическая":pct>=80?" · Высокая":"");
+ return '<div><span style="color:'+color+'">'+label+'</span><strong>'+trafficValue(value)+
+  ' Мбит/с</strong><small class="'+(pct>=95?"bad":pct>=80?"warn":"muted")+'">'+note+'</small></div>';
+}
+function netPlot(data){
+ const chart=$("netChart"),pts=data.points;
+ const w=Math.max(265,chart.clientWidth),h=236,left=52,right=w-15;
+ const peak=Math.max(0.001,...pts.flatMap(p=>p.slice(1).map(v=>v??0)));
+ const x=t=>left+(right-left)*Math.max(0,Math.min(1,(t-data.start)/(data.end-data.start)));
+ const y=v=>h-32-v/peak*(h-58);
+ let svg='<svg viewBox="0 0 '+w+' '+h+'" font-size="11" fill="#afc0da">';
+ for(let k=0;k<=4;k++){
+  const n=peak*k/4,yy=y(n);
+  svg+='<path stroke="#27364d" d="M'+left+' '+yy+'H'+right+'"/><text x="4" y="'+(yy+4)+'">'+Number(n.toPrecision(3)).toLocaleString("ru-RU",{maximumSignificantDigits:3})+'</text>';
+ }
+ const ticks=w<500?2:5;
+ for(let k=0;k<=ticks;k++){
+  const t=data.start+(data.end-data.start)*k/ticks;
+  const time=new Date(t*1000).toLocaleString("ru-RU",data.step===3600?{month:"2-digit",day:"2-digit"}:{hour:"2-digit",minute:"2-digit"});
+  svg+='<text x="'+x(t)+'" y="226" text-anchor="'+(k===ticks?"end":k?"middle":"start")+'">'+time+'</text>';
+ }
+ for(const i of [1,2]){
+  let path="",last=null;
+  for(const p of pts){
+   if(p[i]==null){last=null;continue;}
+   const gap=last===null||p[0]-last>Math.max(65,data.step*1.5);
+   path+=(gap?"M":"L")+x(p[0])+" "+y(p[i])+(gap?"l0.1 0":"");
+   last=p[0];
+  }
+  svg+='<path d="'+path+'" stroke="'+netColors[i-1]+'" fill="none" stroke-width="2.5" stroke-linecap="round"/>';
+ }
+ chart.innerHTML=svg+'<path id="netCursor" stroke="#bccce0" stroke-dasharray="3 4"/></svg>';
+ let index=pts.length-1;
+ function show(n){
+  if(!pts.length){$("netPoint").textContent="За этот период данных нет.";return;}
+  index=Math.max(0,Math.min(pts.length-1,n));
+  const p=pts[index];
+  $("netCursor").setAttribute("d","M"+x(p[0])+" 14V205");
+  $("netPoint").innerHTML=fmtDate(p[0]*1000)+" · RX "+trafficValue(p[1])+" · TX "+trafficValue(p[2])+" Мбит/с";
+ }
+ chart.onpointermove=chart.onpointerdown=e=>{
+  const pos=e.clientX-chart.getBoundingClientRect().left;
+  show(pts.reduce((a,p,i)=>Math.abs(x(p[0])-pos)<Math.abs(x(pts[a][0])-pos)?i:a,0));
+ };
+ chart.onkeydown=e=>{
+  if(["ArrowLeft","ArrowRight"].includes(e.key)){e.preventDefault();show(index+(e.key==="ArrowLeft"?-1:1));}
+ };
+ show(index);
+}
+function netOptions(id,pairs,selected){
+ const control=$(id);
+ const html=pairs.map(([value,label])=>'<option value="'+esc(value)+'">'+esc(label)+'</option>').join("");
+ if(control.innerHTML!==html)control.innerHTML=html;
+ control.value=String(selected);
+}
+function showNetwork(data){
+ netData=data;
+ $("netBody").hidden=!data.hosts.length;
+ if(!data.hosts.length){
+  $("netHost").innerHTML=$("netNic").innerHTML="";
+  $("netStatus").textContent="Замеров пока нет. Подключите сервис network-telemetry.";
+  return;
+ }
+ const rows=data.sample.interfaces,r=rows.find(i=>i.name===data.interface);
+ netOptions("netHost",data.hosts.map(h=>[h.id,h.hostname+(h.ip?" · "+h.ip:"")]),data.host);
+ netOptions("netNic",rows.map(i=>[i.name,i.name+(i.kind==="virtual"?" · виртуальный":"")]),r.name);
+ const stale=data.end-Date.parse(data.sample.observed_at)/1000>75;
+ $("netStatus").textContent=(stale?"Данные устарели · ":"Последний замер · ")+fmtDate(data.sample.observed_at)+
+  (r.sample_seconds?" · Интервал "+r.sample_seconds.toFixed(1)+" с":"")+" · Обновление каждые 15 с";
+ $("netStatus").className=stale?"warn":"muted";
+ $("netCards").innerHTML=netCard("Приём · RX",r.rx_mbps,r.speed_mbps,netColors[0])+
+  netCard("Передача · TX",r.tx_mbps,r.speed_mbps,netColors[1])+
+  '<div>Соединение<strong>'+interfaceSpeed(r.speed_mbps)+'</strong><small>'+
+  (r.state==="down"?"Нет связи":r.kind==="virtual"?"Виртуальный интерфейс":"Максимум · "+interfaceSpeed(r.max_supported_mbps))+'</small></div>';
+ $("netLegend").textContent=data.step===1?"Отдельные замеры":data.step===300?"Среднее за 5 минут":"Среднее за час";
+ $("netAll").innerHTML=trafficTable(rows);
+ netPlot(data);
+}
+async function updateMonitor(reset=false){
+ const version=++netVersion;
+ if(currentPage!=="monitor"||!adminKey)return;
+ const q=new URLSearchParams({window:$("netWindow").value,interface:reset?"":$("netNic").value});
+ if($("netHost").value)q.set("host",$("netHost").value);
+ try{
+  const data=await api("/api/v1/platform/telemetry?"+q);
+  if(version===netVersion)showNetwork(data);
+ }catch(e){
+  if(version===netVersion){$("netBody").hidden=true;$("netStatus").textContent="Не удалось загрузить мониторинг. "+e.message;}
+ }
+}
+function monitorRoute(){
+ if(netTimer)clearInterval(netTimer);
+ netVersion++;
+ if(currentPage==="monitor"&&adminKey){
+  updateMonitor();
+  netTimer=setInterval(()=>{if(!document.hidden)updateMonitor();},15000);
+ }
+}
 function routePage(){
  const pages=Array.from(document.querySelectorAll("[data-page]"));
  const [key,id]=location.hash.slice(1).split("/");
@@ -1072,6 +1238,7 @@ function routePage(){
   if(displayedPlans.length)renderRemediationPlans(displayedPlans);
  }
  if(currentPage==="jobs"&&adminKey)loadExecutionHistory();
+ monitorRoute();
  window.scrollTo(0,0);
 }
 function planName(plan){
@@ -1349,6 +1516,7 @@ $("findingSearch").addEventListener("keydown",e=>{if(e.key==="Enter")applyFindin
 $("findingLimit").addEventListener("change",()=>{findingsOffset=0;loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));});
 
 if(typeof window.addEventListener==="function"){
+ window.addEventListener("resize",()=>{if(currentPage==="monitor"&&netData?.hosts.length)netPlot(netData);});
  window.addEventListener("hashchange",routePage);
  routePage();
 }

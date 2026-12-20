@@ -8,7 +8,9 @@ from pydantic import ValidationError
 
 from cve_researcher.api import require_admin, require_collector
 from .topology_quality import assess_topology
+from .interface_metrics import attach_metrics
 from .topology_history import history_router
+from .telemetry import router as telemetry_router
 from .api_models import (
     ExecutorClaimRequest,
     AptRefreshResult,
@@ -74,6 +76,7 @@ from .remediation_jobs import (
 
 router = APIRouter(prefix="/api/v1/platform", tags=["Unified Platform"])
 router.include_router(history_router)
+router.include_router(telemetry_router)
 
 
 @router.post("/topology", dependencies=[Depends(require_collector)])
@@ -114,6 +117,13 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
             detail=f"Duplicate asset metadata for node IDs: {sorted(duplicate_asset_nodes)}",
         )
 
+    enriched = [edge.model_dump(mode="json", exclude_none=True) for edge in payload.edges]
+    interface_metrics = attach_metrics(payload, enriched)
+    if interface_metrics and interface_metrics["applied_edges"]:
+        request = server.TopologyRequest.model_validate({
+            "nodes": payload.nodes,
+            "edges": [{k: v for k, v in e.items() if k != "evidence"} for e in enriched],
+        })
     nodes = [node.model_dump() for node in request.nodes]
     edges = [edge.model_dump() for edge in request.edges]
     model_out = server._run_model(request.nodes, request.edges)
@@ -134,7 +144,9 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
     }
 
     # Store provenance separately from the four numeric GNN inputs per edge.
-    edges = [edge.model_dump(mode="json", exclude_none=True) for edge in payload.edges]
+    edges = enriched
+    if interface_metrics is not None:
+        diagnostics["interface_metrics"] = interface_metrics
     quality = assess_topology(nodes, edges)
     diagnostics["input_quality"] = quality
     diagnostics["model_sha256"] = server.MODEL_SHA256
