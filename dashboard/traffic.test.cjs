@@ -26,3 +26,11 @@ test("unknown speed, no traffic and missing data remain distinct",()=>{
  assert.equal(ctx.trafficPanel({}),"");
  assert.doesNotMatch(ctx.agentDetails({}),/Интерфейсы и трафик/);
 });
+
+test("monitor evaluates thresholds independently and distinguishes unavailable counters",()=>{
+ assert.match(ctx.netCard("RX",80,100,"green"),/Высокая/);
+ assert.match(ctx.netCard("TX",95,100,"blue"),/Критическая/);
+ assert.match(ctx.netCard("TX",null,100,"blue"),/неизвестна/);
+ assert.match(ctx.netCard("TX",0,100,"blue"),/0%/);
+ assert.match(ctx.netCard("TX",10,null,"blue"),/неизвестна/);
+});

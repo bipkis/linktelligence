@@ -1,6 +1,24 @@
 name: linktelligence
 
 services:
+  network-telemetry:
+    profiles: ["telemetry"]
+    build:
+      context: .
+      dockerfile: Dockerfile.telemetry
+    network_mode: host
+    uts: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /etc/machine-id:/etc/machine-id:ro
+    environment:
+      TELEMETRY_API_KEY: ${TELEMETRY_API_KEY:-}
+      TELEMETRY_URL: ${TELEMETRY_URL:-http://127.0.0.1:8000}
+      TELEMETRY_INTERVAL_SECONDS: ${TELEMETRY_INTERVAL_SECONDS:-15}
+    restart: unless-stopped
+
   api:
     build:
       context: .
@@ -12,6 +30,7 @@ services:
       CVE_ALLOWED_CIDRS: ${CVE_ALLOWED_CIDRS:-}
       CVE_ADMIN_API_KEY: ${CVE_ADMIN_API_KEY:?Set CVE_ADMIN_API_KEY in .env}
       CVE_AGENT_API_KEY: ${CVE_AGENT_API_KEY:?Set CVE_AGENT_API_KEY in .env}
+      TELEMETRY_API_KEY: ${TELEMETRY_API_KEY:-}
       PLATFORM_COLLECTOR_API_KEY: ${PLATFORM_COLLECTOR_API_KEY:?Set PLATFORM_COLLECTOR_API_KEY in .env}
       CVE_SCANNER_URL: http://network-scanner:8090
       CVE_SCANNER_API_KEY: ${CVE_SCANNER_API_KEY:?Set CVE_SCANNER_API_KEY in .env}

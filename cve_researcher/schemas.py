@@ -55,7 +55,7 @@ class InterfaceReading(StrictModel):
     speed_source: Literal["ethtool", "sysfs", "unknown"]
     speed_mbps: int | None = Field(default=None, strict=True, gt=0, le=10_000_000)
     max_supported_mbps: int | None = Field(default=None, strict=True, gt=0, le=10_000_000)
-    sample_seconds: float | None = Field(default=None, strict=True, ge=0.1, le=30)
+    sample_seconds: float | None = Field(default=None, strict=True, ge=0.1, le=60)
     rx_mbps: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
     tx_mbps: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
 

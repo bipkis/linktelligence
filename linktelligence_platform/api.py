@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from cve_researcher.api import require_admin, require_collector
 from .topology_quality import assess_topology
 from .topology_history import history_router
+from .telemetry import router as telemetry_router
 from .api_models import (
     ExecutorClaimRequest,
     AptRefreshResult,
@@ -74,6 +75,7 @@ from .remediation_jobs import (
 
 router = APIRouter(prefix="/api/v1/platform", tags=["Unified Platform"])
 router.include_router(history_router)
+router.include_router(telemetry_router)
 
 
 @router.post("/topology", dependencies=[Depends(require_collector)])

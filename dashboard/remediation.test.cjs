@@ -242,7 +242,7 @@ test("every navigation link selects exactly one page, unknown routes open overvi
   const links = Array.from(html.match(/<nav[^>]*>([\s\S]*?)<\/nav>/)[1].matchAll(/href="(#[^"]+)"/g), m => ({
     hash:m[1], setAttribute(){this.current=true;}, removeAttribute(){this.current=false;}
   }));
-  assert.equal(pages.length, 8);
+  assert.equal(pages.length, 9);
   assert.deepEqual(links.map(a => a.hash).sort(), pages.map(p => "#" + p.dataset.page).sort());
   context.document.querySelectorAll = selector => selector === "[data-page]" ? pages : links;
   context.window.scrollTo = () => {};

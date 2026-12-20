@@ -30,22 +30,30 @@ def _rate(before, after, seconds):
     return round((after - before) * 8 / (seconds * 1_000_000), 6)
 
 
-def sample_interfaces(root: Path = Path("/sys/class/net")) -> dict | None:
+def sample_interfaces(root: Path = Path("/sys/class/net"), *, previous=None) -> dict | None:
     rows = collect_interfaces(root)
     if not rows:
         return None
     active = {r["name"]: _read_sample(root / r["name"]) for r in rows if r["state"] == "up"}
-    if active:
-        time.sleep(1)
+    if previous is None:
+        if active:
+            time.sleep(1)
+        previous = active
+        active = {name: _read_sample(root / name) for name in previous}
+    else:
+        baseline = previous.copy()
+        previous.clear()
+        previous.update(active)
+        previous = baseline
     for row in rows:
         row.update(rx_mbps=None, tx_mbps=None, sample_seconds=None)
         name = row["name"]
-        if name not in active:
+        if name not in active or name not in previous:
             continue
-        index, rx, tx, start = active[name]
-        new_index, new_rx, new_tx, end = _read_sample(root / name)
+        index, rx, tx, start = previous[name]
+        new_index, new_rx, new_tx, end = active[name]
         seconds = end - start
-        if not index or new_index != index or not 0.1 <= seconds <= 30:
+        if not index or new_index != index or not 0.1 <= seconds <= 60:
             continue
         row.update(sample_seconds=round(seconds, 6), rx_mbps=_rate(rx, new_rx, seconds),
                    tx_mbps=_rate(tx, new_tx, seconds))

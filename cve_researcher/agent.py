@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from . import __version__
+from .network_identity import network_identity as _network_identity
 
 DEFAULT_TIMEOUT = 1800
 APT_POLICY_BATCH_SIZE = 128
@@ -103,34 +104,6 @@ def _machine_id(root: str = "/") -> str:
         if value and len(value) <= 128:
             return value
     return ""
-
-
-def _network_identity() -> tuple[list[str], list[str]]:
-    """Read host network addresses; best results when run with host networking."""
-    ip_bin = shutil.which("ip")
-    if not ip_bin:
-        return [], []
-    try:
-        result = subprocess.run(
-            [ip_bin, "-j", "address", "show"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        interfaces = json.loads(result.stdout) if result.returncode == 0 else []
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return [], []
-    ips: set[str] = set()
-    macs: set[str] = set()
-    for interface in interfaces:
-        if interface.get("ifname") == "lo":
-            continue
-        address = interface.get("address")
-        if address and address.lower() != "00:00:00:00:00:00":
-            macs.add(address.lower())
-        for item in interface.get("addr_info", []):
-            local = item.get("local")
-            if local and not str(local).startswith(("127.", "169.254.")):
-                ips.add(str(local).split("%", 1)[0])
-    return sorted(ips), sorted(macs)
 
 
 def _listening_ports() -> list[int]:
