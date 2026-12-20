@@ -185,6 +185,11 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   <button class="primary" id="createRemediationPlanBtn" onclick="createRemediationPlans()" disabled>Сформировать план</button>
  </div>
  <div id="remediationStatus" class="status"></div>
+ <details open>
+  <summary>Последние 30 заданий установки</summary>
+  <button onclick="loadExecutionHistory()">Обновить задания</button>
+  <div id="executionHistory" class="remediation-items"></div>
+ </details>
  <h3 style="margin-top:16px">Сохранённые планы</h3>
  <div id="remediationPlans"><div class="empty">Планы ещё не создавались.</div></div>
 </section>
@@ -242,7 +247,7 @@ async function refreshAll(){
  const assetItems=assets.items||[];
  renderOverview(overview);renderAssets(assetItems);populateFindingHosts(assetItems);renderReports(reports.items||[]);
  renderRemediationPlans(plans.items||[]);
- await loadFindings();
+ await Promise.all([loadFindings(),loadExecutionHistory()]);
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
 function renderOverview(d){
@@ -534,6 +539,86 @@ function renderRemediationPlans(items){
    '<div class="remediation-detail" id="simulation-'+esc(plan.plan_id)+'"><span class="muted">Откройте последнюю симуляцию для просмотра результата.</span></div></article>';
  }).join("");
 }
+const remediationApi="/api/v1/platform/remediation";
+const jobsApi=remediationApi+"/execution-jobs";
+const executionLabels={
+ queued:"В очереди",claimed:"Получено исполнителем",preflight:"Повторная проверка",
+ running:"Установка",verifying:"Проверка версий",succeeded:"Выполнено",failed:"Ошибка",
+ stale:"Данные изменились",blocked:"Заблокировано",expired:"Срок истёк",cancelled:"Отменено",
+ interrupted_needs_reconciliation:"Результат неизвестен. Проверьте состояние хоста и DPKG вручную до следующего запуска."
+};
+function renderExecution(job){
+ const result=job.result||{};
+ const packages=(result.packages||[]).map(p=>esc(p.package)+" "+esc(p.observed_version)).join(", ");
+ const reasons=[job.error_summary,...(result.blocked_reasons||[])].filter(Boolean).map(esc).join(" · ");
+ return '<div class="remediation-item"><strong>'+esc(job.asset_key)+' · '+esc(executionLabels[job.status]||job.status)+'</strong>'+
+  '<p class="muted">'+esc(job.execution_id)+' · '+fmtDate(job.updated_at)+'</p>'+
+  (packages?'<p>Проверенные версии — '+packages+'</p>':'')+
+  (reasons?'<p class="bad">'+reasons+'</p>':'')+
+  (job.status==="succeeded"?'<p>Проверьте результат по следующему отчёту Grype.</p>':'')+
+  (job.status==="queued"?'<button data-cancel="'+esc(job.execution_id)+'">Отменить задание</button>':'')+'</div>';
+}
+let historyRequest=0;
+async function loadExecutionHistory(){
+ const request=++historyRequest,root=$("executionHistory");
+ try{
+  const data=await api(jobsApi+"?limit=30");
+  if(request!==historyRequest)return;
+  root.innerHTML=data.items.map(renderExecution).join("")||"Заданий пока нет.";
+ }catch(error){if(request===historyRequest)root.textContent="Не удалось загрузить задания. "+error.message;}
+}
+$("executionHistory").addEventListener("click",async event=>{
+ const button=event.target,id=button.dataset.cancel;
+ if(!id||!window.confirm("Отменить задание "+id+" в очереди?"))return;
+ button.disabled=true;
+ try{
+  await api(jobsApi+"/"+encodeURIComponent(id)+"/cancel",{method:"POST"});
+  $("remediationStatus").textContent="Задание отменено.";
+ }catch(error){$("remediationStatus").textContent="Не удалось отменить задание. "+error.message;}
+ await loadExecutionHistory();
+});
+async function showExecution(root,item){
+ const approval=item.approval;
+ if(item.status!=="passed"||item.executor_mode!=="apt_simulation"||
+    approval?.decision!=="approved"||approval.approval_scope!=="simulation_only")return;
+ const panel=document.createElement("div");
+ root.append(panel);
+ const id=encodeURIComponent(approval.approval_id);
+ try{
+  const data=await api(jobsApi+"?approval_id="+id);
+  const job=data.items.find(j=>j.approval_id===approval.approval_id);
+  if(job){
+   panel.textContent="Задание "+job.execution_id+" · "+(executionLabels[job.status]||job.status);
+   return;
+  }
+  if(approval.expired||Date.parse(approval.expires_at)<=Date.now()){
+   panel.textContent="Согласование истекло. Запросите новую симуляцию.";
+   return;
+  }
+  if(data.execution_enabled!==true){
+   panel.textContent="Установка пакетов отключена на сервере.";
+   return;
+  }
+  const button=document.createElement("button");
+  button.className="primary";
+  button.textContent="Разрешить установку на устройстве";
+  panel.append(button);
+  button.onclick=async()=>{
+   if(!window.confirm("Установить всю показанную транзакцию на "+item.asset_key+"?\n"+
+    "Скрипты пакетов выполнятся с правами root. Возможен перезапуск служб. Автоматического отката нет.\n"+
+    "Подтвердите наличие резервной копии и разрешение на установку."))return;
+   button.disabled=true;
+   try{
+    const response=await api(remediationApi+"/approvals/"+id+"/execution-jobs",{
+     method:"POST",headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({idempotency_key:"dashboard-"+approval.approval_id})
+    });
+    panel.textContent="Задание "+response.job.execution_id+" · "+(executionLabels[response.job.status]||response.job.status);
+   }catch(error){panel.textContent="Обновите статус перед повторной попыткой. "+error.message;}
+   await loadExecutionHistory();
+  };
+ }catch(error){panel.textContent="Не удалось проверить разрешение на установку. "+error.message;}
+}
 async function loadPlanSimulation(planId){
  const root=$("simulation-"+planId);if(!root)return;
  try{
@@ -549,6 +634,7 @@ async function loadPlanSimulation(planId){
    decisionHtml='<p class="warn"><strong>Ожидает решения администратора</strong></p><button class="primary" onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'approve\')">Согласовать симуляцию</button> <button onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'reject\')">Отклонить</button>';
   }
   root.innerHTML='<h4>APT simulation · '+esc(item.status)+'</h4><p class="muted">Создана: '+esc(fmtDate(item.created_at))+' · Истекает: '+esc(fmtDate(item.expires_at))+'</p><p class="muted">Plan digest: <code>'+esc(item.plan_digest)+'</code></p><p class="muted">Transaction digest: <code>'+esc(item.transaction_digest||"—")+'</code></p>'+(rows?'<h5>Полная транзакция, включая зависимости</h5><div class="remediation-items">'+rows+'</div>':'')+(reasons?'<p class="bad">Причины блокировки:</p><ul>'+reasons+'</ul>':'')+(item.status==="passed"?'<div class="issue"><strong>Перед согласованием</strong><p>Будущая установка будет запускать package maintainer scripts с правами root и может перезапустить сервисы. Сейчас пакеты не изменяются.</p></div>':'')+decisionHtml+'<button onclick="loadPlanSimulation(\''+esc(planId)+'\')">Обновить статус</button>';
+  await showExecution(root,item);
  }catch(error){root.innerHTML=error.message.includes("404")?'<p class="muted">Симуляция ещё не создавалась.</p>':'<p class="bad">Не удалось загрузить симуляцию: '+esc(error.message)+'</p>';}
 }
 async function submitPlanDecision(simulationId,planId,decision){

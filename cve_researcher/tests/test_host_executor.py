@@ -40,6 +40,7 @@ def _fake_host(
     architecture: str = "amd64",
     apt_candidate: str = "2.0-1",
     apt_output: str | None = None,
+    target_suites: tuple[str, ...] = (),
     held_packages: tuple[str, ...] = (),
     essential_packages: tuple[str, ...] = (),
 ):
@@ -99,6 +100,9 @@ print("  Version table:")
     )
     lists_dir = tmp_path / "apt-lists"
     index_file = lists_dir / f"deb.debian.org_debian_dists_trixie_main_binary-{architecture}_Packages"
+    indexes = [lists_dir / f"{suite}_main_binary-{architecture}_Packages"
+               for suite in target_suites] or [index_file]
+    target_output = "\n".join(f"{index}|yes|Packages" for index in indexes)
     apt_get = _executable(
         bin_dir / "apt-get",
         f"""
@@ -107,7 +111,7 @@ from pathlib import Path
 import sys
 args = sys.argv[1:]
 if args and args[0] == "indextargets":
-    print({str(index_file)!r} + "|yes|Packages")
+    print({target_output!r})
 else:
     Path({str(capture)!r}).write_text(json.dumps(args), encoding="utf-8")
     print({output!r}, end="")
@@ -157,8 +161,11 @@ else:
     )
     return simulator, capture, machine_id_path
 
-def _request():
+def _request(architecture="amd64"):
     return {
+        "policy_version": "apt-platform-v2",
+        "platform": {"os_id": "debian", "os_version": "13",
+                     "os_codename": "trixie", "architecture": architecture},
         "asset_key": "machine:" + MACHINE_ID,
         "machine_id": MACHINE_ID,
         "packages": [{
@@ -175,7 +182,7 @@ def test_apt_simulator_runs_fixed_read_only_command_and_parses_upgrade(
     tmp_path, architecture
 ):
     simulator, capture, _ = _fake_host(tmp_path, architecture=architecture)
-    result = simulator.simulate(_request(), MACHINE_ID)
+    result = simulator.simulate(_request(architecture), MACHINE_ID)
 
     assert result.result_status == "passed"
     assert result.blocked_reasons == []
@@ -529,8 +536,8 @@ def test_host_executor_rejects_unsupported_host_before_claiming(tmp_path):
     simulator.os_release_path.write_text(
         "\n".join([
             "ID=debian",
-            'VERSION_ID="12"',
-            "VERSION_CODENAME=bookworm",
+            'VERSION_ID="9"',
+            "VERSION_CODENAME=stretch",
         ]) + "\n",
         encoding="utf-8",
     )
@@ -552,7 +559,7 @@ def test_host_executor_rejects_unsupported_host_before_claiming(tmp_path):
         api=api,
         machine_id_path=machine_id_path,
     )
-    with pytest.raises(ExecutorBlocked, match="Debian 13 only"):
+    with pytest.raises(ExecutorBlocked, match="Unsupported APT release"):
         worker.run_once()
     assert api.claim_called is False
 
@@ -607,7 +614,7 @@ def test_host_executor_submits_native_simulation_result(tmp_path, architecture):
                 "plan_digest": "a" * 64,
                 "status": "running",
                 "request": {
-                    **_request(),
+                    **_request(architecture),
                     "executor_mode": "apt_simulation",
                 },
             }
@@ -640,3 +647,110 @@ def test_host_executor_submits_native_simulation_result(tmp_path, architecture):
         "current_version": "1.0-1",
         "target_version": "2.0-1",
     }]
+
+
+def test_executor_config_install_opt_in_must_be_boolean(tmp_path):
+    config_path = tmp_path / "executor-install.json"
+    config_path.write_text(
+        json.dumps({
+            "server_url": "https://linktelligence.example",
+            "token": "x" * 43,
+            "allow_package_installation": "true",
+        }),
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+    with pytest.raises(ExecutorError, match="JSON boolean"):
+        load_config(config_path)
+
+    config_path.write_text(
+        json.dumps({
+            "server_url": "https://linktelligence.example",
+            "token": "x" * 43,
+            "allow_package_installation": True,
+        }),
+        encoding="utf-8",
+    )
+    config = load_config(config_path)
+    assert config.allow_package_installation is True
+
+
+@pytest.mark.parametrize("distro,version,name", [
+    ("debian", "10", "buster"), ("debian", "11", "bullseye"),
+    ("debian", "12", "bookworm"), ("debian", "13", "trixie"),
+    ("ubuntu", "22.04", "jammy"), ("ubuntu", "24.04", "noble"),
+])
+@pytest.mark.parametrize("architecture", ["amd64", "arm64"])
+def test_release_matrix(tmp_path, distro, version, name, architecture):
+    simulator, _, _ = _fake_host(tmp_path, architecture=architecture)
+    simulator.os_release_path.write_text(
+        f'ID={distro}\nVERSION_ID="{version}"\nVERSION_CODENAME={name}\n'
+    )
+    request = _request(architecture)
+    request["platform"].update(os_id=distro, os_version=version, os_codename=name)
+    result = simulator.simulate(request, MACHINE_ID)
+    assert result.result_status == "passed", result.blocked_reasons
+
+
+@pytest.mark.parametrize("release", [
+    "ID=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble",
+    "ID=debian\nVERSION_ID=13\nVERSION_CODENAME=bookworm",
+    "ID=linuxmint\nID_LIKE=ubuntu\nVERSION_ID=22.04",
+    "ID=ubuntu\nVERSION_ID=24.10",
+])
+def test_wrong_release_blocked_before_apt(tmp_path, release):
+    simulator, capture, _ = _fake_host(tmp_path)
+    simulator.os_release_path.write_text(release)
+    result = simulator.simulate(_request(), MACHINE_ID)
+    assert result.result_status == "blocked"
+    assert not capture.exists()
+
+
+@pytest.mark.parametrize("security,age,expected", [
+    ("jammy-security", 60, "passed"),
+    ("noble-security", 60, "blocked"),
+    ("jammy-updates", 60, "blocked"),
+    ("jammy-security", 90000, "blocked"),
+])
+def test_ubuntu_static_base_requires_current_security(tmp_path, security, age, expected):
+    simulator, capture, _ = _fake_host(tmp_path, target_suites=("jammy", security))
+    simulator.os_release_path.write_text("ID=ubuntu\nVERSION_ID=22.04\nVERSION_CODENAME=jammy")
+    request = _request()
+    request["platform"].update(os_id="ubuntu", os_version="22.04", os_codename="jammy")
+    lists = simulator.apt_lists_dir
+    next(lists.glob("*_InRelease")).unlink()
+    for suite, seconds in [("jammy", 86400 * 365), (security, age)]:
+        path = _write_release(lists, date=time.time() - seconds, name=suite + "_InRelease")
+        with path.open("a") as stream:
+            stream.write(f"Origin: Ubuntu\nSuite: {suite}\nCodename: {suite.split('-')[0]}\n")
+        target = lists / (suite + "_main_binary-amd64_Packages")
+        target.touch()
+    result = simulator.simulate(request, MACHINE_ID)
+    assert result.result_status == expected, result.blocked_reasons
+    assert capture.exists() == (expected == "passed")
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_debian_base_never_ignores_explicit_expiry(tmp_path, expired):
+    simulator, _, _ = _fake_host(tmp_path, target_suites=("trixie", "trixie-security"))
+    lists = simulator.apt_lists_dir
+    next(lists.glob("*_InRelease")).unlink()
+    now = time.time()
+    for name, suite, age in [("trixie", "stable", 90000),
+                             ("trixie-security", "stable-security", 60)]:
+        path = _write_release(lists, date=now - age, name=name + "_InRelease",
+                              valid_until=now - 10 if expired and name == "trixie" else None)
+        with path.open("a") as stream:
+            stream.write(f"Origin: Debian\nSuite: {suite}\nCodename: {name}\n")
+        (lists / (name + "_main_binary-amd64_Packages")).touch()
+    result = simulator.simulate(_request(), MACHINE_ID)
+    assert result.result_status == ("blocked" if expired else "passed"), result.blocked_reasons
+
+
+def test_legacy_unbound_simulation_is_blocked(tmp_path):
+    simulator, capture, _ = _fake_host(tmp_path)
+    request = _request()
+    request.pop("platform")
+    request["policy_version"] = "phase2-apt-simulation-v1"
+    result = simulator.simulate(request, MACHINE_ID)
+    assert result.result_status == "blocked"
+    assert not capture.exists()
