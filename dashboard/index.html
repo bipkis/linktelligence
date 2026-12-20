@@ -13,15 +13,29 @@ h1{font-size:25px;margin:0}h2{font-size:16px;margin:0 0 14px}h3{font-size:14px;m
 button{border:1px solid var(--border);background:#22334c;color:var(--text);border-radius:8px;padding:9px 13px;font-weight:650;cursor:pointer}button.primary{background:#2563eb;border-color:#3b82f6}button:disabled{opacity:.5;cursor:wait}
 .grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px}.two{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;margin-bottom:14px}.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;min-width:0}
 .kpi{font-size:30px;font-weight:750;line-height:1.2;margin:5px 0}.kpi-label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.07em}
-.severity{display:flex;gap:8px;flex-wrap:wrap}.sev{padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:#0d1829;min-width:85px}.sev strong{font-size:19px;display:block}.critical{color:var(--red)}.high{color:#fb923c}.medium{color:var(--amber)}.low{color:var(--green)}
+.severity{display:flex;gap:8px;flex-wrap:wrap}.sev{padding:9px 12px;border:1px solid var(--border);border-radius:8px;background:#0d1829;min-width:85px}.sev strong{font-size:19px;display:block}.critical{color:var(--red)}.high{color:#fb923c}.medium{color:var(--amber)}.low{color:var(--green)}.info{color:var(--muted)}
 table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--border);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}td{overflow-wrap:anywhere}.tablewrap{overflow:auto;max-height:430px}
 .pill{display:inline-block;border:1px solid var(--border);border-radius:20px;padding:2px 8px;font-size:11px}.ok{color:var(--green)}.warn{color:var(--amber)}.bad{color:var(--red)}
 .scan{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}.scan input{flex:1}
+.filters{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));gap:9px;margin:12px 0}
+.filters label{display:flex;flex-direction:column;gap:4px;color:var(--muted);font-size:12px}
+.filters input,.filters select{width:100%;min-width:0;background:#0b1424;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px}
+.filter-actions,.pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pager{justify-content:space-between;margin-top:12px}
+
 .issue{border-left:3px solid var(--amber);background:#0d1829;border-radius:4px;padding:9px 11px;margin:8px 0}.issue strong{display:block}.empty{padding:18px;text-align:center;color:var(--muted)}
+.remediation-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0}
+.remediation-plan{border:1px solid var(--border);border-radius:9px;background:#0d1829;padding:12px;margin:10px 0}
+.remediation-plan h3{margin-bottom:5px}
+.remediation-items{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:10px}
+.remediation-item{border:1px solid var(--border);border-radius:7px;padding:9px}
+.remediation-item p{margin:4px 0}
+.finding-select{width:16px;height:16px;accent-color:var(--blue)}
+
 .status{min-height:20px;color:var(--muted);margin:7px 0}.status.error{color:var(--red)}.status.success{color:var(--green)}
 .topobar{height:8px;background:#22334c;border-radius:20px;overflow:hidden;margin-top:8px}.topobar i{display:block;height:100%;background:var(--blue)}
 footer{padding:18px 0;color:var(--muted);font-size:12px}
-@media(max-width:950px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:1fr}}
+@media(max-width:950px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:1fr}.filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){main{padding:12px}.grid{grid-template-columns:1fr 1fr}.kpi{font-size:24px}header{align-items:flex-start}}
 </style>
 </head>
@@ -37,13 +51,13 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
 <div id="status" class="status">Введите административный API-ключ для загрузки инвентаризации и отчётов.</div>
 <section class="grid">
  <div class="panel"><div class="kpi-label">Активы</div><div class="kpi" id="assetsTotal">—</div><small id="assetsHint">Обнаруженные устройства</small></div>
- <div class="panel"><div class="kpi-label">Открытые находки</div><div class="kpi" id="findingsTotal">—</div><small>Подтверждения требуют проверки</small></div>
- <div class="panel"><div class="kpi-label">Агенты на связи</div><div class="kpi" id="agentsTotal">—</div><small>Уникальные хосты, присылавшие отчёт</small></div>
+ <div class="panel"><div class="kpi-label">Открытые находки</div><div class="kpi" id="findingsTotal">—</div><small>Наблюдения сканеров требуют триажа</small></div>
+ <div class="panel"><div class="kpi-label">Хосты с отчётами</div><div class="kpi" id="agentsTotal">—</div><small>Уникальные хосты, присылавшие отчёт</small></div>
  <div class="panel"><div class="kpi-label">Оценка топологии GNN</div><div class="kpi" id="gnnScore">—</div><small id="topologyMeta">Ожидание снимка топологии</small></div>
 </section>
 <section class="two">
  <div class="panel">
-  <h2>Профиль уязвимостей</h2>
+  <h2>Профиль критичности находок</h2>
   <div class="severity">
    <div class="sev"><strong class="critical" id="criticalCount">0</strong><small>Critical</small></div>
    <div class="sev"><strong class="high" id="highCount">0</strong><small>High</small></div>
@@ -52,12 +66,16 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
   </div>
   <div id="sources" class="muted" style="margin-top:16px">Источники: Nuclei, Grype</div>
   <div class="topobar"><i id="severityBar" style="width:0%"></i></div>
-  <small>Доля Critical/High среди открытых находок</small>
+  <small>Доля Critical/High среди security findings; обнаружения сервисов не учитываются</small>
  </div>
  <div class="panel">
   <h2>Последняя экспертиза топологии</h2>
+  <div id="topologyWarnings" aria-live="polite"></div>
+  <div id="modelComparison"></div>
   <div id="topologySummary" class="muted">Нет сохранённых анализов.</div>
+  <h3 style="margin-top:12px">Проверка по правилам</h3>
   <div id="topologyIssues"></div>
+  <small>GNN обучалась на синтетических графах. Оценка относится к переданному графу и не показывает вероятность защищённости сети.</small><br>
   <small id="topologyTimestamp"></small>
  </div>
 </section>
@@ -71,7 +89,64 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
  <h2>Граф инфраструктуры</h2>
  <div class="muted" id="graphMeta">Топология появится после отправки снимка коллектором.</div>
  <svg id="topologyGraph" viewBox="0 0 960 420" role="img" aria-label="Граф топологии" style="width:100%;height:auto;min-height:180px;background:#0d1829;border:1px solid var(--border);border-radius:8px;margin-top:10px"></svg>
- <div class="muted" style="margin-top:8px">Схема использует topology snapshot. Если коллектор построил collapsed-core, рёбра являются эвристической оценкой, а не подтверждённой LLDP-связью.</div>
+ <p id="graphEvidence"></p>
+ <div class="muted">Сплошные линии — LLDP или инвентаризация. Пунктир — косвенные, расчётные или неизвестные связи. Узел без линий может означать, что точка подключения неизвестна. Наведи курсор на узел, чтобы увидеть данные устройства.</div>
+ <details id="linkDetails" hidden>
+  <summary style="cursor:pointer;margin-top:12px">Источники и метрики каналов</summary>
+  <div class="tablewrap"><table><thead><tr><th>Узлы</th><th>Источник</th><th>Скорость</th><th>Нагрузка</th><th>Наблюдение</th></tr></thead>
+  <tbody id="linkRows"></tbody></table></div>
+ </details>
+</section>
+<section class="panel" style="margin-bottom:14px">
+ <h2>История топологии</h2>
+ <div class="scan">
+  <input id="historySite" placeholder="Все площадки" aria-label="Точное название площадки">
+  <button onclick="loadHistory(0)">Показать снимки</button>
+ </div>
+ <div class="tablewrap"><table>
+  <thead><tr><th>Дата снимка</th><th>Площадка · источник · коллектор</th><th>Узлы / связи</th><th>GNN</th><th>Сравнение</th></tr></thead>
+  <tbody id="historyRows"></tbody>
+ </table></div>
+ <div class="pager"><span class="muted" id="historyPage"></span><div>
+  <button id="historyPrev" disabled onclick="loadHistory(historyOffset-10)">Назад</button>
+  <button id="historyNext" disabled onclick="loadHistory(historyOffset+10)">Далее</button>
+ </div></div>
+ <div class="status" id="historyStatus" role="status"></div>
+ <div class="remediation-toolbar">
+  <span id="pairInfo">Выберите исходный и конечный снимки одной площадки.</span>
+  <button class="primary" id="compareButton" disabled onclick="compareHistory()">Сравнить</button>
+  <button onclick="resetPair()">Сбросить</button>
+ </div>
+ <label><input id="byNode" type="checkbox" onchange="clearDiff()"> Номера узлов стабильны. Сравнить по ним вместо ключей устройств</label>
+ <div id="historyDiff" aria-live="polite"></div>
+ <div id="archive" hidden>
+  <h3 id="archiveTitle" style="margin-top:20px"></h3>
+  <p id="archiveSummary" class="muted"></p>
+  <div class="two">
+   <div><svg id="archiveGraph" viewBox="0 0 960 420" style="width:100%" role="img" aria-label="Архивная схема"></svg>
+    <div id="archiveIssues"></div></div>
+   <div>
+    <h3>Оценка GNN по экспертной проверке</h3>
+    <p class="muted" id="sampleScope"></p>
+    <div id="metrics"></div>
+    <form id="reviewForm" hidden>
+     <h3 style="margin-top:15px">Экспертная проверка снимка</h3>
+     <small>Заполните только проверенные показатели. Пустое поле исключает показатель из расчёта.</small>
+     <div class="filters" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label>Перегрузка<select id="truthLoad"><option value="">Не проверено</option><option value="1">Есть</option><option value="0">Нет</option></select></label>
+      <label>Количество категорий риска<select id="truthRisk"><option value="">Не проверено</option><option>0</option><option>1</option><option>2</option></select></label>
+      <label>Эталонный балл от 0 до 1<input id="truthScore" type="number" min="0" max="1" step="any"></label>
+      <label>Эксперт<input id="reviewer" required maxlength="100"></label>
+     </div>
+     <small>Две категории риска — наличие хостов при отсутствии на схеме и межсетевого экрана, и IDS/IPS, а также прямая связь принтера с маршрутизатором.</small>
+     <div class="scan" style="margin:10px 0"><input id="reviewNote" required maxlength="1000" placeholder="Источник проверки и обоснование"></div>
+     <label><input type="checkbox" required id="isReal"> Подтверждаю реальные данные ЛВС и независимую проверку</label>
+     <p><button class="primary" id="saveReview">Сохранить проверку</button></p>
+    </form>
+    <div id="reviewStatus" role="status"></div>
+   </div>
+  </div>
+ </div>
 </section>
 <section class="panel" style="margin-bottom:14px">
  <h2>Внешнее сканирование сети</h2>
@@ -85,20 +160,109 @@ footer{padding:18px 0;color:var(--muted);font-size:12px}
 </section>
 <section class="panel" style="margin-bottom:14px">
  <h2>История сканирований</h2>
- <div class="tablewrap"><table><thead><tr><th>Тип</th><th>Объект</th><th>Report ID</th><th>Дата</th></tr></thead><tbody id="scanRows"><tr><td colspan="4" class="empty">Нет отчётов.</td></tr></tbody></table></div>
+ <div class="muted" style="margin-bottom:10px">Выберите отчёт, чтобы посмотреть инвентаризацию Nmap, состояние Nuclei и найденные уязвимости.</div>
+ <div class="tablewrap"><table><thead><tr><th>Тип</th><th>Объект / цель</th><th>Report ID</th><th>Дата</th><th>Детали</th></tr></thead><tbody id="scanRows"><tr><td colspan="5" class="empty">Нет отчётов.</td></tr></tbody></table></div>
+ <div id="reportDetail" style="display:none;margin-top:14px;padding:14px;background:#0d1829;border:1px solid var(--border);border-radius:8px">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+   <h3 id="reportDetailTitle">Отчёт сканирования</h3>
+   <button onclick="closeReportDetail()">Закрыть</button>
+  </div>
+  <div id="reportDetailContent" style="margin-top:10px"></div>
+ </div>
 </section>
 <section class="panel" style="margin-bottom:14px">
  <h2>Активы и инвентаризация</h2>
- <div class="tablewrap"><table><thead><tr><th>Hostname / Asset key</th><th>IP</th><th>Тип</th><th>ОС</th><th>Находки</th><th>Последнее наблюдение</th><th>Агент</th></tr></thead><tbody id="assetsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <div class="tablewrap"><table><thead><tr><th>Hostname / Asset key</th><th>IP</th><th>Тип</th><th>ОС</th><th>Находки</th><th>Последнее наблюдение</th><th>Отчёт агента и APT</th></tr></thead><tbody id="assetsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
 </section>
 <section class="panel">
- <h2>Реестр уязвимостей</h2>
- <div class="tablewrap"><table><thead><tr><th>Severity</th><th>CVE / ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="7" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <h2>Реестр находок безопасности</h2>
+ <div class="filters">
+  <label>Поиск по CVE, шаблону, сервису, хосту или IP
+   <input id="findingSearch" type="search" placeholder="Например, CVE-2025-1234, openssh-detect или web-01">
+  </label>
+  <label>Хост
+   <select id="findingHost"><option value="">Все хосты</option></select>
+  </label>
+  <label>Критичность
+   <select id="findingSeverity">
+    <option value="">Все уровни</option><option value="critical">Critical</option>
+    <option value="high">High</option><option value="medium">Medium</option>
+    <option value="low">Low</option><option value="info">Info</option><option value="negligible">Negligible</option>
+    <option value="unknown">Unknown</option>
+   </select>
+  </label>
+  <label>Тип находки
+   <select id="findingType">
+    <option value="">Все типы</option>
+    <option value="vulnerability">Уязвимость</option>
+    <option value="misconfiguration">Некорректная конфигурация</option>
+    <option value="exposure">Экспозиция / доступ</option>
+    <option value="service_detection">Обнаружение сервиса</option>
+    <option value="threat_detection">Обнаружение угрозы</option>
+    <option value="informational">Информационное событие</option>
+    <option value="unclassified">Не классифицировано</option>
+   </select>
+  </label>
+  <label>Источник
+   <select id="findingSource">
+    <option value="">Все источники</option><option value="nuclei">Nuclei</option>
+    <option value="grype">Grype</option>
+   </select>
+  </label>
+  <label>Статус
+   <select id="findingStatus"><option value="open">Наблюдаются</option><option value="not_observed">Не наблюдаются</option><option value="all">Все</option></select>
+  </label>
+  <label>Сортировать по
+   <select id="findingSort">
+    <option value="severity">Критичности</option><option value="last_seen">Последнему обнаружению</option>
+    <option value="first_seen">Первому обнаружению</option><option value="hostname">Имени хоста</option>
+    <option value="primary_ip">IP-адресу</option><option value="vulnerability_id">CVE / ID</option>
+    <option value="source">Источнику</option><option value="finding_type">Типу находки</option><option value="package">Пакету</option>
+   </select>
+  </label>
+  <label>Порядок
+   <select id="findingSortOrder"><option value="asc">По возрастанию</option><option value="desc">По убыванию</option></select>
+  </label>
+  <label>На странице
+   <select id="findingLimit"><option value="50">50</option><option value="100">100</option><option value="200">200</option></select>
+  </label>
+ </div>
+ <div class="filter-actions">
+  <button class="primary" onclick="applyFindingFilters()">Применить фильтры</button>
+  <button onclick="resetFindingFilters()">Сбросить</button>
+ </div>
+ <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>В план</th><th>Severity</th><th>Тип</th><th>Состояние / повторы</th><th>CVE / Template ID</th><th>Актив</th><th>Пакет / Сервис</th><th>Установленная версия</th><th>Источник</th><th>Обнаружено</th></tr></thead><tbody id="findingsRows"><tr><td colspan="10" class="empty">Нет данных.</td></tr></tbody></table></div>
+ <div class="pager">
+  <span id="findingsPageInfo" class="muted">Нет данных</span>
+  <div><button id="findingsPrev" onclick="changeFindingsPage(-1)" disabled>Назад</button>
+  <button id="findingsNext" onclick="changeFindingsPage(1)" disabled>Далее</button></div>
+ </div>
+</section>
+<section class="panel" style="margin-top:14px">
+ <h2>Планирование исправлений</h2>
+ <p class="muted">Выберите открытые Grype-находки в реестре выше. Planner сгруппирует их по пакетам и сформирует черновик. На этом этапе никаких команд на хостах не выполняется.</p>
+ <div class="remediation-toolbar">
+  <span id="remediationSelectionCount" class="muted">Выбрано находок: 0</span>
+  <button class="primary" id="createRemediationPlanBtn" onclick="createRemediationPlans()" disabled>Сформировать план</button>
+ </div>
+ <div id="selectionReadiness" aria-live="polite"></div>
+ <div id="remediationStatus" class="status"></div>
+ <details open>
+  <summary>Последние 30 заданий установки</summary>
+  <button onclick="loadExecutionHistory()">Обновить задания</button>
+  <div id="executionHistory" class="remediation-items"></div>
+ </details>
+ <h3 style="margin-top:16px">Сохранённые планы</h3>
+ <div id="remediationPlans"><div class="empty">Планы ещё не создавались.</div></div>
 </section>
 <footer>GNN — модельная оценка графа; topology diagnostics — правила; Nmap/Nuclei — внешние сетевые наблюдения; Grype — локальный анализ пакетов. Совпадение источников не означает автоматически подтверждённую эксплуатацию уязвимости.</footer>
 </main>
 <script>
 let adminKey = "";
+let findingsTotal = 0;
+let findingsOffset = 0;
+let findingsRequestId = 0;
+const selectedFindingAssets = new Map();
 const $ = id => document.getElementById(id);
 function esc(value){return String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function status(message,kind=""){ $("status").textContent=message; $("status").className="status "+kind; }
@@ -109,7 +273,25 @@ async function api(path,options={}){
  return data;
 }
 function fmtDate(value){if(!value)return "—";const d=new Date(value);return Number.isNaN(d.getTime())?esc(value):d.toLocaleString();}
-function severityClass(value){const s=String(value||"unknown").toLowerCase();return ["critical","high","medium","low"].includes(s)?s:"";}
+function severityClass(value){const s=String(value||"unknown").toLowerCase();return ["critical","high","medium","low","info"].includes(s)?s:"";}
+function findingTypeLabel(value){
+ const labels={
+  vulnerability:"Уязвимость",
+  misconfiguration:"Некорректная конфигурация",
+  exposure:"Экспозиция / доступ",
+  service_detection:"Обнаружение сервиса",
+  threat_detection:"Обнаружение угрозы",
+  informational:"Информационное событие",
+  unclassified:"Не классифицировано"
+ };
+ const key=String(value||"unclassified").toLowerCase();
+ return labels[key]||"Не классифицировано";
+}
+function findingStatusLabel(value){
+ const labels={open:"Наблюдается",not_observed:"Не наблюдается"};
+ const key=String(value||"open").toLowerCase();
+ return labels[key]||key;
+}
 async function connect(){
  adminKey=$("apiKey").value.trim();
  if(!adminKey){status("Необходимо указать административный ключ.","error");return;}
@@ -118,13 +300,16 @@ async function connect(){
 }
 async function refreshAll(){
  if(!adminKey) throw new Error("Сначала подключитесь по API-ключу");
- const [overview,assets,findings,reports]=await Promise.all([
+ const [overview,assets,reports,plans]=await Promise.all([
   api("/api/v1/platform/overview"),
-  api("/api/v1/platform/assets?limit=250"),
-  api("/api/v1/platform/findings?limit=500&status=open"),
-  api("/api/v1/cve/reports?limit=30")
+  api("/api/v1/platform/assets?limit=500&compact=true"),
+  api("/api/v1/cve/reports?limit=30"),
+  api("/api/v1/platform/remediation/plans?limit=30")
  ]);
- renderOverview(overview);renderAssets(assets.items||[]);renderFindings(findings.items||[]);renderReports(reports.items||[]);
+ const assetItems=assets.items||[];
+ renderOverview(overview);renderAssets(assetItems);populateFindingHosts(assetItems);renderReports(reports.items||[]);
+ renderRemediationPlans(plans.items||[]);
+ await Promise.all([loadFindings(),loadExecutionHistory(),loadHistory()]);
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
 function renderOverview(d){
@@ -132,55 +317,760 @@ function renderOverview(d){
  $("findingsTotal").textContent=d.open_findings??0;
  $("agentsTotal").textContent=d.agents_reporting??0;
  const t=d.latest_topology;
+ renderEvidence(t);
  if(t){
   const score=t.model?.score;
-  $("gnnScore").textContent=typeof score==="number"?(score*100).toFixed(1)+"%":"—";
-  $("topologyMeta").textContent=(t.nodes_count??0)+" узлов · "+(t.edges_count??0)+" рёбер · "+fmtDate(t.created_at);
-  $("topologySummary").textContent=t.summary||"Анализ завершён.";
+  $("gnnScore").textContent=typeof score==="number"&&t.edges_count?score.toFixed(2)+" / 1":"—";
+  $("topologyMeta").textContent=(t.edges_count&&t.diagnostics?.input_quality?.load_estimate!==false?"Предварительная оценка · ":"")+(t.nodes_count??0)+" узлов · "+(t.edges_count??0)+" рёбер · "+fmtDate(t.created_at);
+  $("topologySummary").textContent=t.edges_count&&!$("modelComparison").innerHTML?(t.summary||"Анализ завершён."):"";
   renderTopologyGraph(t.topology||{nodes:[],edges:[]},t.asset_links||[]);
   $("graphMeta").textContent=(t.nodes_count||0)+" узлов · "+(t.edges_count||0)+" связей";
   const issues=t.diagnostics?.issues||[];
-  $("topologyIssues").innerHTML=issues.length?issues.map(x=>'<div class="issue"><strong>'+esc(x.title||x.code)+'</strong><span>'+esc(x.description||"")+'</span></div>').join(""):'<div class="issue"><strong class="ok">Критические правила не выявили проблем</strong></div>';
+  $("topologyIssues").innerHTML=!t.edges_count?"":issues.length?issues.map(x=>'<div class="issue"><strong>'+esc(x.title||x.code)+'</strong><span>'+esc(x.description||"")+'</span></div>').join(""):'<div class="issue"><strong class="ok">В этом графе правила не сработали</strong></div>';
   $("topologyTimestamp").textContent="Источник: "+esc(t.source||"unknown")+" · Site: "+esc(t.site||"—");
  }else{
-  $("gnnScore").textContent="—";$("topologyMeta").textContent="Нет снимка топологии";$("topologySummary").textContent="Коллектор ещё не отправлял топологию.";$("topologyIssues").innerHTML="";$("graphMeta").textContent="Ожидание топологии";$("topologyGraph").innerHTML="";
+  $("topologyTimestamp").textContent="";$("gnnScore").textContent="—";$("topologyMeta").textContent="Нет снимка топологии";$("topologySummary").textContent="Коллектор ещё не отправлял топологию.";$("topologyIssues").innerHTML="";$("graphMeta").textContent="Ожидание топологии";$("topologyGraph").innerHTML="";
  }
  const counts=d.findings_by_severity||{};
  for(const name of ["critical","high","medium","low"]) $(name+"Count").textContent=counts[name]||0;
- const total=d.open_findings||0;const top=(counts.critical||0)+(counts.high||0);
+ const total=d.open_security_findings??d.open_findings??0;const top=(counts.critical||0)+(counts.high||0);
  $("severityBar").style.width=(total?Math.round(top/total*100):0)+"%";
  const sources=d.findings_by_source||{};
- $("sources").textContent="Nuclei: "+(sources.nuclei||0)+" · Grype: "+(sources.grype||0);
+ const types=d.findings_by_type||{};
+ $("sources").textContent="Nuclei: "+(sources.nuclei||0)+" · Grype: "+(sources.grype||0)
+  +" · Уязвимости: "+(types.vulnerability||0)
+  +" · Сервисы: "+(types.service_detection||0)
+  +" · Экспозиции: "+(types.exposure||0)
+  +" · Конфигурации: "+(types.misconfiguration||0)
+  +" · Индикаторы угроз: "+(types.threat_detection||0)
+  +" · Не наблюдаются: "+(d.not_observed_findings||0);
 }
-function renderTopologyGraph(topology,assetLinks=[]){
- const svg=$("topologyGraph"),nodes=topology.nodes||[],edges=topology.edges||[];
+const linkStyles={
+ lldp:["LLDP","#34d399",""],inventory:["Инвентаризация","#60a5fa",""],
+ fdb:["FDB, косвенная связь","#fbbf24","8 5"],
+ collapsed_core:["Расчётная связь","#94a3b8","5 5"],unknown:["Нет источника","#94a3b8","2 6"]
+};
+const metricNames={measured:"измерено",node_hint:"оценка по узлу",default:"расчёт",unknown:"нет источника"};
+function edgeInfo(edge){
+ const ev=edge.evidence||{};
+ const [label,color,dash]=linkStyles[ev.link]||linkStyles.unknown;
+ const metric=name=>edge[name]+" Мбит/с · "+(metricNames[ev[name]]||metricNames.unknown);
+ return {label,color,dash,speed:metric("bandwidth"),load:metric("throughput"),
+         time:ev.observed_at?fmtDate(ev.observed_at):"—"};
+}
+function renderEvidence(snapshot){
+ const quality=snapshot?.diagnostics?.input_quality;
+ const edges=snapshot?.topology?.edges||[];
+ const comparison=snapshot?.diagnostics?.comparison;
+ const warnings=[];
+ if(snapshot){
+  if(Date.parse(snapshot.created_at)<Date.now()-3600000)warnings.push("Последний снимок получен более часа назад.");
+  if(!edges.length)warnings.push("Нет данных о связях. По этому графу нельзя оценить перегрузку и связность ЛВС.");
+  else if(!quality)warnings.push("Источник связей и метрик в этом снимке неизвестен.");
+  else{
+   const cutoff=Date.now()-quality.max_age_seconds*1000;
+   const stale=edges.filter(edge=>Date.parse(edge.evidence?.observed_at)<cutoff).length;
+   if(stale)warnings.push("Наблюдения старше часа — "+stale+" из "+edges.length+". Обновите выгрузку связей.");
+   if(quality.components>1)warnings.push("Число отдельных частей графа — "+quality.components+". Проверьте полноту схемы.");
+   if(quality.isolated_nodes.length)warnings.push("Узлы без связей — "+quality.isolated_nodes.join(", ")+".");
+   if(quality.link_sources.lldp!==edges.length)warnings.push("Для некоторых связей нет данных LLDP. Запись FDB сама по себе не доказывает прямое соседство.");
+   if(quality.throughput_sources.measured!==edges.length||quality.bandwidth_sources.measured!==edges.length)
+    warnings.push("Часть метрик расчётная или без источника. Проверьте нагрузку по измерениям каналов.");
+  }
+ }
+ const comparisonRows=[
+  ["Перегрузка",comparison?.bottleneck,value=>value?"Есть":"Нет"],
+  ["Категории риска (0–2)",comparison?.security_class,String]
+ ].filter(([,item])=>edges.length&&item?.gnn!=null&&item?.rules!=null);
+ $("modelComparison").innerHTML=comparisonRows.length?
+  '<table><thead><tr><th>Показатель</th><th>GNN</th><th>Правила</th></tr></thead><tbody>'+
+  comparisonRows.map(([name,item,format])=>'<tr class="'+(item.matches?"":"warn")+'"><td>'+name+
+   '</td><td>'+esc(format(item.gnn))+'</td><td>'+esc(format(item.rules))+'</td></tr>').join("")+
+  '</tbody></table>':"";
+ const disagreements=[];
+ if(comparison?.bottleneck?.matches===false)disagreements.push("перегрузка");
+ if(comparison?.security_class?.matches===false)disagreements.push("класс безопасности");
+ if(edges.length&&disagreements.length)warnings.push("GNN и правила расходятся по следующим показателям — "+disagreements.join(", ")+".");
+ $("topologyWarnings").innerHTML=warnings.map(w=>'<div class="issue">'+esc(w)+'</div>').join("");
+ $("graphEvidence").textContent=quality&&edges.length?
+  "Связи по LLDP — "+(quality.link_sources.lldp||0)+" из "+edges.length+
+  " · Измерена скорость — "+(quality.bandwidth_sources.measured||0)+" из "+edges.length+
+  " · Измерена нагрузка — "+(quality.throughput_sources.measured||0)+" из "+edges.length:"";
+ $("linkDetails").hidden=!edges.length;
+ $("linkRows").innerHTML=edges.map(edge=>{
+  const e=edgeInfo(edge);
+  return "<tr>"+[edge.source+" ↔ "+edge.target,e.label,e.speed,e.load,e.time].map(x=>"<td>"+esc(x)+"</td>").join("")+"</tr>";
+ }).join("");
+}
+function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph")){
+ const nodes=topology.nodes||[],edges=topology.edges||[];
  const byNode=new Map(assetLinks.map(a=>[Number(a.node_id),a]));
  const W=960,H=420,cx=W/2,cy=H/2,rx=350,ry=155;
  if(!nodes.length){svg.innerHTML="";return;}
  const points=new Map();
  nodes.forEach((node,i)=>{const a=(2*Math.PI*i/nodes.length)-Math.PI/2;points.set(node.id,{x:cx+Math.cos(a)*rx,y:cy+Math.sin(a)*ry});});
  let markup="";
- edges.forEach(edge=>{const a=points.get(edge.source),b=points.get(edge.target);if(!a||!b)return;markup+='<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="#52647d" stroke-width="2" opacity=".8"><title>'+esc(edge.source)+' ↔ '+esc(edge.target)+' · '+esc(edge.throughput)+'/'+esc(edge.bandwidth)+' Mbps</title></line>';});
+ edges.forEach(edge=>{
+  const a=points.get(edge.source),b=points.get(edge.target);if(!a||!b)return;
+  const e=edgeInfo(edge);
+  const title=[edge.source+" ↔ "+edge.target,e.label,"Скорость "+e.speed,"Нагрузка "+e.load,e.time].join("\n");
+  markup+='<line x1="'+a.x+'" y1="'+a.y+'" x2="'+b.x+'" y2="'+b.y+'" stroke="'+e.color+'" stroke-width="2.5" stroke-dasharray="'+(e.dash||"none")+'" opacity=".85"><title>'+esc(title)+'</title></line>';
+ });
  const palette={router:"#f59e0b",firewall:"#fb7185",ids_ips:"#a78bfa",l3_switch:"#60a5fa",switch:"#38bdf8",host:"#34d399",printer:"#fbbf24"};
  nodes.forEach(node=>{
   const p=points.get(node.id),asset=byNode.get(Number(node.id)),baseColor=palette[node.type]||"#94a3b8";
   const color=asset?.critical_findings>0?"#fb7185":asset?.high_findings>0?"#fb923c":baseColor;
-  const details=asset?(" · "+(asset.hostname||asset.primary_ip||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
+  const details=asset&&asset.open_findings==null?" · "+asset.asset_key:asset?(" · "+([asset.hostname,asset.primary_ip].filter(Boolean).join(" · ")||asset.asset_key)+" · "+(asset.open_findings||0)+" open findings"):" · Asset not correlated";
   markup+='<g><title>Node '+esc(node.id)+' · '+esc(node.type)+esc(details)+'</title><circle cx="'+p.x+'" cy="'+p.y+'" r="17" fill="'+baseColor+'" stroke="'+color+'" stroke-width="'+(asset?.critical_findings>0||asset?.high_findings>0?5:1.5)+'"/><text x="'+p.x+'" y="'+(p.y+4)+'" text-anchor="middle" fill="#07111f" font-size="11" font-weight="800">'+esc(node.id)+'</text><text x="'+p.x+'" y="'+(p.y+31)+'" text-anchor="middle" fill="#cbd5e1" font-size="11">'+esc(node.type)+'</text></g>';
  });
  svg.innerHTML=markup;
 }
+const topologyApi="/api/v1/platform/topology";
+let historyOffset=0, topologyHistoryRequest=0, archiveRequest=0, diffRequest=0;
+let historyItems=[], pair={}, archived=null;
+const snapshotLabel=s=>fmtDate(s.created_at)+" · "+s.snapshot_id.slice(0,8);
+const scopeLabel=s=>[s.site||"Без площадки",s.source,s.collector_id||"Без коллектора"].join(" · ");
+function clearDiff(){
+ diffRequest++;
+ $("historyDiff").textContent="";
+}
+function resetPair(){
+ pair={};
+ $("byNode").checked=false;
+ showPair();
+}
+function showPair(){
+ clearDiff();
+ $("pairInfo").textContent=["A","B"].map(key=>key+" · "+(pair[key]?snapshotLabel(pair[key]):"не выбран")).join(" → ");
+ $("compareButton").disabled=!pair.A||!pair.B||pair.A.snapshot_id===pair.B.snapshot_id;
+}
+async function loadHistory(offset=0){
+ const seq=++topologyHistoryRequest;
+ const params=new URLSearchParams({limit:10,offset:Math.max(0,offset)});
+ if($("historySite").value.trim())params.set("site",$("historySite").value.trim());
+ try{
+  const result=await api(topologyApi+"/history?"+params);
+  if(seq!==topologyHistoryRequest)return;
+  historyOffset=result.offset;
+  historyItems=result.items;
+  $("historyRows").innerHTML=historyItems.map((s,i)=>'<tr><td><button data-open="'+i+'">'+esc(snapshotLabel(s))+'</button></td>'+
+    '<td>'+esc(scopeLabel(s))+(s.demo?' · Демо':'')+'</td><td>'+s.nodes_count+' / '+s.edges_count+'</td>'+
+    '<td>'+(s.edges_count&&s.score!=null?Number(s.score).toFixed(3)+(s.provisional===0?'':' · предварительно'):'—')+'</td>'+
+    '<td><button data-side="A" data-index="'+i+'">A</button> <button data-side="B" data-index="'+i+'">B</button></td></tr>').join("");
+  $("historyPage").textContent=result.total?(historyOffset+1)+"–"+(historyOffset+historyItems.length)+" из "+result.total:"Снимков нет";
+  $("historyPrev").disabled=!historyOffset;
+  $("historyNext").disabled=historyOffset+historyItems.length>=result.total;
+  $("historyStatus").textContent=historyItems.length?"Нажмите дату, чтобы открыть граф и экспертную проверку. Сравнение идёт от A к B.":"";
+ }catch(e){if(seq===topologyHistoryRequest)$("historyStatus").textContent=e.message;}
+}
+$("historyRows").addEventListener("click",event=>{
+ const d=event.target.dataset;
+ if(d.open!==undefined)openArchive(historyItems[d.open].snapshot_id);
+ if(d.side){pair[d.side]=historyItems[d.index];showPair();}
+});
+function changeValue(value){
+ if(value==null)return "—";
+ if(typeof value==="string")return value;
+ return [(linkStyles[value.link]||linkStyles.unknown)[0],
+  value.bandwidth+" Мбит/с ("+metricNames[value.bandwidth_source]+")",
+  value.throughput+" Мбит/с ("+metricNames[value.throughput_source]+")"].join(" · ");
+}
+function renderDiff(d){
+ const rows=[];
+ for(const [kind,group] of [["Узел",d.nodes],["Связь",d.edges]]){
+  for(const [action,label] of [["added","Появление"],["removed","Исчезновение"],["changed","Изменение"]]){
+   for(const change of group[action]){
+    const key=Array.isArray(change.key)?change.key.join(" ↔ "):change.key;
+    rows.push("<tr><td>"+kind+" · "+label+"</td><td>"+esc(key)+"</td><td>"+esc(changeValue(change.before))+"</td><td>"+esc(changeValue(change.after))+"</td></tr>");
+   }
+  }
+ }
+ const messages=[];
+ if(d.by_id)messages.push("Сопоставление по номерам узлов. Перенумерация может исказить результат.");
+ if(d.excluded.some(x=>x.nodes))messages.push("Сопоставление неполное. Исключено узлов / связей в A и B — "+d.excluded.map(x=>x.nodes+" / "+x.edges).join(" и ")+".");
+ if(!d.same_model)messages.push("Версии модели различаются или неизвестны. Баллы напрямую несопоставимы.");
+ if(d.provisional)messages.push("Входные данные требуют проверки. Изменения относятся к снимкам и могут отражать разницу в полноте наблюдений.");
+ const table=rows.length?'<div class="tablewrap"><table><thead><tr><th>Событие</th><th>Объект</th><th>A</th><th>B</th></tr></thead><tbody>'+rows.join("")+'</tbody></table></div>':"<p>Среди сопоставленных данных изменений нет.</p>";
+ return '<p>Балл GNN · '+d.scores.map(x=>x==null?"—":Number(x).toFixed(3)).join(" → ")+'</p>'+
+  messages.map(m=>'<p class="warn">'+esc(m)+'</p>').join("")+table;
+}
+async function compareHistory(){
+ const seq=++diffRequest;
+ const params=new URLSearchParams({before:pair.A.snapshot_id,after:pair.B.snapshot_id,by_id:$("byNode").checked});
+ try{
+  const d=await api(topologyApi+"/compare?"+params);
+  if(seq===diffRequest)$("historyDiff").innerHTML=renderDiff(d);
+ }catch(e){if(seq===diffRequest)$("historyDiff").textContent=e.message;}
+}
+function renderMetrics(m){
+ const percent=v=>(v*100).toFixed(1)+"%";
+ const metrics=[["Точность по перегрузке",m.load_accuracy,m.load_n,percent],
+  ["Точность по классу риска",m.security_accuracy,m.security_n,percent],
+  ["Средняя ошибка балла (MAE)",m.score_mae,m.score_n,v=>v.toFixed(3)]];
+ return '<p>Проверено снимков — '+m.reviewed+' · С предварительной оценкой — '+m.provisional_count+'</p><table><thead><tr><th>Метрика</th><th>Значение</th><th>Снимки</th></tr></thead><tbody>'+
+  metrics.map(([label,value,n,format])=>"<tr><td>"+label+"</td><td>"+(n?format(value):"—")+"</td><td>"+n+"</td></tr>").join("")+"</tbody></table>";
+}
+async function openArchive(id, saved=false){
+ const seq=++archiveRequest;
+ const path=topologyApi+"/snapshots/"+encodeURIComponent(id);
+ $("archive").hidden=true;
+ archived=null;
+ try{
+  const [s,m]=await Promise.all([api(path),api(path+"/evaluation")]);
+  if(seq!==archiveRequest)return;
+  archived=s;
+  $("archiveTitle").textContent="Архив · "+snapshotLabel(s)+" · "+scopeLabel(s);
+  const model=s.model;
+  $("archiveSummary").textContent=!s.edges_count?"Нет связей для анализа":
+   model?.security&&model?.bottleneck?[
+    s.diagnostics.input_quality?.load_estimate===false?"Оценка GNN":"Предварительная оценка GNN",
+    "Балл "+model.score,"Перегрузка "+(model.bottleneck.predicted?"предсказана":"не предсказана"),
+    "Категорий риска по модели — "+model.security.predicted_class+" из 2"
+   ].join(" · "):s.summary;
+  renderTopologyGraph(s.topology,s.asset_links,$("archiveGraph"));
+  const issues=(s.diagnostics.issues||[]).map(i=>i.title);
+  $("archiveIssues").textContent=issues.length?"По правилам — "+issues.join(" · "):"";
+  $("sampleScope").textContent=m.model_sha256?"Та же площадка, источник, коллектор и модель "+m.model_sha256.slice(0,12)+". Учитывается последняя проверка каждого снимка.":"У этого снимка нет версии модели.";
+  $("metrics").innerHTML=m.model_sha256?renderMetrics(m):"";
+  const r=s.review||{};
+  $("truthLoad").value=r.bottleneck??"";
+  $("truthRisk").value=r.security_class??"";
+  $("truthScore").value=r.score??"";
+  $("reviewer").value=r.reviewer||"";
+  $("reviewNote").value=r.note||"";
+  $("isReal").checked=false;
+  $("reviewForm").hidden=!s.reviewable;
+  $("reviewStatus").textContent=$("reviewForm").hidden?"Этот снимок исключён из оценки.":(saved?"Проверка сохранена. ":"")+(r.revision?"Редакция "+r.revision+" · "+fmtDate(r.reviewed_at):"");
+  $("archive").hidden=false;
+  if(!saved)$("archive").scrollIntoView({block:"nearest"});
+ }catch(e){if(seq===archiveRequest)$("historyStatus").textContent=e.message;}
+}
+$("reviewForm").addEventListener("submit",async event=>{
+ event.preventDefault();
+ const s=archived;
+ if(!s)return;
+ const number=id=>$(id).value===""?null:Number($(id).value);
+ const load=number("truthLoad"),risk=number("truthRisk"),score=number("truthScore");
+ if(load===null&&risk===null&&score===null){$("reviewStatus").textContent="Укажите хотя бы один показатель.";return;}
+ const body={revision:s.review?.revision||0,real_network:$("isReal").checked,reviewer:$("reviewer").value,
+  note:$("reviewNote").value,bottleneck:load===null?null:Boolean(load),security_class:risk,score};
+ $("saveReview").disabled=true;
+ try{
+  await api(topologyApi+"/snapshots/"+encodeURIComponent(s.snapshot_id)+"/review",
+   {method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  if(archived===s)await openArchive(s.snapshot_id,true);
+ }catch(e){if(archived===s)$("reviewStatus").textContent=e.message;}
+ finally{$("saveReview").disabled=false;}
+});
+const remediationAssets=new Map();
+let displayedPlans=[],assetsTimer,assetsRevision=0;
+function pendingRefresh(r){
+ return ["queued","running"].includes(r?.apt_refresh?.status);
+}
+function scheduleAssetUpdate(){
+ if(typeof setTimeout==="undefined"||!adminKey)return;
+ clearTimeout(assetsTimer);
+ const fast=[...remediationAssets.values()].some(a=>pendingRefresh(a.remediation_readiness));
+ assetsTimer=setTimeout(async()=>{
+  if(!adminKey)return;
+  if(document.hidden){scheduleAssetUpdate();return;}
+  const revision=assetsRevision;
+  try{
+   const data=await api("/api/v1/platform/assets?limit=500&compact=true");
+   if(revision!==assetsRevision||!adminKey)return;
+   const changed=data.items.some(a=>{
+    const old=remediationAssets.get(a.asset_key);
+    return old?.metadata?.apt_policy?.checked_at!==a.metadata?.apt_policy?.checked_at ||
+      old?.remediation_readiness?.apt_freshness!==a.remediation_readiness?.apt_freshness;
+   });
+   renderAssets(data.items);
+   if(changed)renderRemediationPlans(displayedPlans);
+  }catch(e){status("Не удалось обновить статусы: "+e.message,"error");scheduleAssetUpdate();}
+ },fast?5000:30000);
+}
+async function refreshAssetApt(button){
+ const asset=remediationAssets.get(button.dataset.asset);
+ if(!asset||button.disabled)return;
+ button.disabled=true;
+ try{
+  const result=await api("/api/v1/platform/remediation/apt-refresh",{
+   method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({asset_key:asset.asset_key})
+  });
+  const current=remediationAssets.get(asset.asset_key);
+  if(current)current.remediation_readiness.apt_refresh=result;
+  renderAssets([...remediationAssets.values()]);
+  status("Запрошены данные APT для "+(asset.hostname||asset.asset_key),"success");
+ }catch(e){button.disabled=false;status(e.message,"error");}
+}
+function executorDetails(asset){
+ const r=asset.remediation_readiness||{};
+ if(r.registration!=="enrolled")return "";
+ const [label,color]=({online:["В сети","ok"],delayed:["Задержка","warn"],
+  offline:["Нет связи","bad"],never_connected:["Ещё не подключался","warn"]})[r.executor_status]||["Нет данных","warn"];
+ let html='<br><span class="pill '+color+'">Executor · '+label+'</span>';
+ if(r.executor_mode!=="apt_simulation")return html;
+ const job=r.apt_refresh||{};
+ const errors={index_check:"Проверьте индексы APT",policy_query:"Ошибка чтения APT",platform:"Платформа изменилась"};
+ const messages={queued:"В очереди",running:"Чтение данных APT",completed:"Данные APT обновлены",
+  failed:errors[job.error]||"Ошибка обновления",superseded:"Поступили новые данные",expired:"Время ожидания истекло"};
+ if(messages[job.status])html+='<br><small>'+esc(messages[job.status])+' · '+fmtDate(job.updated_at)+'</small>';
+ return html+'<br><button data-asset="'+esc(asset.asset_key)+'" onclick="refreshAssetApt(this)" '+
+  (pendingRefresh(r)?"disabled ":"")+'title="Прочитать локальные версии известных пакетов без установки и обновления индексов">Обновить данные APT</button>';
+}
+function aptCoverage(policy){
+ const total=Number(policy.requested_package_count||0);
+ const checked=Number(policy.checked_package_count||0);
+ if(!total)return policy.truncated?"Неполные данные APT":"";
+ return "APT · "+checked+" из "+total+" пакетов"+(policy.truncated||checked<total?" (неполные данные)":"");
+}
+function agentDetails(asset){
+ const r=asset.remediation_readiness||{}, p=asset.metadata?.apt_policy||{};
+ const age={fresh:"Актуальный отчёт",stale:"Отчёт устарел",future:"Дата в будущем"};
+ const label=asset.last_agent_seen?(age[r.agent_freshness]||"Давность неизвестна"):"Нет отчёта";
+ const registration={enrolled:"Зарегистрирован",not_enrolled:"Нет регистрации",identity_mismatch:"Идентификатор изменился"};
+ const rows=[asset.last_agent_seen?fmtDate(asset.last_agent_seen):"",aptCoverage(p),
+  p.checked_at?"APT · "+(age[r.apt_freshness]||"Давность неизвестна")+" · "+fmtDate(p.checked_at):"",
+  "Executor · "+(registration[r.registration]||"Статус неизвестен"),
+  r.executor_last_seen?"Контакт · "+fmtDate(r.executor_last_seen):""];
+ return '<span class="pill '+(r.agent_freshness==="fresh"?"ok":"warn")+'">'+label+'</span>'+
+  rows.filter(Boolean).map(row=>'<br><small>'+row+'</small>').join("")+executorDetails(asset);
+}
+function simulationBlockers(asset,plan){
+ const r=asset?.remediation_readiness, p=asset?.metadata?.apt_policy||{};
+ const reasons=[];
+ if(r){
+  if(r.executor_mode==="disabled")reasons.push("Симуляция отключена на сервере");
+  if(r.executor_mode==="invalid")reasons.push("Проверьте режим Executor на сервере");
+  if(r.registration==="not_enrolled")reasons.push("Нет регистрации Executor");
+  if(r.registration==="identity_mismatch")reasons.push("Регистрация не соответствует идентификатору хоста");
+  if(p.status!=="checked")reasons.push(p.status==="error"?"Ошибка проверки APT":"Нет подтверждённых данных APT");
+  else if(r.apt_freshness!=="fresh")reasons.push(r.apt_freshness==="stale"?
+   "Данные APT устарели. Нужны новый отчёт и новый план":"Проверьте время APT и настройки срока действия");
+  else if(plan && plan.asset?.apt_policy_checked_at!==p.checked_at)reasons.push("Данные APT изменились. Создайте новый план");
+ }
+ if(plan && !(plan.items?.length && plan.items.every(i=>i.proposed_operation==="apt_package_upgrade" &&
+    i.remediation_status==="fix_available" && i.apt_identity_verified===true))){
+  reasons.push("Для симуляции каждый пакет должен иметь подтверждённое обновление APT");
+ }
+ return reasons;
+}
+function readinessMessage(asset,plan){
+ const notices=simulationBlockers(asset,plan);
+ if(asset?.remediation_readiness?.agent_freshness==="stale")notices.push("Отчёт агента устарел. Обновление APT не меняет дату отчёта");
+ const p=asset?.metadata?.apt_policy;
+ if(p?.truncated)notices.push(aptCoverage(p));
+ if(asset?.remediation_readiness?.executor_mode==="mock")notices.push("Тестовый режим без запуска APT");
+ if(!asset?.remediation_readiness)notices.push("Статус хоста неизвестен. Обновите данные");
+ return notices.length?'<p class="warn">'+notices.map(esc).join(" · ")+'</p>':"";
+}
 function renderAssets(items){
- $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":a.open_findings?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+(a.last_agent_seen?'<span class="pill ok">Agent reported</span>':'<span class="pill">No report</span>')+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
+ assetsRevision++;
+ remediationAssets.clear();
+ for(const asset of items)remediationAssets.set(asset.asset_key,asset);
+ scheduleAssetUpdate();
+ updateRemediationSelectionCount();
+ $("assetsRows").innerHTML=items.length?items.map(a=>'<tr><td><strong>'+esc(a.hostname||a.asset_key)+'</strong><br><small>'+esc(a.asset_key)+'</small></td><td>'+esc(a.primary_ip||"—")+'</td><td>'+esc(a.asset_type||"—")+'</td><td>'+esc([a.os_name,a.os_version].filter(Boolean).join(" ")||"—")+'</td><td><span class="'+(a.critical_findings?"bad":(a.open_security_findings??a.open_findings)?"warn":"ok")+'">'+(a.open_findings||0)+'</span></td><td>'+fmtDate(a.last_seen)+'</td><td>'+agentDetails(a)+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Активы ещё не обнаружены.</td></tr>';
 }
 function renderReports(items){
  $("scanRows").innerHTML=items.length?items.map(report=>{
-  const label=report.scan_type==="external"?"External network":"Host agent";
-  return '<tr><td>'+esc(label)+'</td><td>'+esc(report.asset||"—")+'</td><td><code>'+esc(report.id)+'</code></td><td>'+fmtDate(report.created_at)+'</td></tr>';
- }).join(""):'<tr><td colspan="4" class="empty">Отчёты сканирования ещё не поступали.</td></tr>';
+  const label=report.scan_type==="external"?"Nmap + Nuclei (HTTP/TCP/SSL)":"Grype agent";
+  return '<tr><td>'+esc(label)+'</td><td>'+esc(report.asset||"—")+'</td><td><code>'+esc(report.id)+'</code></td><td>'+fmtDate(report.created_at)+'</td><td><button onclick="viewReport(\''+esc(report.id)+'\')">Открыть</button></td></tr>';
+ }).join(""):'<tr><td colspan="5" class="empty">Отчёты сканирования ещё не поступали.</td></tr>';
+}
+function closeReportDetail(){
+ $("reportDetail").style.display="none";
+ $("reportDetailContent").innerHTML="";
+}
+function renderExternalReportDetail(item){
+ const report=item.report||{};
+ const summary=report.summary||{};
+ const scanner=report.scanner||{};
+ const hosts=Array.isArray(report.hosts)?report.hosts:[];
+ const findings=Array.isArray(report.findings)?report.findings:[];
+ const warnings=Array.isArray(report.warnings)?report.warnings:[];
+ const nucleiStatus=scanner.nuclei_status||(!scanner.nuclei?"unavailable":(findings.length?"completed":"unknown"));
+ const httpStatus=scanner.nuclei_http_status||nucleiStatus;
+ const networkStatus=scanner.nuclei_network_status||"unknown";
+ const statusLabels={
+  completed:"Завершено",
+  partial:"Частично завершено",
+  skipped_no_targets:"Цели не обнаружены",
+  skipped_no_http_targets:"HTTP(S)-цели не обнаружены",
+  skipped_no_tcp_targets:"Открытые TCP-цели не обнаружены",
+  skipped_no_templates:"Сетевые шаблоны отключены",
+  unavailable:"Nuclei недоступен",
+  failed:"Ошибка запуска",
+  timeout:"Превышено время ожидания",
+  pending:"Выполняется"
+ };
+ let markup='<div class="grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin:10px 0">';
+ markup+='<div class="sev"><small>Цель</small><strong style="font-size:15px">'+esc(report.target||item.asset||"—")+'</strong></div>';
+ markup+='<div class="sev"><small>Обнаружено хостов</small><strong>'+Number(summary.hosts_discovered||hosts.length||0)+'</strong></div>';
+ markup+='<div class="sev"><small>Открытых TCP-сервисов</small><strong>'+Number(summary.open_services||0)+'</strong></div>';
+ markup+='<div class="sev"><small>HTTP(S)-целей Nuclei</small><strong>'+Number(summary.nuclei_http_targets??summary.nuclei_targets??scanner.nuclei_http_target_count??scanner.nuclei_target_count??0)+'</strong></div>';
+ markup+='<div class="sev"><small>TCP/SSL-целей Nuclei</small><strong>'+Number(summary.nuclei_network_targets??summary.nuclei_tcp_targets??scanner.nuclei_network_target_count??scanner.nuclei_tcp_target_count??0)+'</strong></div>';
+ markup+='<div class="sev"><small>Находок Nuclei</small><strong>'+Number(summary.nuclei_findings??findings.length)+'</strong></div></div>';
+ markup+='<p><strong>HTTP(S):</strong> '+esc(statusLabels[httpStatus]||httpStatus)+' · <strong>TCP/SSL:</strong> '+esc(statusLabels[networkStatus]||networkStatus)+' · <strong>Общий статус:</strong> '+esc(statusLabels[nucleiStatus]||nucleiStatus)+'</p>';
+ markup+='<p class="muted">HTTP(S)-находок: '+Number(summary.nuclei_http_findings||0)+' · TCP/SSL-находок: '+Number(summary.nuclei_network_findings??summary.nuclei_tcp_findings??0)+' · Начало: '+fmtDate(report.started_at)+' · Завершение: '+fmtDate(report.finished_at)+'</p>';
+ if(warnings.length){
+  markup+='<h3>Предупреждения</h3>'+warnings.map(w=>'<div class="issue">'+esc(w)+'</div>').join("");
+ }
+ markup+='<h3 style="margin-top:14px">Находки Nuclei</h3>';
+ if(findings.length){
+  markup+='<div class="tablewrap"><table><thead><tr><th>Severity</th><th>Тип</th><th>Template / CVE</th><th>Название</th><th>Протокол / порт</th><th>Узел / URL</th><th>Описание</th></tr></thead><tbody>';
+  markup+=findings.slice(0,200).map(f=>{
+   const ids=f.finding_type==="vulnerability"&&Array.isArray(f.cve_ids)?f.cve_ids.join(", "):"";
+   const protocol=String(f.protocol||f.type||"—").toUpperCase();
+   const protocolPort=protocol+(f.port?"/"+String(f.port):"");
+   return '<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity||"unknown")+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td>'+esc(f.template_id||"—")+(ids?'<br><small>'+esc(ids)+'</small>':"")+'</td><td>'+esc(f.title||"—")+'</td><td>'+esc(protocolPort)+'</td><td>'+esc(f.matched_at||f.host||"—")+'</td><td>'+esc(f.description||"—")+'</td></tr>';
+  }).join("");
+  markup+='</tbody></table></div>';
+  if(findings.length>200)markup+='<small>Показаны первые 200 из '+findings.length+' записей. Полный JSON доступен через API.</small>';
+ }else{
+  markup+='<div class="empty">Nuclei не зарегистрировал совпадений. Проверьте статусы HTTP(S) и TCP/SSL, число целей и предупреждения выше.</div>';
+ }
+ markup+='<h3 style="margin-top:14px">Инвентаризация Nmap</h3>';
+ if(hosts.length){
+  markup+='<div class="tablewrap"><table><thead><tr><th>IP</th><th>Имя хоста</th><th>Открытые сервисы</th></tr></thead><tbody>';
+  markup+=hosts.map(h=>{
+   const services=Array.isArray(h.services)?h.services:[];
+   const serviceText=services.map(s=>String(s.port||"")+"/"+String(s.protocol||"tcp")+" · "+String(s.name||"unknown")+(s.product?" · "+s.product:"")+(s.version?" "+s.version:"")).join("<br>");
+   return '<tr><td>'+esc(h.address||"—")+'</td><td>'+esc((h.hostnames||[]).join(", ")||"—")+'</td><td>'+ (serviceText?serviceText.split("<br>").map(esc).join("<br>"):"—")+'</td></tr>';
+  }).join("");
+  markup+='</tbody></table></div>';
+ }else{
+  markup+='<div class="empty">Nmap не обнаружил хостов для этой цели.</div>';
+ }
+ $("reportDetailContent").innerHTML=markup;
+}
+async function viewReport(reportId){
+ const panel=$("reportDetail");
+ panel.style.display="block";
+ $("reportDetailTitle").textContent="Загрузка отчёта "+reportId+"…";
+ $("reportDetailContent").textContent="Получение подробностей из API…";
+ panel.scrollIntoView({behavior:"smooth",block:"start"});
+ try{
+  const item=await api("/api/v1/cve/reports/"+encodeURIComponent(reportId));
+  $("reportDetailTitle").textContent=(item.scan_type==="external"?"Внешнее сканирование":"Отчёт Grype")+" · "+(item.asset||"—");
+  if(item.scan_type==="external"){
+   renderExternalReportDetail(item);
+  }else{
+   const report=item.report||{};
+   $("reportDetailContent").innerHTML='<p><strong>Хост:</strong> '+esc(report.hostname||item.asset||"—")+'</p><p><strong>ОС:</strong> '+esc([report.os_name,report.os_version].filter(Boolean).join(" ")||"—")+'</p><p><strong>Уязвимых пакетов:</strong> '+Number(report.vulnerable_package_count||0)+'</p><p><strong>Получено findings:</strong> '+(Array.isArray(report.findings)?report.findings.length:0)+'</p><p><strong>Начало:</strong> '+fmtDate(report.scan_started_at)+' · <strong>Завершение:</strong> '+fmtDate(report.scan_finished_at)+'</p>';
+  }
+ }catch(e){
+  $("reportDetailContent").innerHTML='<div class="issue">'+esc(e.message)+'</div>';
+ }
+}
+function populateFindingHosts(items){
+ const select=$("findingHost"),selected=select.value;
+ const options=items.map(a=>{
+  const label=(a.hostname||a.primary_ip||a.asset_key)+(a.primary_ip?" · "+a.primary_ip:"");
+  return '<option value="'+esc(a.asset_key)+'">'+esc(label)+'</option>';
+ }).join("");
+ select.innerHTML='<option value="">Все хосты</option>'+options;
+ if(selected&&items.some(a=>a.asset_key===selected))select.value=selected;
+}
+async function loadFindings(){
+ if(!adminKey)return;
+ const requestId=++findingsRequestId;
+ const limit=Number($("findingLimit").value)||50;
+ const params=new URLSearchParams({
+  limit:String(limit),
+  offset:String(findingsOffset),
+  severity:$("findingSeverity").value,
+  source:$("findingSource").value,
+  finding_type:$("findingType").value,
+  status:$("findingStatus").value,
+  asset_key:$("findingHost").value,
+  search:$("findingSearch").value.trim(),
+  sort_by:$("findingSort").value,
+  sort_order:$("findingSortOrder").value
+ });
+ const data=await api("/api/v1/platform/findings?"+params.toString());
+ if(requestId!==findingsRequestId)return;
+ findingsTotal=data.total??data.count??0;
+ renderFindings(data.items||[]);
+ const start=findingsTotal?findingsOffset+1:0;
+ const end=Math.min(findingsOffset+(data.items||[]).length,findingsTotal);
+ $("findingsPageInfo").textContent="Показано "+start+"–"+end+" из "+findingsTotal;
+ $("findingsPrev").disabled=findingsOffset<=0;
+ $("findingsNext").disabled=findingsOffset+limit>=findingsTotal;
+}
+function applyFindingFilters(){
+ findingsOffset=0;
+ loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
+}
+function resetFindingFilters(){
+ $("findingSearch").value="";
+ $("findingHost").value="";
+ $("findingSeverity").value="";
+ $("findingType").value="";
+ $("findingSource").value="";
+ $("findingStatus").value="open";
+ $("findingSort").value="severity";
+ $("findingSortOrder").value="asc";
+ $("findingLimit").value="50";
+ findingsOffset=0;
+ loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
+}
+function changeFindingsPage(direction){
+ const limit=Number($("findingLimit").value)||50;
+ findingsOffset=Math.max(0,findingsOffset+(direction*limit));
+ loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));
 }
 function renderFindings(items){
- $("findingsRows").innerHTML=items.length?items.map(f=>'<tr><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>').join(""):'<tr><td colspan="7" class="empty">Открытые уязвимости не зарегистрированы.</td></tr>';
+ $("findingsRows").innerHTML=items.length?items.map(f=>{
+  const eligible=String(f.source||"").toLowerCase()==="grype"
+   && String(f.finding_type||"").toLowerCase()==="vulnerability"
+   && String(f.status||"").toLowerCase()==="open"
+   && Boolean(f.finding_key)&&Boolean(f.asset_key);
+  const checked=selectedFindingAssets.has(f.finding_key);
+  return '<tr><td><input class="finding-select" type="checkbox" data-finding-key="'+esc(f.finding_key)+'" data-asset-key="'+esc(f.asset_key)+'" '+(eligible?'':'disabled')+' '+(checked?'checked':'')+' title="'+(eligible?'Добавить в план':'Для Planner доступны только открытые Grype-уязвимости')+'"></td><td><span class="'+severityClass(f.severity)+'">'+esc(f.severity)+'</span></td><td><span class="pill">'+esc(findingTypeLabel(f.finding_type))+'</span></td><td><span class="pill">'+esc(findingStatusLabel(f.status))+'</span><br><small>Наблюдений: '+Number(f.seen_count||1)+' · Возобновлений: '+Number(f.reopen_count||0)+'<br>Проверено: '+fmtDate(f.last_checked_at)+'</small></td><td><strong>'+esc(f.vulnerability_id)+'</strong><br><small>'+esc(f.title||"")+'</small></td><td>'+esc(f.asset?.hostname||f.asset?.primary_ip||f.asset_key)+'</td><td>'+esc(f.package||f.matched_at||"—")+'</td><td>'+esc(f.installed_version||"—")+'</td><td>'+esc(f.source)+'</td><td>'+fmtDate(f.last_seen)+'</td></tr>';
+ }).join(""):'<tr><td colspan="10" class="empty">По выбранным фильтрам находки не найдены.</td></tr>';
+ $("findingsRows").querySelectorAll(".finding-select").forEach(input=>{
+  input.addEventListener("change",()=>{
+   const findingKey=input.dataset.findingKey;
+   const assetKey=input.dataset.assetKey;
+   if(!findingKey||!assetKey)return;
+   if(input.checked)selectedFindingAssets.set(findingKey,assetKey);
+   else selectedFindingAssets.delete(findingKey);
+   updateRemediationSelectionCount();
+  });
+ });
+ updateRemediationSelectionCount();
+}
+
+function updateRemediationSelectionCount(){
+ const count=selectedFindingAssets.size;
+ $("remediationSelectionCount").textContent="Выбрано находок: "+count;
+ $("createRemediationPlanBtn").disabled=count===0;
+ $("selectionReadiness").innerHTML=[...new Set(selectedFindingAssets.values())].map(key=>{
+  const asset=remediationAssets.get(key),message=readinessMessage(asset);
+  return message?"<strong>"+esc(asset?.hostname||key)+"</strong>"+message:"";
+ }).join("");
+}
+
+function remediationStatusLabel(value){
+ const labels={
+  fix_available:"Исправление доступно в APT",
+  vendor_fix_pending:"Ожидается исправление поставщика",
+  not_applicable:"Не применимо к активу",
+  unfixed:"Исправление не планируется поставщиком",
+  unknown:"Недостаточно данных",
+  manual_review:"Требуется ручная проверка"
+ };
+ return labels[String(value||"unknown")]||"Недостаточно данных";
+}
+
+function renderRemediationPlans(items){
+ displayedPlans=items;
+ const root=$("remediationPlans");
+ if(!items.length){
+  root.innerHTML='<div class="empty">Планы ещё не создавались.</div>';
+  return;
+ }
+ root.innerHTML=items.map(plan=>{
+  const asset=plan.asset||{};
+  const current=remediationAssets.get(asset.asset_key);
+  const blocked=simulationBlockers(current,plan).length>0;
+  const summary=plan.summary||{};
+  const itemHtml=(plan.items||[]).map(item=>{
+   const vulnerabilityHtml=(item.vulnerabilities||[]).map(v=>{
+    const a=v.remediation||{};
+    const links=(a.source_urls||[]).map(url=>
+     '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">Источник</a>'
+    ).join(" · ");
+    return '<div class="remediation-item"><strong>'+esc(v.vulnerability_id)+'</strong>'+
+     '<p><span class="pill">'+esc(a.apt_identity_status==="package_not_checked"?"Пакет отсутствует в отчёте APT":remediationStatusLabel(a.status))+'</span></p>'+
+     '<p class="muted">'+esc(a.reason||"")+'</p>'+
+     (a.apt_candidate_version?'<p class="muted">APT Candidate: '+esc(a.apt_candidate_version)+'</p>':'')+
+     (a.upstream_fixed_version?'<p class="muted">Upstream fixed: '+esc(a.upstream_fixed_version)+'</p>':'')+
+     (a.fixed_version_other_release?'<p class="muted">Fixed package version in another release: '+esc(a.fixed_version_other_release)+'</p>':'')+
+     (links?'<small>'+links+(a.reviewed_at?' · Проверено: '+esc(a.reviewed_at):'')+'</small>':'')+
+     '</div>';
+   }).join("");
+   return '<div class="remediation-item"><strong>'+esc(item.package)+'</strong>'+
+    '<p class="muted">Установлено: '+esc(item.installed_version)+' · '+esc(item.severity)+'</p>'+
+    '<p><span class="pill">'+esc(remediationStatusLabel(item.remediation_status))+'</span></p>'+
+    '<p>'+esc(item.proposed_operation==='apt_package_upgrade'?'Кандидат на обновление через APT':item.proposed_operation==='no_action'?'Действие не требуется по подтверждённой области применимости':'Требуется ручная проверка')+'</p>'+
+    (item.apt_candidate_version?'<p class="muted">APT Candidate: '+esc(item.apt_candidate_version)+'</p>':'')+
+    '<p class="muted">'+esc(item.reason||"")+'</p>'+
+    '<div class="remediation-items">'+vulnerabilityHtml+'</div></div>';
+  }).join("");
+  return '<article class="remediation-plan"><h3>'+esc(asset.hostname||asset.primary_ip||asset.asset_key||"Актив")+
+   ' · '+esc(plan.status)+'</h3><div class="muted">'+esc(plan.planner_version?'Planner v'+plan.planner_version:'План старого формата — создайте новый для обновлённой оценки')+
+   ' · '+esc(asset.os_name||"OS неизвестна")+' '+esc(asset.os_version||"")+' · '+esc(asset.architecture||"")+' · '+fmtDate(plan.created_at)+'</div>'+
+   '<p>Находок: '+Number(summary.selected_findings||0)+' · Пакетов: '+Number(summary.packages||0)+
+   ' · APT-кандидатов: '+Number(summary.apt_upgrade_candidates||0)+
+   ' · Исправление ожидается: '+Number(summary.vendor_fix_pending||0)+
+   ' · Не применимо: '+Number(summary.not_applicable||0)+
+   ' · Неизвестно: '+Number(summary.unknown||0)+
+   ' · Ручная проверка: '+Number(summary.manual_review||0)+'</p>'+
+   '<div class="remediation-items">'+itemHtml+'</div>'+
+   readinessMessage(current,plan)+
+   '<div class="remediation-toolbar"><button class="primary" '+(blocked?'disabled ':'')+'onclick="queuePlanSimulation(\''+esc(plan.plan_id)+'\')">Поставить APT simulation в очередь</button> <button onclick="loadPlanSimulation(\''+esc(plan.plan_id)+'\')">Открыть последнюю симуляцию</button></div>'+
+   '<p class="muted">Симуляция ничего не устанавливает. Согласование привязывается к transaction digest и не включает исполнение.</p>'+
+   '<small>Plan ID: '+esc(plan.plan_id)+'</small>'+
+   '<div class="remediation-detail" id="simulation-'+esc(plan.plan_id)+'"><span class="muted">Откройте последнюю симуляцию для просмотра результата.</span></div></article>';
+ }).join("");
+}
+const remediationApi="/api/v1/platform/remediation";
+const jobsApi=remediationApi+"/execution-jobs";
+const executionLabels={
+ queued:"В очереди",claimed:"Получено исполнителем",preflight:"Повторная проверка",
+ running:"Установка",verifying:"Проверка версий",succeeded:"Выполнено",failed:"Ошибка",
+ stale:"Данные изменились",blocked:"Заблокировано",expired:"Срок истёк",cancelled:"Отменено",
+ interrupted_needs_reconciliation:"Результат неизвестен. Проверьте состояние хоста и DPKG вручную до следующего запуска."
+};
+function renderExecution(job){
+ const result=job.result||{};
+ const packages=(result.packages||[]).map(p=>esc(p.package)+" "+esc(p.observed_version)).join(", ");
+ const reasons=[job.error_summary,...(result.blocked_reasons||[])].filter(Boolean).map(esc).join(" · ");
+ return '<div class="remediation-item"><strong>'+esc(job.asset_key)+' · '+esc(executionLabels[job.status]||job.status)+'</strong>'+
+  '<p class="muted">'+esc(job.execution_id)+' · '+fmtDate(job.updated_at)+'</p>'+
+  (packages?'<p>Проверенные версии — '+packages+'</p>':'')+
+  (reasons?'<p class="bad">'+reasons+'</p>':'')+
+  (job.status==="succeeded"?'<p>Проверьте результат по следующему отчёту Grype.</p>':'')+
+  (job.status==="queued"?'<button data-cancel="'+esc(job.execution_id)+'">Отменить задание</button>':'')+'</div>';
+}
+let historyRequest=0;
+async function loadExecutionHistory(){
+ const request=++historyRequest,root=$("executionHistory");
+ try{
+  const data=await api(jobsApi+"?limit=30");
+  if(request!==historyRequest)return;
+  root.innerHTML=data.items.map(renderExecution).join("")||"Заданий пока нет.";
+ }catch(error){if(request===historyRequest)root.textContent="Не удалось загрузить задания. "+error.message;}
+}
+$("executionHistory").addEventListener("click",async event=>{
+ const button=event.target,id=button.dataset.cancel;
+ if(!id||!window.confirm("Отменить задание "+id+" в очереди?"))return;
+ button.disabled=true;
+ try{
+  await api(jobsApi+"/"+encodeURIComponent(id)+"/cancel",{method:"POST"});
+  $("remediationStatus").textContent="Задание отменено.";
+ }catch(error){$("remediationStatus").textContent="Не удалось отменить задание. "+error.message;}
+ await loadExecutionHistory();
+});
+async function showExecution(root,item){
+ const approval=item.approval;
+ if(item.status!=="passed"||item.executor_mode!=="apt_simulation"||
+    approval?.decision!=="approved"||approval.approval_scope!=="simulation_only")return;
+ const panel=document.createElement("div");
+ root.append(panel);
+ const id=encodeURIComponent(approval.approval_id);
+ try{
+  const data=await api(jobsApi+"?approval_id="+id);
+  const job=data.items.find(j=>j.approval_id===approval.approval_id);
+  if(job){
+   panel.textContent="Задание "+job.execution_id+" · "+(executionLabels[job.status]||job.status);
+   return;
+  }
+  if(approval.expired||Date.parse(approval.expires_at)<=Date.now()){
+   panel.textContent="Согласование истекло. Запросите новую симуляцию.";
+   return;
+  }
+  if(data.execution_enabled!==true){
+   panel.textContent="Установка пакетов отключена на сервере.";
+   return;
+  }
+  const button=document.createElement("button");
+  button.className="primary";
+  button.textContent="Разрешить установку на устройстве";
+  panel.append(button);
+  button.onclick=async()=>{
+   if(!window.confirm("Установить всю показанную транзакцию на "+item.asset_key+"?\n"+
+    "Скрипты пакетов выполнятся с правами root. Возможен перезапуск служб. Автоматического отката нет.\n"+
+    "Подтвердите наличие резервной копии и разрешение на установку."))return;
+   button.disabled=true;
+   try{
+    const response=await api(remediationApi+"/approvals/"+id+"/execution-jobs",{
+     method:"POST",headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({idempotency_key:"dashboard-"+approval.approval_id})
+    });
+    panel.textContent="Задание "+response.job.execution_id+" · "+(executionLabels[response.job.status]||response.job.status);
+   }catch(error){panel.textContent="Обновите статус перед повторной попыткой. "+error.message;}
+   await loadExecutionHistory();
+  };
+ }catch(error){panel.textContent="Не удалось проверить разрешение на установку. "+error.message;}
+}
+async function loadPlanSimulation(planId){
+ const root=$("simulation-"+planId);if(!root)return;
+ try{
+  const item=await api("/api/v1/platform/remediation/plans/"+encodeURIComponent(planId)+"/simulation");
+  const result=item.result||{},tx=Array.isArray(result.transaction)?result.transaction:[];
+  const decision=item.approval;
+  const rows=tx.map(change=>'<div class="remediation-item"><strong>'+esc(change.package)+'</strong><p class="muted">'+esc(change.current_version||"—")+' → '+esc(change.target_version||"—")+' · '+esc(change.action)+'</p></div>').join("");
+  const reasons=(result.blocked_reasons||[]).map(x=>'<li>'+esc(x)+'</li>').join("");
+  let decisionHtml="";
+  if(decision){
+   decisionHtml='<p><strong>Решение: '+esc(decision.decision)+'</strong> · '+esc(decision.approval_scope)+' · '+esc(decision.actor_id)+' · '+fmtDate(decision.created_at)+(decision.expired?' · <span class="bad">истекло</span>':'')+'</p>'+(decision.comment?'<p class="muted">'+esc(decision.comment)+'</p>':'');
+  }else if(item.status==="passed"){
+   decisionHtml='<p class="warn"><strong>Ожидает решения администратора</strong></p><button class="primary" onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'approve\')">Согласовать симуляцию</button> <button onclick="submitPlanDecision(\''+esc(item.simulation_id)+'\',\''+esc(planId)+'\',\'reject\')">Отклонить</button>';
+  }
+  root.innerHTML='<h4>APT simulation · '+esc(item.status)+'</h4><p class="muted">Создана: '+esc(fmtDate(item.created_at))+' · Истекает: '+esc(fmtDate(item.expires_at))+'</p><p class="muted">Plan digest: <code>'+esc(item.plan_digest)+'</code></p><p class="muted">Transaction digest: <code>'+esc(item.transaction_digest||"—")+'</code></p>'+(rows?'<h5>Полная транзакция, включая зависимости</h5><div class="remediation-items">'+rows+'</div>':'')+(reasons?'<p class="bad">Причины блокировки:</p><ul>'+reasons+'</ul>':'')+(item.status==="passed"?'<div class="issue"><strong>Перед согласованием</strong><p>Будущая установка будет запускать package maintainer scripts с правами root и может перезапустить сервисы. Сейчас пакеты не изменяются.</p></div>':'')+decisionHtml+'<button onclick="loadPlanSimulation(\''+esc(planId)+'\')">Обновить статус</button>';
+  await showExecution(root,item);
+ }catch(error){root.innerHTML=error.message.includes("404")?'<p class="muted">Симуляция ещё не создавалась.</p>':'<p class="bad">Не удалось загрузить симуляцию: '+esc(error.message)+'</p>';}
+}
+async function submitPlanDecision(simulationId,planId,decision){
+ const approved=decision==="approve";
+ if(!window.confirm(approved?"Согласовать эту конкретную APT-транзакцию? Установка пакетов НЕ выполняется.":"Отклонить эту APT-транзакцию?"))return;
+ const comment=window.prompt(approved?"Комментарий к согласованию (необязательно):":"Причина отклонения (необязательно):","")||"";
+ try{
+  await api("/api/v1/platform/remediation/simulations/"+encodeURIComponent(simulationId)+"/"+decision,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idempotency_key:crypto.randomUUID(),comment})});
+  await loadPlanSimulation(planId);
+  $("remediationStatus").textContent=approved?"Согласование записано. Пакеты не устанавливались.":"Решение об отклонении записано. Пакеты не устанавливались.";
+  $("remediationStatus").className="status success";
+ }catch(error){$("remediationStatus").textContent="Ошибка регистрации решения: "+error.message;$("remediationStatus").className="status error";}
+}
+async function queuePlanSimulation(planId){
+ try{
+  await api("/api/v1/platform/remediation/plans/"+encodeURIComponent(planId)+"/simulate",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({idempotency_key:crypto.randomUUID()})});
+  await loadPlanSimulation(planId);
+  $("remediationStatus").textContent="Симуляция поставлена в очередь. Запустите Host Executor на целевом хосте.";
+  $("remediationStatus").className="status success";
+ }catch(error){$("remediationStatus").textContent="Не удалось поставить симуляцию в очередь: "+error.message;$("remediationStatus").className="status error";}
+}
+async function createRemediationPlans(){
+ if(!adminKey){$("remediationStatus").textContent="Сначала подключитесь по API-ключу.";return;}
+ if(!selectedFindingAssets.size)return;
+ const groups=new Map();
+ for(const [findingKey,assetKey] of selectedFindingAssets){
+  if(!groups.has(assetKey))groups.set(assetKey,[]);
+  groups.get(assetKey).push(findingKey);
+ }
+ const createdKeys=[];
+ const failures=[];
+ $("createRemediationPlanBtn").disabled=true;
+ $("remediationStatus").textContent="Формируются черновики планов...";
+ try{
+  for(const [assetKey,findingKeys] of groups){
+   try{
+    await api("/api/v1/platform/remediation/plans",{
+     method:"POST",
+     headers:{"Content-Type":"application/json"},
+     body:JSON.stringify({asset_key:assetKey,finding_keys:findingKeys})
+    });
+    createdKeys.push(...findingKeys);
+   }catch(error){
+    failures.push(assetKey+": "+error.message);
+   }
+  }
+  for(const key of createdKeys)selectedFindingAssets.delete(key);
+  const data=await api("/api/v1/platform/remediation/plans?limit=30");
+  renderRemediationPlans(data.items||[]);
+  await loadFindings();
+  $("remediationStatus").textContent=failures.length
+   ?"Созданы не все планы. "+failures.join(" | ")
+   :"Планы сохранены. Никакие изменения на хостах не выполнялись.";
+  $("remediationStatus").className="status "+(failures.length?"error":"success");
+ }catch(error){
+  $("remediationStatus").textContent="Ошибка Planner: "+error.message;
+  $("remediationStatus").className="status error";
+ }finally{
+  updateRemediationSelectionCount();
+ }
 }
 async function loadTopologySample(){
  try{const response=await fetch("/api/sample");if(!response.ok)throw new Error("Не удалось загрузить пример");const data=await response.json();$("topologyJson").value=JSON.stringify(data,null,2);$("topologyUploadStatus").textContent="Демо-топология загружена.";}
@@ -198,7 +1088,7 @@ async function submitTopology(){
  if(!payload||!Array.isArray(payload.nodes)||!Array.isArray(payload.edges)){$("topologyUploadStatus").textContent="Ожидается объект с массивами nodes и edges.";return;}
  $("topologyUploadStatus").textContent="Выполняется GNN-анализ и сохранение снимка...";
  try{
-  const result=await api("/api/v1/platform/topology",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nodes:payload.nodes,edges:payload.edges,assets:payload.assets||[],source:"dashboard"})});
+  const result=await api("/api/v1/platform/topology",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nodes:payload.nodes,edges:payload.edges,assets:payload.assets||[],site:payload.site||"",collector_id:payload.collector_id||"",source:payload.source_file||["demo","simulate","synthetic","test"].includes(payload.source)?"demo":"dashboard"})});
   $("topologyUploadStatus").textContent="Сохранено: "+result.snapshot_id+" · активов связано: "+result.assets_linked;
   await refreshAll();
  }catch(e){$("topologyUploadStatus").textContent="Ошибка: "+e.message;}
@@ -209,12 +1099,15 @@ async function startScan(){
  const button=$("scanBtn");button.disabled=true;$("scanStatus").textContent="Сканирование выполняется. Длительность зависит от сети и количества сервисов.";
  try{
   const result=await api("/api/v1/cve/network-scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target})});
-  $("scanStatus").textContent="Готово: "+(result.summary?.hosts_discovered||0)+" хостов, "+(result.summary?.nuclei_findings||0)+" находок. Report ID: "+result.report_id;
+  const summary=result.summary||{};const lifecycle=result.lifecycle||{};const httpFindings=summary.nuclei_http_findings??summary.nuclei_findings??0;const networkFindings=summary.nuclei_network_findings??summary.nuclei_tcp_findings??0;$("scanStatus").textContent="Готово: "+(summary.hosts_discovered||0)+" хостов, "+(summary.nuclei_findings||0)+" находок (HTTP(S): "+httpFindings+", TCP/SSL: "+networkFindings+"). Возобновлено: "+(lifecycle.reopened||0)+", больше не наблюдаются: "+(lifecycle.marked_not_observed||0)+". Report ID: "+result.report_id;
   await refreshAll();
  }catch(e){$("scanStatus").textContent="Ошибка: "+e.message;}
  finally{button.disabled=false;}
 }
 $("apiKey").addEventListener("keydown",e=>{if(e.key==="Enter")connect();});
+$("findingSearch").addEventListener("keydown",e=>{if(e.key==="Enter")applyFindingFilters();});
+$("findingLimit").addEventListener("change",()=>{findingsOffset=0;loadFindings().catch(e=>status("Ошибка загрузки находок: "+e.message,"error"));});
+
 </script>
 </body>
 </html>

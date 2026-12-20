@@ -13,6 +13,7 @@ so what the model sees at serve time is exactly what it was trained on.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -43,7 +44,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from cve_researcher.api import router as cve_router
-from linktelligence_platform.api import router as platform_router
+from linktelligence_platform.api import executor_router, router as platform_router
 
 MODEL_PATH = os.path.join(HERE, "best_model.pt")
 DEMO_SAMPLE_PATH = os.path.join(
@@ -60,6 +61,8 @@ if not os.path.exists(MODEL_PATH):
     raise FileNotFoundError(
         f"best_model.pt not found at {MODEL_PATH}. Run `python train.py` first."
     )
+with open(MODEL_PATH, "rb") as weights:
+    MODEL_SHA256 = hashlib.sha256(weights.read()).hexdigest()
 MODEL = NetworkGNN.from_pretrained(MODEL_PATH)
 print(f"[server] loaded model from {MODEL_PATH}")
 
@@ -152,6 +155,7 @@ app = FastAPI(
 
 app.include_router(cve_router)
 app.include_router(platform_router)
+app.include_router(executor_router)
 
 CORS_ORIGINS = [
     origin.strip()

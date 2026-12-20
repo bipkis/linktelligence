@@ -38,7 +38,8 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "nmap_available": shutil.which(os.getenv("CVE_NMAP_BIN", "nmap")) is not None,
         "nuclei_available": shutil.which(os.getenv("CVE_NUCLEI_BIN", "nuclei")) is not None,
-        "templates_installed": os.path.isdir(os.path.expanduser("~/nuclei-templates")),
+        "templates_installed": os.path.isdir(os.path.expanduser(os.getenv("CVE_NUCLEI_TEMPLATES_DIR", "~/nuclei-templates"))),
+        "service_profiles_configured": bool(os.getenv("CVE_NUCLEI_SERVICE_TEMPLATES_JSON", "").strip()),
         "allowlist_configured": bool(os.getenv("CVE_ALLOWED_CIDRS", "").strip()),
     }
 

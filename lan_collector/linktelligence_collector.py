@@ -19,7 +19,7 @@ Linktelligence Topology Collector
       -> классификатор типов узлов (OUI + порты + SNMP sysServices + DMI)
       -> построитель рёбер (LLDP -> FDB -> collapsed-core эвристика)
       -> оценка bandwidth (ethtool/ifSpeed/по-умолчанию-для-типа-связи)
-      -> оценка throughput (SNMP ifHC* / iperf3 / proc net dev / доля bandwidth)
+      -> нагрузка из файла наблюдений или оценочная доля bandwidth
       -> валидатор схемы -> JSON
 
 Режимы:
@@ -39,6 +39,7 @@ Linktelligence Topology Collector
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import ipaddress
 import json
 import os
@@ -110,8 +111,10 @@ OUI_VENDOR = {
     # Arista
     "00:90:fb": "arista", "00:1c:73": "arista", "24:8a:07": "arista",
     "28:99:3a": "arista", "3c:5a:b6": "arista",
+    # A VMware virtual NIC does not identify a forwarding device.
+    "00:0c:29": "vmware",
     # Huawei
-    "00:0c:29": "huawei", "00:e0:fc": "huawei", "00:24:a8": "huawei",
+    "00:e0:fc": "huawei", "00:24:a8": "huawei",
     "00:18:82": "huawei", "00:1e:10": "huawei", "48:46:fb": "huawei",
     "cc:a2:22": "huawei", "70:66:9f": "huawei",
     # MikroTik (чаще router)
@@ -369,36 +372,24 @@ def local_arp() -> List[Dict]:
                 r"(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)?",
                 line,
             )
-            if m:
-                rows.append(
-                    {
-                        "ip": m.group(1),
-                        "dev": m.group(2),
-                        "mac": m.group(3).lower(),
-                        "state": m.group(4) or "",
-                    }
-                )
-            else:
-                # "10.0.0.5 dev eth0 FAILED"
-                m = re.match(r"(\d+\.\d+\.\d+\.\d+)\s+dev\s+(\S+)\s+(\S+)?", line)
-                if m:
-                    rows.append(
-                        {
-                            "ip": m.group(1),
-                            "dev": m.group(2),
-                            "mac": "",
-                            "state": m.group(3) or "",
-                        }
-                    )
-        if rows:
-            return rows
+            if not m or not _mac_key(m.group(3)):
+                continue
+            flags = line[m.end(3):].upper().split()
+            if {"FAILED", "INCOMPLETE"} & set(flags):
+                continue
+            rows.append({
+                "ip": m.group(1), "dev": m.group(2),
+                "mac": m.group(3).lower(), "state": flags[-1] if flags else "",
+            })
+        # A successful but empty neighbour table is authoritative.
+        return rows
     rc, out, _ = run(["arp", "-n"])
     if rc == 0:
         for line in out.splitlines():
             m = re.match(
                 r"([0-9.]+).*?ether\s+([0-9a-fA-F:]{17})\s+C\s+(\S+)", line
             )
-            if m:
+            if m and _mac_key(m.group(2)):
                 rows.append(
                     {"ip": m.group(1), "dev": m.group(3), "mac": m.group(2).lower(), "state": ""}
                 )
@@ -860,7 +851,7 @@ def build_edges(nodes: List[Dict], lldp: Dict[int, List[int]],
         return list(edges.values())
 
     # 3) Эвристика collapsed-core: образуем остов из сетевых узлов, конечные
-    # устройства подключаем к ближайшему switch/l3_switch.
+    # устройства подключаем только при однозначном выборе родителя.
     if backbone_mode in ("collapsed-core", "auto"):
         backbone_types = {"router", "firewall", "l3_switch"}
         switch_types = {"switch", "l3_switch"}
@@ -886,12 +877,12 @@ def build_edges(nodes: List[Dict], lldp: Dict[int, List[int]],
             for i in range(len(switches) - 1):
                 add(switches[i]["id"], switches[i + 1]["id"])
 
-        # Конечные узлы -> ближайший switch, иначе -> router/firewall
-        for e in ends:
-            if switches:
-                add(switches[0]["id"], e["id"])
-            elif routers:
-                add(routers[0]["id"], e["id"])
+        # List order is not evidence of adjacency. Keep ambiguous endpoints
+        # visible as isolated nodes until an observation supplies their links.
+        parents = switches or routers
+        if len(parents) == 1:
+            for e in ends:
+                add(parents[0]["id"], e["id"])
 
     return list(edges.values())
 
@@ -950,8 +941,91 @@ def fill_bandwidth_throughput(edges: List[Dict], nodes: List[Dict],
 
 
 # ---------------------------------------------------------------------------
-# Валидатор выходной схемы (соответствие API).
+# Импорт связей по MAC из существующей инвентаризации.
 # ---------------------------------------------------------------------------
+
+def _mac_key(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"(?:[\da-fA-F]{2}[:-]){5}[\da-fA-F]{2}|[\da-fA-F]{12}", value
+    ):
+        return ""
+    mac = value.replace("-", "").replace(":", "").lower()
+    return "" if mac == "0" * 12 or int(mac[:2], 16) & 1 else mac
+
+
+def collected_edges(nodes: List[Dict], bw_map: Dict[int, int], mode: str,
+                    observations: Optional[Dict] = None) -> List[Dict]:
+    """Resolve an optional local adjacency export against this snapshot's node IDs."""
+    sources = {}
+    if observations is not None and mode != "collapsed-core":
+        if not isinstance(observations, dict) or not isinstance(observations.get("links"), list):
+            raise ValueError("Expected a JSON object with a links list")
+        observed_at = datetime.fromisoformat(str(observations.get("observed_at")).replace("Z", "+00:00"))
+        if observed_at.tzinfo is None or observed_at > datetime.now(timezone.utc):
+            raise ValueError("Invalid observation time")
+        ids = {}
+        for node in nodes:
+            mac = _mac_key(node.get("_mac"))
+            if mac:
+                ids[mac] = node["id"] if mac not in ids else None
+        priority = {"lldp": 3, "inventory": 2, "fdb": 1}
+        allowed = {"source_mac", "target_mac", "link", "bandwidth", "throughput"}
+        seen = {}
+        for row in observations["links"]:
+            if (
+                not isinstance(row, dict) or set(row) - allowed
+                or not isinstance(row.get("link"), str) or row["link"] not in priority
+            ):
+                raise ValueError("Invalid link observation")
+            if mode != "auto" and row["link"] != mode:
+                continue
+            ends = [ids.get(_mac_key(row.get(key))) for key in ("source_mac", "target_mac")]
+            if None in ends or ends[0] == ends[1]:
+                raise ValueError("Unknown, ambiguous or identical link endpoints")
+            key = edge_key(*ends)
+            for name in ("bandwidth", "throughput"):
+                if name in row and (
+                    row["link"] == "fdb" or type(row[name]) is not int
+                    or row[name] < (1 if name == "bandwidth" else 0)
+                ):
+                    raise ValueError("Invalid per-link metric")
+            identity = (key, row["link"])
+            metrics = (row.get("bandwidth"), row.get("throughput"))
+            if seen.setdefault(identity, metrics) != metrics:
+                raise ValueError("Conflicting observations for one link")
+            previous = sources.get(key)
+            if not previous or priority[row["link"]] > priority[previous["link"]]:
+                sources[key] = row
+        if not sources:
+            raise ValueError("No matching links in observation file")
+        raw = [{"source": a, "target": b} for a, b in sorted(sources)]
+    else:
+        if mode in {"lldp", "fdb"}:
+            raise ValueError("Explicit backbone mode requires a link observation file")
+        raw = build_edges(nodes, {}, {}, backbone_mode=mode)
+
+    # A local interface sample cannot be assigned to an arbitrary remote link.
+    edges = fill_bandwidth_throughput(raw, nodes, bw_map)
+    for edge in edges:
+        a, b = edge["source"], edge["target"]
+        row = sources.get(edge_key(a, b), {})
+        evidence = {
+            "link": row.get("link", "collapsed_core"),
+            "bandwidth": "node_hint" if bw_map.get(a) or bw_map.get(b) else "default",
+            "throughput": "default",
+        }
+        if row:
+            evidence["observed_at"] = observed_at.isoformat()
+        if "bandwidth" in row:
+            evidence["bandwidth"] = "measured"
+            edge["bandwidth"] = row["bandwidth"]
+            edge["throughput"] = max(1, int(edge["bandwidth"] * DEFAULT_THROUGHPUT_FRACTION))
+        if "throughput" in row:
+            evidence["throughput"] = "measured"
+            edge["throughput"] = row["throughput"]
+        edge["evidence"] = evidence
+    return edges
+
 
 def validate_topology(topo: Dict, strict: bool = True) -> List[str]:
     """Вернуть список ошибок схемы. Если список пуст — топология валидна."""
@@ -1016,22 +1090,11 @@ def cmd_collect(args: argparse.Namespace) -> Dict:
         1. ARP-таблица + ip neigh              — список соседей (всегда)
         2. nmap -sn / -sV по подсети          — если установлен и задан --subnet
         3. SNMP sysServices/sysDescr/ifSpeed   — если задан --snmp-community
-        4. ethtool                             — скорость локального линка
-        5. /proc/net/dev                       — локальная утилизация
-    Рёбра: LLDP(SNMP) -> FDB(SNMP) -> collapsed-core эвристика.
+    Рёбра и измерения берутся из локальной выгрузки. Без неё схема расчётная.
     """
     print(f"[collect] сбор топологии из этого хоста", file=sys.stderr)
     nodes_raw: Dict[str, Dict] = {}  # key = ip
     bw_map: Dict[int, int] = {}
-    tp_map: Dict[int, int] = {}
-
-    # --- 1. Локальные интерфейсы как точка наблюдения ---
-    ifaces = local_interfaces()
-    local_if_ips = []
-    for ifc in ifaces:
-        for ip in ifc["ipv4"]:
-            local_if_ips.append((ip, ifc))
-    print(f"[collect] локальных интерфейсов: {len(ifaces)}", file=sys.stderr)
 
     # --- 2. ARP ---
     arp = local_arp()
@@ -1072,33 +1135,22 @@ def cmd_collect(args: argparse.Namespace) -> Dict:
               file=sys.stderr)
         nodes_raw["127.0.0.1"] = {"ip": "127.0.0.1", "mac": "", "ports": []}
 
-    # --- 4. SNMP-опрос для классификации и bandwidth/throughput ---
+    # --- 4. Классификация и оценка скорости интерфейса ---
     snmp_data: Dict[str, Dict] = {}
     if args.snmp_community:
         if have("snmpget") and have("snmpwalk"):
-            print(f"[collect] SNMP-опрос (community={args.snmp_community})",
+            print("[collect] SNMP-опрос",
                   file=sys.stderr)
             for ip in list(nodes_raw.keys()):
                 ss = snmp_get(ip, "SNMPv2-MIB::sysServices.0", args.snmp_community)
                 sd = snmp_get(ip, "SNMPv2-MIB::sysDescr.0", args.snmp_community)
-                # ifSpeed / ifHCInOctets — для bandwidth/throughput
+                # A node's fastest interface is only a hint, never a link measurement.
                 speed_rows = snmp_walk(ip, "IF-MIB::ifSpeed", args.snmp_community)
-                oct_rows = snmp_walk(ip, "IF-MIB::ifHCInOctets", args.snmp_community)
-                # берём максимальную скорость интерфейса как bw узла
                 speeds = [int(v) for _, v in speed_rows if v.isdigit()]
-                bw = max(speeds) // 1_000_000 if speeds else None
-                octets = sum(int(v) for _, v in oct_rows if v.isdigit())
-                snmp_data[ip] = {"sysservices": ss, "sysdesc": sd}
-                if bw:
-                    bw_map_id = _id_for(ip)  # заполним позже, после нумерации
-                    pass
-                # throughput по SNMP: octets/interval — нужно два замера,
-                # в первом приближении оставим долю от bandwidth.
-                snmp_data[ip]["bw_hint"] = bw
-                snmp_data[ip]["octets_total"] = octets
-                # LLDP-соседство
-                lldp_rows = snmp_walk(ip, "LLDP-MIB::lldpRemPortId", args.snmp_community)
-                snmp_data[ip]["lldp_port_ids"] = [v for _, v in lldp_rows]
+                snmp_data[ip] = {
+                    "sysservices": ss, "sysdesc": sd,
+                    "bw_hint": max(speeds, default=0) // 1_000_000,
+                }
         else:
             print("[collect] snmpget/snmpwalk не установлены — SNMP-опрос пропущен",
                   file=sys.stderr)
@@ -1148,7 +1200,6 @@ def cmd_collect(args: argparse.Namespace) -> Dict:
     print(f"[collect] шлюз по умолчанию: {gw_ip or 'не определён'}", file=sys.stderr)
     nodes: List[Dict] = []
     next_id = 1
-    ip_to_id: Dict[str, int] = {}
     for ip, info in nodes_raw.items():
         sn = snmp_data.get(ip, {})
         ntype = classify(
@@ -1166,43 +1217,18 @@ def cmd_collect(args: argparse.Namespace) -> Dict:
             print(f"[collect] {ip} помечен как router (default gateway)", file=sys.stderr)
         nid = next_id
         next_id += 1
-        ip_to_id[ip] = nid
         nodes.append({"id": nid, "type": ntype, "_ip": ip, "_mac": info.get("mac", "")})
         if sn.get("bw_hint"):
             bw_map[nid] = sn["bw_hint"]
 
-    # --- 6. Локальный throughput (proc net dev) для своего хоста ---
-    # Сам хост — это либо локальный IP, либо 127.0.0.1. Приклеим к нему
-    # реальную утилизацию eth0, если есть.
-    if ifaces:
-        for ifc in ifaces:
-            if ifc["state"] == "UP" and ifc["name"] != "lo":
-                speed = local_link_speed(ifc["name"])
-                util = local_interface_throughput(ifc["name"], sample_sec=1.0)
-                if speed and util is not None:
-                    # этот интерфейс — точка наблюдения; её нагрузку отнесём
-                    # на ближайший backbone-узел (router/firewall/switch),
-                    # у которого нет своих bw/tp данных
-                    for n in nodes:
-                        if n["type"] in {"router", "firewall", "switch", "l3_switch"} \
-                           and n["id"] not in bw_map:
-                            bw_map[n["id"]] = speed
-                            tp_map[n["id"]] = util
-                            break
-                break
-
-    # --- 7. Рёбра: LLDP -> FDB -> collapsed-core ---
-    lldp: Dict[int, List[int]] = {}
-    fdb: Dict[int, List[int]] = {}
-    if args.snmp_community and snmp_data:
-        # В простом сборщике без разрешения LLDP-MIB по IP-адресу пира мы не
-        # сможем соотнести lldpRemPortId с конкретным узлом; оставляем пустым,
-        # фолбэчим на collapsed-core. Реальная интеграция LLDP требует
-        # отображения MAC->id через соседние узлы.
-        pass
-
-    edges_raw = build_edges(nodes, lldp, fdb, backbone_mode=args.backbone)
-    edges = fill_bandwidth_throughput(edges_raw, nodes, bw_map, tp_map)
+    # --- 7. Связи из выгрузки или расчётная схема ---
+    observations = None
+    if args.backbone != "collapsed-core" and getattr(args, "links_file", None):
+        with open(args.links_file, encoding="utf-8") as stream:
+            observations = json.load(stream)
+            if not isinstance(observations, dict):
+                raise ValueError("Expected a JSON link export")
+    edges = collected_edges(nodes, bw_map, args.backbone, observations)
 
     # --- 8. Чистим служебные поля ---
     out_nodes = [{"id": n["id"], "type": n["type"]} for n in nodes]
@@ -1225,11 +1251,6 @@ def cmd_collect(args: argparse.Namespace) -> Dict:
     validate_topology(topo, strict=True)
     _print_summary(topo, nodes)
     return topo
-
-
-def _id_for(ip: str) -> int:
-    # Заглушка для совместимости; реальная нумерация — в cmd_collect.
-    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -1432,6 +1453,9 @@ def cmd_send(args: argparse.Namespace) -> Dict:
 
     base = args.url.rstrip("/")
     if args.legacy:
+        topo = {"nodes": topo["nodes"], "edges": [
+            {k: v for k, v in edge.items() if k != "evidence"} for edge in topo["edges"]
+        ]}
         url = f"{base}/api/analyze"
         headers = {}
     else:
@@ -1577,6 +1601,8 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--top-ports", type=int, default=20)
     pc.add_argument("--nmap-timeout", type=int, default=180)
     pc.add_argument("--snmp-community", help="community для SNMP v2c (напр. public)")
+    pc.add_argument("--links-file", default=os.environ.get("COLLECTOR_LINKS_FILE"),
+                    help="Локальный JSON с наблюдениями LLDP, FDB или инвентарными связями")
     pc.add_argument("--backbone", default="auto",
                     choices=["lldp", "fdb", "collapsed-core", "auto"])
     pc.add_argument("--http-fingerprint", action="store_true",

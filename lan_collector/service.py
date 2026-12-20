@@ -76,9 +76,22 @@ def collect_once() -> dict:
 
 
 def main() -> int:
-    interval = max(60, int(os.getenv("COLLECTOR_INTERVAL_SECONDS", "900")))
+    try:
+        interval = int(os.getenv("COLLECTOR_INTERVAL_SECONDS", "900"))
+    except ValueError:
+        print("[collector] COLLECTOR_INTERVAL_SECONDS must be an integer", file=sys.stderr, flush=True)
+        return 2
+    if interval < 0 or (0 < interval < 60):
+        print("[collector] interval must be 0 (disabled) or >= 60 seconds", file=sys.stderr, flush=True)
+        return 2
+
     site = os.getenv("COLLECTOR_SITE", "")
     collector_id = os.getenv("COLLECTOR_ID", os.uname().nodename)
+    if interval == 0:
+        print("[collector] scheduled collection disabled (interval=0)", flush=True)
+        while True:
+            time.sleep(3600)
+
     while True:
         try:
             payload = collect_once()
