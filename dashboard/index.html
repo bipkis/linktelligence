@@ -762,6 +762,53 @@ function aptCoverage(policy){
  if(!total)return policy.truncated?"Неполные данные APT":"";
  return "APT · "+checked+" из "+total+" пакетов"+(policy.truncated||checked<total?" (неполные данные)":"");
 }
+function trafficValue(value){
+ if(!Number.isFinite(value)||value<0)return "—";
+ if(value>0&&value<0.001)return "&lt;0,001";
+ return value.toLocaleString("ru-RU",{maximumFractionDigits:3});
+}
+function directionCell(value,speed){
+ if(!Number.isFinite(value)||value<0)return "—";
+ if(!(speed>0))return trafficValue(value);
+ const pct=100*value/speed;
+ return trafficValue(value)+'<br><meter min="0" max="100" value="'+Math.min(100,pct)+
+  '" style="width:76px;accent-color:#38bdf8"></meter> <small>'+trafficValue(pct)+'%</small>';
+}
+function trafficTable(rows){
+ return '<div class="tablewrap"><table style="min-width:640px"><thead><tr>'+
+  '<th>Интерфейс</th><th>Соединение</th><th>Максимум</th><th>Приём RX</th><th>Передача TX</th></tr></thead><tbody>'+
+  rows.map(r=>'<tr><td><strong>'+esc(r.name)+'</strong><br><small>'+
+   (r.kind==="wifi"?"Wi-Fi · ":"")+(r.state==="up"?"Подключён":r.state==="down"?"Нет связи":"Статус неизвестен")+
+   (r.sample_seconds?' · '+trafficValue(r.sample_seconds)+' с':"")+'</small></td><td>'+
+   trafficValue(r.speed_mbps)+(r.speed_mbps?'<br><small>'+esc(r.speed_source)+'</small>':"")+
+   '</td><td>'+trafficValue(r.max_supported_mbps)+'</td><td>'+directionCell(r.rx_mbps,r.speed_mbps)+
+   '</td><td>'+directionCell(r.tx_mbps,r.speed_mbps)+'</td></tr>').join("")+'</tbody></table></div>';
+}
+function trafficPanel(asset){
+ const sample=asset.metadata?.network_sample;
+ if(!sample?.interfaces?.length)return "";
+ const main=sample.interfaces.filter(r=>r.kind!=="virtual");
+ const virtual=sample.interfaces.filter(r=>r.kind==="virtual");
+ return '<form method="dialog" style="float:right"><button>Закрыть</button></form>'+
+  '<h2 id="trafficTitle">Интерфейсы · '+esc(asset.hostname||asset.asset_key)+'</h2>'+
+  '<p>Замер от '+fmtDate(sample.observed_at)+' · Мбит/с</p>'+
+  (asset.remediation_readiness?.agent_freshness==="stale"?'<p class="warn">Отчёт агента устарел.</p>':"")+
+  (main.length?trafficTable(main):"")+
+  (virtual.length?'<details><summary style="cursor:pointer;margin:14px 0">Виртуальные интерфейсы ('+virtual.length+')</summary>'+
+   trafficTable(virtual)+'</details>':"")+
+  '<p class="muted">Средние скорости за интервал замера. Проценты рассчитаны отдельно для приёма и передачи от скорости соединения. Прочерк означает отсутствие данных.</p>';
+}
+function openTraffic(button){
+ const asset=remediationAssets.get(button.dataset.key);
+ if(!asset)return;
+ const dialog=document.createElement("dialog");
+ dialog.setAttribute("aria-labelledby","trafficTitle");
+ dialog.style.cssText="width:min(880px,94vw);max-height:85vh;background:#101b2c;color:#e5efff;border:1px solid #405571;border-radius:12px;padding:20px;overflow:auto;overflow-wrap:anywhere";
+ dialog.innerHTML=trafficPanel(asset);
+ dialog.addEventListener("close",()=>{dialog.remove();button.focus();},{once:true});
+ document.body.append(dialog);
+ dialog.showModal();
+}
 function agentDetails(asset){
  const r=asset.remediation_readiness||{}, p=asset.metadata?.apt_policy||{};
  const age={fresh:"Актуальный отчёт",stale:"Отчёт устарел",future:"Дата в будущем"};
@@ -772,7 +819,9 @@ function agentDetails(asset){
   "Executor · "+(registration[r.registration]||"Статус неизвестен"),
   r.executor_last_seen?"Контакт · "+fmtDate(r.executor_last_seen):""];
  return '<span class="pill '+(r.agent_freshness==="fresh"?"ok":"warn")+'">'+label+'</span>'+
-  rows.filter(Boolean).map(row=>'<br><small>'+row+'</small>').join("")+executorDetails(asset);
+  rows.filter(Boolean).map(row=>'<br><small>'+row+'</small>').join("")+executorDetails(asset)+
+  (asset.metadata?.network_sample?.interfaces?.length?
+   '<br><button data-key="'+esc(asset.asset_key)+'" onclick="openTraffic(this)">Интерфейсы и трафик</button>':"");
 }
 function simulationBlockers(asset,plan){
  const r=asset?.remediation_readiness, p=asset?.metadata?.apt_policy||{};

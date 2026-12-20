@@ -427,6 +427,13 @@ def build_report(
         architecture=architecture,
     )
     ip_addresses, mac_addresses = _network_identity()
+    network_sample = None
+    if Path(scan_root).resolve() == Path(host_root).resolve():
+        try:
+            from .interface_traffic import sample_interfaces
+            network_sample = sample_interfaces()
+        except (ImportError, OSError) as exc:
+            print(f"Interface telemetry unavailable: {exc}", file=sys.stderr)
     host_name = hostname or socket.gethostname()
     if host_root != "/" and not hostname:
         try:
@@ -445,6 +452,7 @@ def build_report(
         "architecture": architecture,
         "package_manager": package_manager,
         "apt_policy": apt_policy,
+        **({"network_sample": network_sample} if network_sample else {}),
         "agent_version": __version__,
         "grype_version": grype_version[:128],
         "scan_root": str(Path(scan_root).resolve())[:1024],

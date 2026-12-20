@@ -1455,6 +1455,7 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 "os_codename": report.get("os_codename", ""),
                 "package_manager": report.get("package_manager", ""),
                 "apt_policy": report.get("apt_policy") or {},
+                "network_sample": report.get("network_sample"),
             },
         )
         for finding in report.get("findings", []):
