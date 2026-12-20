@@ -219,3 +219,59 @@ test("visible assets poll faster during a refresh and invalidate the old draft o
   assert.match(elements.remediationPlans.innerHTML,/Данные APT изменились/);
   assert.equal(timer.delay,30000);
 });
+
+test("every navigation link selects exactly one page, unknown routes open overview", () => {
+  const {context} = dashboard(false);
+  const pages = Array.from(html.matchAll(/data-page="([^"]+)"/g), m => ({dataset:{page:m[1]}}));
+  const links = Array.from(html.match(/<nav[^>]*>([\s\S]*?)<\/nav>/)[1].matchAll(/href="(#[^"]+)"/g), m => ({
+    hash:m[1], setAttribute(){this.current=true;}, removeAttribute(){this.current=false;}
+  }));
+  assert.equal(pages.length, 8);
+  assert.deepEqual(links.map(a => a.hash).sort(), pages.map(p => "#" + p.dataset.page).sort());
+  context.document.querySelectorAll = selector => selector === "[data-page]" ? pages : links;
+  context.window.scrollTo = () => {};
+  for (const hash of [...links.map(a => a.hash), "#unknown"]) {
+    context.location = {hash};
+    context.routePage();
+    const expected = hash === "#unknown" ? "#overview" : hash;
+    assert.deepEqual(pages.filter(p => !p.hidden).map(p => "#" + p.dataset.page), [expected]);
+    assert.deepEqual(links.filter(a => a.current).map(a => a.hash), [expected]);
+  }
+});
+
+test("plan search displays only one plan and a missing link never opens a different plan", () => {
+  const {context, elements} = dashboard(false);
+  const plans = ["alpha","beta"].map(name => ({
+    plan_id:name, asset:{hostname:name}, items:[{package:"pkg-"+name, vulnerabilities:[{vulnerability_id:"DEMO-"+name}]}]
+  }));
+  context.renderRemediationPlans(plans);
+  assert.match(elements.remediationPlans.innerHTML, /<details class="package">/);
+  assert.doesNotMatch(elements.remediationPlans.innerHTML, /pkg-beta/);
+  elements.planFilter.value = "demo-beta";
+  elements.planFilter.input();
+  assert.match(elements.remediationPlans.innerHTML, /pkg-beta/);
+  assert.doesNotMatch(elements.remediationPlans.innerHTML, /pkg-alpha/);
+  context.location = {hash:"#plans/missing"};
+  context.document.querySelectorAll = () => [{dataset:{page:"plans"},removeAttribute(){}}];
+  context.window.scrollTo = () => {};
+  context.routePage();
+  assert.match(elements.remediationPlans.innerHTML, /Этого плана нет/);
+});
+
+test("simulation shows dependencies before approval and hides approval after expiry", async () => {
+  for (const year of [2000,2099]) {
+    const {context,elements} = dashboard(false);
+    context.fetch = async (_, options) => {
+      assert.notEqual(options.method, "POST");
+      return {ok:true,text:async () => JSON.stringify({
+        status:"passed", expires_at:year+"-01-01T00:00:00Z", simulation_id:"s1",
+        result:{transaction:[{package:"dependency",current_version:"1",target_version:"2",action:"upgrade"}]}
+      })};
+    };
+    await context.loadPlanSimulation("p");
+    const markup = elements["simulation-p"].innerHTML;
+    assert.match(markup, /dependency.*1 → 2/);
+    assert.match(markup, /<details class="technical">/);
+    assert.equal(markup.includes("Согласовать симуляцию"), year === 2099);
+  }
+});
