@@ -147,6 +147,8 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
     elif quality["load_estimate"]:
         summary = "Предварительная оценка. Связи или метрики требуют проверки. " + summary
     topology = {"nodes": nodes, "edges": edges}
+    if payload.collector_interfaces:
+        topology["collector_interfaces"] = [row.model_dump() for row in payload.collector_interfaces]
     snapshot_id = save_topology(
         topology=topology,
         assets=assets,
@@ -638,4 +640,3 @@ def remediation_execution_job_reconcile(
         return {"job": job, "execution_enabled": _execution_install_enabled()}
     except ExecutionJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-

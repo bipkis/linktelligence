@@ -1551,6 +1551,7 @@ def latest_topology() -> dict[str, Any] | None:
             "snapshot_id": row["snapshot_id"],
             "created_at": row["created_at"],
             "source": row["source"],
+            "collector_id": row["collector_id"],
             "site": row["site"],
             "nodes_count": row["nodes_count"],
             "edges_count": row["edges_count"],
