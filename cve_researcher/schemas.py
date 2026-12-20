@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 MAX_AGENT_FINDINGS = 50_000
 
@@ -48,7 +48,35 @@ class AptPolicy(StrictModel):
     truncated: bool = False
 
 
+class InterfaceReading(StrictModel):
+    name: str = Field(pattern=r"^[a-zA-Z0-9_.][a-zA-Z0-9_.:-]{0,14}$")
+    kind: Literal["adapter", "virtual", "wifi"]
+    state: Literal["up", "down", "unknown"]
+    speed_source: Literal["ethtool", "sysfs", "unknown"]
+    speed_mbps: int | None = Field(default=None, strict=True, gt=0, le=10_000_000)
+    max_supported_mbps: int | None = Field(default=None, strict=True, gt=0, le=10_000_000)
+    sample_seconds: float | None = Field(default=None, strict=True, ge=0.1, le=30)
+    rx_mbps: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
+    tx_mbps: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def check_sample(self):
+        if (self.speed_mbps is None) != (self.speed_source == "unknown"):
+            raise ValueError("Speed and source must agree")
+        if self.state != "up" and (self.speed_mbps or self.sample_seconds):
+            raise ValueError("Live data requires an active link")
+        if self.sample_seconds is None and (self.rx_mbps is not None or self.tx_mbps is not None):
+            raise ValueError("Traffic requires a sampling interval")
+        return self
+
+
+class NetworkSample(StrictModel):
+    observed_at: AwareDatetime
+    interfaces: list[InterfaceReading] = Field(min_length=1, max_length=128)
+
+
 class AgentReport(StrictModel):
+    network_sample: NetworkSample | None = None
     hostname: str = Field(min_length=1, max_length=255)
     machine_id: str = Field(default="", max_length=128)
     ip_addresses: list[str] = Field(default_factory=list, max_length=32)

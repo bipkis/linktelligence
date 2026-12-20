@@ -1455,6 +1455,7 @@ def record_agent_report(report_id: str, report: dict[str, Any]) -> str:
                 "os_codename": report.get("os_codename", ""),
                 "package_manager": report.get("package_manager", ""),
                 "apt_policy": report.get("apt_policy") or {},
+                "network_sample": report.get("network_sample"),
             },
         )
         for finding in report.get("findings", []):
@@ -1551,6 +1552,7 @@ def latest_topology() -> dict[str, Any] | None:
             "snapshot_id": row["snapshot_id"],
             "created_at": row["created_at"],
             "source": row["source"],
+            "collector_id": row["collector_id"],
             "site": row["site"],
             "nodes_count": row["nodes_count"],
             "edges_count": row["edges_count"],

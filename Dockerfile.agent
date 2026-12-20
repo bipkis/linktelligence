@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     GRYPE_DB_CACHE_DIR=/var/cache/grype
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl iproute2 \
+    ca-certificates curl iproute2 ethtool \
     && rm -rf /var/lib/apt/lists/*
 
 RUN case "$TARGETARCH" in \
@@ -22,6 +22,7 @@ RUN case "$TARGETARCH" in \
 
 WORKDIR /app
 COPY cve_researcher /app/cve_researcher
+COPY lan_collector/interface_capacity.py /app/lan_collector/interface_capacity.py
 ENV PYTHONPATH=/app
 RUN mkdir -p /var/cache/grype
 CMD ["python", "-m", "cve_researcher.agent", "--root", "/host", "--host-root", "/host"]
