@@ -67,7 +67,15 @@ class CollectorInterface(BaseModel):
         return self
 
 
+class RiskContext(BaseModel):
+    """Reported concerns. Null means the control has not been reviewed."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    protection: bool | None = None
+    segmentation: bool | None = None
+
+
 class PlatformTopologyRequest(BaseModel):
+    risk_context: RiskContext | None = None
     model_config = ConfigDict(extra="forbid")
     nodes: list[dict] = Field(min_length=1, max_length=100)
     edges: list[PlatformEdge] = Field(default_factory=list, max_length=500)

@@ -52,3 +52,16 @@ test("snapshot shows telemetry scope, escapes names and clears old readings",()=
  assert.equal(panel.hidden,true);
  assert.equal(panel.innerHTML,"");
 });
+
+test("risk v2 separates zero, unknown, old snapshots and rule disagreement",()=>{
+ assert.match(ctx.riskPanel(null),/не сохранена/);
+ assert.equal(ctx.riskLabel(0),"Низкий · 0");
+ assert.equal(ctx.riskLabel(null),"Недостаточно данных");
+ const partial={categories:{load:{reason:"measurements"},spof:{reason:"inferred"}}};
+ assert.match(ctx.riskPanel(partial),/измерения скорости/);
+ assert.match(ctx.riskPanel(partial),/расчётные связи/);
+ const result=ctx.riskPanel({...partial,status:"evaluated",predicted_class:3,rule_class:2,version:"<tag>"});
+ assert.match(result,/Критический · 3/);
+ assert.match(result,/проверка расхождения/);
+ assert.doesNotMatch(result,/<tag>/);
+});

@@ -43,6 +43,9 @@ def history(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, l
         total = conn.execute("SELECT count(*) FROM topology_snapshots" + where, args).fetchone()[0]
         rows = conn.execute("""
             SELECT snapshot_id,created_at,site,collector_id,source,nodes_count,edges_count,
+                   json_extract(diagnostics_json,'$.risk_v2.version') AS risk_version,
+                   json_extract(diagnostics_json,'$.risk_v2.predicted_class') AS risk_class,
+                   json_extract(diagnostics_json,'$.risk_v2.demo') AS risk_demo,
                    json_extract(model_json,'$.score') AS score,
                    json_extract(diagnostics_json,'$.input_quality.load_estimate') AS provisional,
                    json_extract(diagnostics_json,'$.demo') AS demo
@@ -110,6 +113,9 @@ def compare(before: str, after: str, by_id: bool = False):
     return {"before": before, "after": after, "by_id": by_id,
             "nodes": _changes(an, bn), "edges": _changes(ae, be),
             "excluded": [skipped_a, skipped_b], "same_model": same,
+            "risk_versions": [
+                {k: (s["diagnostics"].get("risk_v2") or {}).get(k)
+                 for k in ("version", "model_sha256", "predicted_class")} for s in (a, b)],
             "scores": [s["model"].get("score") if s["edges_count"] else None for s in (a, b)],
             "provisional": any(s["diagnostics"].get("input_quality", {}).get("load_estimate", True)
                                for s in (a, b))}

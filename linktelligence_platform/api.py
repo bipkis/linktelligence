@@ -23,6 +23,7 @@ from .api_models import (
     ExecutionReconciliationRequest,
     ExecutorSimulationResultRequest,
     PlatformTopologyRequest,
+    RiskContext,
     RemediationApprovalRequest,
     RemediationPlanRequest,
     RemediationSimulationRequest,
@@ -77,6 +78,17 @@ from .remediation_jobs import (
 router = APIRouter(prefix="/api/v1/platform", tags=["Unified Platform"])
 router.include_router(history_router)
 router.include_router(telemetry_router)
+
+
+@router.post("/topology/risk-example", dependencies=[Depends(require_admin)])
+def risk_example(review: RiskContext, busy: bool = False) -> dict[str, Any]:
+    """Synthetic ring with one access device. Never save demo data or touch telemetry."""
+    from .risk import assess_risk
+    nodes = [{"id": i, "type": "host" if i == 4 else "switch"} for i in range(5)]
+    edges = [dict(source=i, target=j, bandwidth=1000, throughput=950 if busy and i == 0 else 200,
+                  evidence=dict(link="inventory", bandwidth="measured", throughput="measured"))
+             for i, j in [(0, 1), (1, 2), (2, 3), (3, 0), (3, 4)]]
+    return assess_risk(nodes, edges, assess_topology(nodes, edges), review, demo=True)
 
 
 @router.post("/topology", dependencies=[Depends(require_collector)])
@@ -154,11 +166,18 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
     diagnostics["demo"] = bool(
         sample and nodes == sample["nodes"] and [e.model_dump() for e in request.edges] == sample["edges"]
     )
+    from .risk import assess_risk
+    diagnostics["risk_v2"] = assess_risk(
+        nodes, edges, quality, payload.risk_context,
+        diagnostics["demo"] or payload.source.lower() in {"demo", "synthetic", "simulate", "test"},
+    )
     if not edges:
         summary = "Нет данных о связях. Нельзя оценить связность и перегрузку сети."
     elif quality["load_estimate"]:
         summary = "Предварительная оценка. Связи или метрики требуют проверки. " + summary
     topology = {"nodes": nodes, "edges": edges}
+    if payload.risk_context is not None:
+        topology["risk_context"] = payload.risk_context.model_dump()
     if payload.collector_interfaces:
         topology["collector_interfaces"] = [row.model_dump() for row in payload.collector_interfaces]
     snapshot_id = save_topology(

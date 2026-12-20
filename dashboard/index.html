@@ -167,7 +167,7 @@ details[open]>summary{margin-bottom:8px}
  <div class="panel"><div class="kpi-label">Активы</div><div class="kpi" id="assetsTotal">—</div><small id="assetsHint">Обнаруженные устройства</small></div>
  <div class="panel"><div class="kpi-label">Уязвимости</div><div class="kpi" id="findingsTotal">—</div><small>По результатам последних проверок</small></div>
  <div class="panel"><div class="kpi-label">Устройства с отчётами</div><div class="kpi" id="agentsTotal">—</div><small>Получен хотя бы один отчёт агента</small></div>
- <div class="panel"><div class="kpi-label">Оценка топологии нейросетью</div><div class="kpi" id="gnnScore">—</div><small id="topologyMeta">Ожидание данных о сети</small></div></section><section class="two">
+ <div class="panel"><div class="kpi-label">Оценка топологии нейросетью · v1</div><div class="kpi" id="gnnScore">—</div><small id="topologyMeta">Ожидание данных о сети</small></div></section><section class="two">
  <div class="panel">
   <h2>Результаты проверок по уровню критичности</h2>
   <div class="severity">
@@ -183,12 +183,14 @@ details[open]>summary{margin-bottom:8px}
  <div class="panel">
   <h2>Анализ последней версии топологии</h2>
   <div id="topologyWarnings" aria-live="polite"></div>
+  <div id="riskOverview"></div>
+  <details id="legacyAnalysis"><summary>Базовая модель v1 и проверка по правилам</summary>
   <div id="modelComparison"></div>
   <div id="topologySummary" class="muted">Результатов анализа пока нет.</div>
   <h3 style="margin-top:12px">Проверка по правилам</h3>
   <div id="topologyIssues"></div>
   <small>Нейросеть обучена на синтетических графах. Балл отражает оценку структуры сети и нагрузки на каналы. Для оценки защищённости сети требуется отдельная проверка.</small><br>
-  <small id="topologyTimestamp"></small>
+  </details><small id="topologyTimestamp"></small>
  </div></section>
 </div>
 <div class="page" data-page="topology" hidden>
@@ -205,7 +207,16 @@ details[open]>summary{margin-bottom:8px}
   <div class="tablewrap"><table><thead><tr><th>Узлы</th><th>Источник</th><th>Скорость</th><th>Нагрузка</th><th>Наблюдение</th></tr></thead>
   <tbody id="linkRows"></tbody></table></div>
  </details></section><section class="panel" style="margin-bottom:14px">
+ <details style="margin:16px 0"><summary>Проверить модель риска v2 на примере</summary>
+ <p>Четыре коммутатора соединены в кольцо. К одному подключено конечное устройство. Пример не сохраняется в архиве.</p>
+ <div class="scan" onchange="document.getElementById('riskExample').textContent=''">
+ <label>Недостатки защиты<select id="riskProtection"><option value="0">Нет</option><option value="1">Есть</option><option value="">Не проверено</option></select></label>
+ <label>Недостатки сегментации<select id="riskSegmentation"><option value="0">Нет</option><option value="1">Есть</option><option value="">Не проверено</option></select></label>
+ <label><input type="checkbox" id="riskBusy"> Загрузка 95 % вместо 20 %</label>
+ <button class="primary" id="tryRisk" onclick="tryRisk()">Рассчитать риск</button></div>
+ <div id="riskExample" aria-live="polite"></div></details>
  <details><summary>Загрузить топологию из JSON</summary>
+ <p class="muted">Для оценки риска можно добавить <code>risk_context</code> с полями <code>protection</code> и <code>segmentation</code>. Укажите true при наличии замечаний, false после проверки без замечаний или null, если данных нет.</p>
  <textarea id="topologyJson" spellcheck="false" style="width:100%;min-height:145px;background:#0b1424;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;font:12px/1.45 ui-monospace,monospace" placeholder='{"nodes":[{"id":1,"type":"router"},{"id":2,"type":"host"}],"edges":[{"source":1,"target":2,"bandwidth":1000,"throughput":500}]}'></textarea>
  <div class="scan" style="margin-top:8px"><input id="topologyFile" type="file" accept=".json,application/json" style="flex:1"><button onclick="loadTopologySample()">Пример топологии</button><button class="primary" onclick="submitTopology()">Проанализировать и сохранить</button></div>
  <div class="muted" id="topologyUploadStatus">Укажите узлы в массиве nodes и связи в edges. В массиве assets можно указать IP-адреса и MAC-адреса устройств.</div></details></section>
@@ -218,7 +229,7 @@ details[open]>summary{margin-bottom:8px}
   <button onclick="loadHistory(0)">Показать архив</button>
  </div>
  <div class="tablewrap"><table>
-  <thead><tr><th>Дата сохранения</th><th>Площадка · источник · сборщик</th><th>Узлы / связи</th><th>Нейросеть</th><th>Сравнение</th></tr></thead>
+  <thead><tr><th>Дата сохранения</th><th>Площадка · источник · сборщик</th><th>Узлы / связи</th><th>Балл v1</th><th>Риск v2</th><th>Сравнение</th></tr></thead>
   <tbody id="historyRows"></tbody>
  </table></div>
  <div class="pager"><span class="muted" id="historyPage"></span><div>
@@ -235,14 +246,14 @@ details[open]>summary{margin-bottom:8px}
  <div id="historyDiff" aria-live="polite"></div>
  <div id="archive" hidden>
   <h3 id="archiveTitle" style="margin-top:20px"></h3>
-  <p id="archiveSummary" class="muted"></p>
+  <div id="archiveRisk"></div><p id="archiveSummary" class="muted"></p>
   <div class="two">
    <div><svg id="archiveGraph" viewBox="0 0 960 420" style="width:100%" role="img" aria-label="Архивная схема"></svg>
     <div id="archiveMetrics" hidden></div>
     <div id="archiveInterfaces"></div>
     <div id="archiveIssues"></div></div>
    <div>
-    <h3>Сравнение прогнозов нейросети с оценками экспертов</h3>
+    <h3>Сравнение модели v1 с оценками экспертов</h3>
     <p class="muted" id="sampleScope"></p>
     <div id="metrics"></div>
     <form id="reviewForm" hidden>
@@ -250,7 +261,7 @@ details[open]>summary{margin-bottom:8px}
      <small>Заполните только проверенные показатели. Пустое поле исключает показатель из расчёта.</small>
      <div class="filters" style="grid-template-columns:repeat(2,minmax(0,1fr))">
       <label>Перегрузка<select id="truthLoad"><option value="">Не проверено</option><option value="1">Есть</option><option value="0">Нет</option></select></label>
-      <label>Количество категорий риска<select id="truthRisk"><option value="">Не проверено</option><option>0</option><option>1</option><option>2</option></select></label>
+      <label>Количество категорий по правилам v1<select id="truthRisk"><option value="">Не проверено</option><option>0</option><option>1</option><option>2</option></select></label>
       <label>Эталонный балл от 0 до 1<input id="truthScore" type="number" min="0" max="1" step="any"></label>
       <label>Эксперт<input id="reviewer" required maxlength="100"></label>
      </div>
@@ -456,11 +467,59 @@ async function refreshAll(){
  await Promise.all([loadFindings(),loadExecutionHistory(),loadHistory()]);
  status("Обновлено: "+fmtDate(overview.generated_at),"success");
 }
+const riskLevels=["Низкий","Умеренный","Высокий","Критический"];
+const riskNames={protection:"Сетевая защита",segmentation:"Сегментация",spof:"Единая точка отказа",redundancy:"Недостаток резервных связей",load:"Нагрузка от 90 %"};
+const riskReasons={
+ review:"Не указана оценка специалиста.", disconnected:"Нужен связный граф с подтверждёнными соединениями.",
+ stale:"На момент анализа часть наблюдений была старше часа.",
+ inferred:"Есть расчётные связи. Для оценки нужны данные LLDP или инвентаризации по каждому соединению.",
+ backbone:"Не подтверждена связная сеть транзитных устройств.",
+ size:"Область обучения модели — от 5 до 100 устройств, из них от 4 до 24 транзитных.",
+ measurements:"Нужны свежие измерения скорости и трафика всех каналов."
+};
+function riskLabel(value){
+ return Number.isInteger(value)&&riskLevels[value]?riskLevels[value]+" · "+value:"Недостаточно данных";
+}
+function riskPanel(r){
+ if(!r)return '<p class="muted">Для этой версии топологии оценка риска v2 не сохранена.</p>';
+ const reasons=new Set();
+ const ready=r.status==="evaluated";
+ const color=ready?["ok","warn","bad","bad"][r.predicted_class]:"muted";
+ const answer=v=>v===true?"Есть риск":v===false?"Нет признака":"Нет данных";
+ const rows=Object.entries(riskNames).map(([key,title])=>{
+  const c=r.categories[key]||{};
+  if(riskReasons[c.reason])reasons.add(riskReasons[c.reason]);
+  const conflict=c.rule!=null&&c.present!==c.rule;
+  return '<tr><td>'+title+'</td><td class="'+(c.present?"warn":"")+'">'+answer(c.present)+'</td><td>'+
+    (c.source==="declared"?"Из отчёта":c.probability==null?"—":"GAT"+(conflict?" · правило даёт другой результат":""))+'</td></tr>';
+ }).join("");
+ return '<h3>Уровень риска '+(r.demo?"· Учебный пример ":"")+'<span class="'+color+'">'+riskLabel(r.predicted_class)+'</span></h3>'+
+  (ready?'<p>По правилам — '+riskLabel(r.rule_class)+(r.rule_class!==r.predicted_class?' · Требуется проверка расхождения':'')+'</p>':'')+
+  '<div class="tablewrap"><table><thead><tr><th>Категория</th><th>Результат</th><th>Источник</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
+  [...reasons].map(t=>'<p class="muted">'+t+'</p>').join("")+
+  '<details><summary>Как читать оценку</summary><p>Классы от 0 до 3 отражают сочетание факторов. Защиту и сегментацию указывает автор данных. Модель анализирует резервирование транзитной сети и пиковую загрузку каналов. Обучение проводилось на синтетических графах.</p><small>'+esc(r.version)+' · '+esc(r.model_sha256?.slice(0,12))+'</small></details>';
+}
+async function tryRisk(){
+ const output=$("riskExample");
+ const read=id=>$(id).value===""?null:$(id).value==="1";
+ $("tryRisk").disabled=true;
+ output.textContent="Выполняется расчёт…";
+ try{
+  const result=await api(topologyApi+"/risk-example?busy="+$("riskBusy").checked,{
+   method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({protection:read("riskProtection"),segmentation:read("riskSegmentation")})});
+  output.innerHTML=riskPanel(result);
+ }catch(e){output.textContent=e.message;}
+ finally{$("tryRisk").disabled=false;}
+}
+
 function renderOverview(d){
  $("assetsTotal").textContent=d.assets_total??0;
  $("findingsTotal").textContent=d.findings_by_type?.vulnerability??(d.findings_by_type?0:"—");
  $("agentsTotal").textContent=d.agents_reporting??0;
  const t=d.latest_topology;
+ $("riskOverview").innerHTML=t?riskPanel(t.diagnostics?.risk_v2):"";
+ $("legacyAnalysis").open=!!t&&!t.diagnostics?.risk_v2;
  renderEvidence(t);
  nodeMetrics(t,"nodeMetrics");
  renderInterfaces(t,"collectorInterfaces");
@@ -691,9 +750,9 @@ async function loadHistory(offset=0){
   historyOffset=result.offset;
   historyItems=result.items;
   $("historyRows").innerHTML=historyItems.map((s,i)=>'<tr><td><button data-open="'+i+'">'+esc(snapshotLabel(s))+'</button></td>'+
-    '<td>'+esc(scopeLabel(s))+(s.demo?' · Демо':'')+'</td><td>'+s.nodes_count+' / '+s.edges_count+'</td>'+
+    '<td>'+esc(scopeLabel(s))+((s.demo||s.risk_demo)?' · Демо':'')+'</td><td>'+s.nodes_count+' / '+s.edges_count+'</td>'+
     '<td>'+(s.edges_count&&s.score!=null?Number(s.score).toFixed(3)+(s.provisional===0?'':' · предварительно'):'—')+'</td>'+
-    '<td><button data-side="A" data-index="'+i+'">A</button> <button data-side="B" data-index="'+i+'">B</button></td></tr>').join("");
+    '<td>'+(s.risk_version?riskLabel(s.risk_class):'—')+'</td><td><button data-side="A" data-index="'+i+'">A</button> <button data-side="B" data-index="'+i+'">B</button></td></tr>').join("");
   $("historyPage").textContent=result.total?(historyOffset+1)+"–"+(historyOffset+historyItems.length)+" из "+result.total:"Архив топологий пуст";
   $("historyPrev").disabled=!historyOffset;
   $("historyNext").disabled=historyOffset+historyItems.length>=result.total;
@@ -726,9 +785,15 @@ function renderDiff(d){
  if(d.by_id)messages.push("Сопоставление по номерам узлов. Перенумерация может исказить результат.");
  if(d.excluded.some(x=>x.nodes))messages.push("Сопоставление неполное. Исключено узлов / связей в A и B — "+d.excluded.map(x=>x.nodes+" / "+x.edges).join(" и ")+".");
  if(!d.same_model)messages.push("Версии модели различаются или неизвестны. Баллы напрямую несопоставимы.");
+ if(d.risk_versions?.length===2){
+  const [a,b]=d.risk_versions;
+  if(a.model_sha256&&a.model_sha256===b.model_sha256&&a.version===b.version){
+   messages.push("Риск v2 · "+riskLabel(a.predicted_class)+" → "+riskLabel(b.predicted_class));
+  }else if(a.version||b.version)messages.push("Оценки риска v2 получены разными моделями или отсутствуют.");
+ }
  if(d.provisional)messages.push("Входные данные требуют проверки. Различия между версиями могут быть связаны с неполнотой данных.");
  const table=rows.length?'<div class="tablewrap"><table><thead><tr><th>Событие</th><th>Объект</th><th>A</th><th>B</th></tr></thead><tbody>'+rows.join("")+'</tbody></table></div>':"<p>Среди сопоставленных данных изменений нет.</p>";
- return '<p>Оценка нейросети · '+d.scores.map(x=>x==null?"—":Number(x).toFixed(3)).join(" → ")+'</p>'+
+ return '<p>Оценка нейросети v1 · '+d.scores.map(x=>x==null?"—":Number(x).toFixed(3)).join(" → ")+'</p>'+
   messages.map(m=>'<p class="warn">'+esc(m)+'</p>').join("")+table;
 }
 async function compareHistory(){
@@ -742,7 +807,7 @@ async function compareHistory(){
 function renderMetrics(m){
  const percent=v=>(v*100).toFixed(1)+"%";
  const metrics=[["Точность прогноза перегрузки",m.load_accuracy,m.load_n,percent],
-  ["Точность определения класса риска",m.security_accuracy,m.security_n,percent],
+  ["Точность определения числа категорий v1",m.security_accuracy,m.security_n,percent],
   ["Средняя абсолютная ошибка оценки (MAE)",m.score_mae,m.score_n,v=>v.toFixed(3)]];
  return '<p>Проверено версий топологии — '+m.reviewed+' · С предварительной оценкой — '+m.provisional_count+'</p><table><thead><tr><th>Метрика</th><th>Значение</th><th>Число версий</th></tr></thead><tbody>'+
   metrics.map(([label,value,n,format])=>"<tr><td>"+label+"</td><td>"+(n?format(value):"—")+"</td><td>"+n+"</td></tr>").join("")+"</tbody></table>";
@@ -757,12 +822,13 @@ async function openArchive(id, saved=false){
   if(seq!==archiveRequest)return;
   archived=s;
   $("archiveTitle").textContent="Архив топологий · "+snapshotLabel(s)+" · "+scopeLabel(s);
+  $("archiveRisk").innerHTML=riskPanel(s.diagnostics?.risk_v2);
   const model=s.model;
   $("archiveSummary").textContent=!s.edges_count?"Нет связей для анализа":
    model?.security&&model?.bottleneck?[
     s.diagnostics.input_quality?.load_estimate===false?"Оценка нейросети":"Предварительная оценка нейросети",
     "Балл "+model.score,"Перегрузка "+(model.bottleneck.predicted?"предсказана":"не предсказана"),
-    "Категорий риска по модели — "+model.security.predicted_class+" из 2"
+    "Категорий по модели v1 — "+model.security.predicted_class+" из 2"
    ].join(" · "):diagnosticText(s.summary);
   nodeMetrics(s,"archiveMetrics");
   renderInterfaces(s,"archiveInterfaces");
@@ -1531,7 +1597,7 @@ async function submitTopology(){
  if(!payload||!Array.isArray(payload.nodes)||!Array.isArray(payload.edges)){$("topologyUploadStatus").textContent="Ожидается объект с массивами nodes и edges.";return;}
  $("topologyUploadStatus").textContent="Нейросеть анализирует топологию. Результат появится в архиве топологий.";
  try{
-  const result=await api("/api/v1/platform/topology",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nodes:payload.nodes,edges:payload.edges,assets:payload.assets||[],site:payload.site||"",collector_id:payload.collector_id||"",source:payload.source_file||["demo","simulate","synthetic","test"].includes(payload.source)?"demo":"dashboard"})});
+  const result=await api("/api/v1/platform/topology",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({nodes:payload.nodes,edges:payload.edges,risk_context:payload.risk_context,assets:payload.assets||[],site:payload.site||"",collector_id:payload.collector_id||"",source:payload.source_file||["demo","simulate","synthetic","test"].includes(payload.source)?"demo":"dashboard"})});
   $("topologyUploadStatus").textContent="Версия сохранена в архиве топологий. Идентификатор: "+result.snapshot_id+" · Сопоставлено активов: "+result.assets_linked;
   await refreshAll();
  }catch(e){$("topologyUploadStatus").textContent="Ошибка: "+e.message;}
