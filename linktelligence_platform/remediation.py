@@ -281,7 +281,7 @@ def _verify_apt_package_identity(
         return (
             False,
             "package_not_checked",
-            "This package was not included in the bounded APT sample; no APT candidate is trusted.",
+            "The host report contains no APT data for this package. This does not establish whether the vendor has released a fix.",
         )
 
     grype_installed = str(row["installed_version"] or "").strip()

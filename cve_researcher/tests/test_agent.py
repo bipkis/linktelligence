@@ -269,3 +269,42 @@ def test_apt_policy_reads_host_installed_package_metadata(monkeypatch, tmp_path)
     ):
         assert option in command
 
+
+
+def test_apt_policy_batches_and_partial_failure(monkeypatch, tmp_path):
+    import subprocess
+    from cve_researcher.agent import _apt_policy_for_packages
+    from cve_researcher.schemas import AptPolicy
+
+    (tmp_path / "var/lib/dpkg").mkdir(parents=True)
+    (tmp_path / "var/lib/dpkg/status").touch()
+    (tmp_path / "var/lib/apt/lists").mkdir(parents=True)
+    monkeypatch.setattr("cve_researcher.agent.shutil.which", lambda _: "/usr/bin/apt-cache")
+    findings = [{"package": f"pkg{i:03}", "package_type": "deb"} for i in range(540)]
+    findings += [findings[0], {"package": "--bad", "package_type": "deb"}]
+    batches = []
+
+    def fake_run(cmd, **kwargs):
+        assert kwargs["env"]["LC_ALL"] == "C"
+        names = cmd[cmd.index("policy") + 1:]
+        batches.append(len(names))
+        if fail and len(batches) == 2:
+            raise subprocess.TimeoutExpired(cmd, 30)
+        rc = int(fail and len(batches) == 3)
+        output = "".join(f"{name}:\n  Installed: 1\n  Candidate: 2\n" for name in names)
+        return subprocess.CompletedProcess(cmd, rc, stdout=output, stderr="")
+
+    monkeypatch.setattr("cve_researcher.agent.subprocess.run", fake_run)
+    for fail in (False, True):
+        batches.clear()
+        report = AptPolicy(**_apt_policy_for_packages(
+            findings, host_root=str(tmp_path), os_id="debian", architecture="amd64"
+        ))
+        assert batches == [128, 128, 128, 128, 28]
+        assert report.requested_package_count == 540
+        assert report.checked_package_count == len(report.packages) == (284 if fail else 540)
+        assert report.truncated is fail
+        assert report.status == ("error" if fail else "checked")
+        assert ("pkg128" in report.packages) is not fail
+        assert ("pkg256" in report.packages) is not fail
+        assert report.packages["pkg539"].candidate_version == "2"

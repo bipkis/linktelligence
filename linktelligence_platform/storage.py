@@ -791,6 +791,41 @@ def _connect() -> sqlite3.Connection:
             (utc_now(),),
         )
 
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=8").fetchone():
+        conn.executescript("""
+            CREATE INDEX IF NOT EXISTS topology_history_order
+                ON topology_snapshots(created_at DESC, snapshot_id DESC);
+            CREATE INDEX IF NOT EXISTS topology_history_scope
+                ON topology_snapshots(site, collector_id, source, created_at DESC);
+            CREATE TABLE IF NOT EXISTS topology_reviews (
+                snapshot_id TEXT NOT NULL REFERENCES topology_snapshots(snapshot_id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                reviewed_at TEXT NOT NULL,
+                reviewer TEXT NOT NULL,
+                note TEXT NOT NULL,
+                bottleneck INTEGER CHECK(bottleneck IN (0, 1)),
+                security_class INTEGER CHECK(security_class BETWEEN 0 AND 2),
+                score REAL CHECK(score BETWEEN 0 AND 1),
+                PRIMARY KEY(snapshot_id, revision)
+            );
+        """)
+        conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (8, ?)", (utc_now(),))
+
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version=9").fetchone():
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS apt_refreshes (
+                executor_id TEXT PRIMARY KEY REFERENCES executor_enrollments(executor_id),
+                refresh_id TEXT UNIQUE NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','superseded')),
+                snapshot TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                error TEXT NOT NULL DEFAULT ''
+            );
+        """)
+        conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (9, ?)", (utc_now(),))
+
     conn.commit()
     return conn
 
@@ -1490,7 +1525,7 @@ def latest_topology() -> dict[str, Any] | None:
     conn = _connect()
     try:
         row = conn.execute(
-            "SELECT * FROM topology_snapshots ORDER BY created_at DESC LIMIT 1"
+            "SELECT * FROM topology_snapshots ORDER BY created_at DESC, snapshot_id DESC LIMIT 1"
         ).fetchone()
         if not row:
             return None

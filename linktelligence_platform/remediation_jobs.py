@@ -19,7 +19,7 @@ from fastapi import Header, HTTPException
 
 from cve_researcher.apt_platform import APT_POLICY, apt_platform
 from . import storage
-from .remediation import _ensure_plan_table, _normalize_architecture
+from .remediation import _ensure_plan_table, _normalize_architecture, _is_deb_finding
 
 
 MOCK_MODE = "mock"
@@ -351,6 +351,205 @@ def require_executor(
     return enrollment
 
 
+def apt_max_age_seconds() -> int:
+    try:
+        max_age = int(os.getenv(
+            "REMEDIATION_APT_MAX_AGE_SECONDS", str(DEFAULT_APT_MAX_AGE_SECONDS)
+        ))
+    except ValueError:
+        raise RemediationJobError(503, "REMEDIATION_APT_MAX_AGE_SECONDS is invalid")
+    return max(60, min(max_age, 7 * 86400))
+
+
+def _executor_status(last_seen, now):
+    stamp = _parse_time(last_seen)
+    if not stamp:
+        return "never_connected"
+    age = (now - stamp).total_seconds()
+    return "online" if age < 60 else "delayed" if age <= 180 else "offline"
+
+
+def _refresh_snapshot(conn, asset_key, machine_id):
+    if not machine_id or _get_machine_id(conn, asset_key) != machine_id:
+        raise RemediationJobError(409, "Executor identity changed")
+    asset = conn.execute("SELECT * FROM assets WHERE asset_key=?", (asset_key,)).fetchone()
+    metadata = _load_json(asset["metadata_json"], {})
+    try:
+        platform = _asset_platform(asset, metadata)
+    except ValueError as exc:
+        raise RemediationJobError(422, str(exc)) from exc
+
+    names = set()
+    for row in conn.execute(
+        "SELECT package, raw_json FROM platform_findings WHERE asset_key=? "
+        "AND source='grype' AND status='open'", (asset_key,),
+    ):
+        raw = _load_json(row["raw_json"], {})
+        name = row["package"]
+        if isinstance(raw, dict) and _is_deb_finding(raw) and len(name) <= 255 and re.fullmatch(r"[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?", name):
+            names.add(name)
+    if not 1 <= len(names) <= 3000:
+        raise RemediationJobError(422, "Для обновления требуется от 1 до 3000 известных пакетов Debian")
+    snapshot = {
+        "platform": platform, "packages": sorted(names),
+        "revision": _digest([asset["last_agent_seen"], metadata.get("apt_policy")]),
+    }
+    return snapshot, metadata
+
+
+def queue_apt_refresh(asset_key: str) -> dict[str, Any]:
+    if _require_executor_mode() != APT_SIMULATION_MODE:
+        raise RemediationJobError(409, "APT refresh requires apt_simulation")
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT executor_id, machine_id FROM executor_enrollments "
+            "WHERE asset_key=? AND status='active'", (asset_key,),
+        ).fetchone()
+        if not row:
+            raise RemediationJobError(409, "Нет активной регистрации Executor")
+        eid = row["executor_id"]
+        now = _now()
+        pending = conn.execute(
+            "SELECT refresh_id, status FROM apt_refreshes WHERE executor_id=? "
+            "AND status IN ('queued','running') AND expires_at>?", (eid, now.isoformat()),
+        ).fetchone()
+        if pending:
+            return dict(pending)
+        snapshot, _ = _refresh_snapshot(conn, asset_key, row["machine_id"])
+        rid = str(uuid.uuid4())
+        # Retain only the latest request per enrollment. Audit events retain history.
+        conn.execute(
+            "INSERT OR REPLACE INTO apt_refreshes "
+            "(executor_id,refresh_id,status,snapshot,created_at,expires_at,updated_at) "
+            "VALUES (?,?,'queued',?,?,?,?)",
+            (eid, rid, _canonical_json(snapshot), now.isoformat(), _add_seconds(now, 600), now.isoformat()),
+        )
+        _audit(conn, aggregate_type="apt_refresh", aggregate_id=rid, asset_key=asset_key,
+               event_type="apt_refresh.queued", actor_type="admin", actor_id=configured_admin_principal(),
+               details={"count": len(snapshot["packages"])})
+        conn.commit()
+        return {"refresh_id": rid, "status": "queued"}
+    finally:
+        conn.close()
+
+
+def finish_apt_refresh(enrollment, refresh_id, payload):
+    if _require_executor_mode() != APT_SIMULATION_MODE:
+        raise RemediationJobError(409, "APT refresh disabled")
+    if payload.machine_id != enrollment["machine_id"]:
+        raise RemediationJobError(403, "Wrong machine")
+    eid, key = enrollment["executor_id"], enrollment["asset_key"]
+    conn = storage._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _assert_enrollment_active(conn, enrollment)
+        now = _now_text()
+        job = conn.execute(
+            "SELECT snapshot FROM apt_refreshes WHERE executor_id=? AND refresh_id=? "
+            "AND status='running' AND expires_at>?", (eid, refresh_id, now),
+        ).fetchone()
+        if not job:
+            raise RemediationJobError(409, "No matching live APT refresh")
+        snapshot = json.loads(job["snapshot"])
+        state = "failed"
+        if not payload.error:
+            if set(payload.packages) != set(snapshot["packages"]):
+                raise RemediationJobError(422, "APT package set differs from request")
+            current, metadata = _refresh_snapshot(conn, key, payload.machine_id)
+            if snapshot != current:
+                state = "superseded"
+            else:
+                packages = {}
+                for name, pair in payload.packages.items():
+                    installed, candidate = pair.installed_version, pair.candidate_version
+                    status = ("not_installed" if not installed else "no_candidate" if not candidate
+                              else "current" if installed == candidate else "candidate_available")
+                    packages[name] = {**pair.model_dump(), "status": status}
+                metadata["apt_policy"] = {
+                    "source": "apt-cache", "status": "checked", "checked_at": now,
+                    "architecture": snapshot["platform"]["architecture"], "packages": packages,
+                    "checked_package_count": len(packages), "requested_package_count": len(packages),
+                    "truncated": False, "refresh_id": refresh_id,
+                }
+                conn.execute("UPDATE assets SET metadata_json=? WHERE asset_key=?",
+                             (_canonical_json(metadata), key))
+                state = "completed"
+        conn.execute("UPDATE apt_refreshes SET status=?,error=?,updated_at=? WHERE refresh_id=?",
+                     (state, payload.error, now, refresh_id))
+        _audit(conn, aggregate_type="apt_refresh", aggregate_id=refresh_id, asset_key=key,
+               event_type="apt_refresh." + state, actor_type="executor", actor_id=eid,
+               details={"error": payload.error})
+        conn.commit()
+        return {"status": state}
+    finally:
+        conn.close()
+
+
+def annotate_remediation_status(items: list[dict[str, Any]]) -> None:
+    """Expose current readiness without changing saved plan or report data."""
+    if not items:
+        return
+    mode = os.getenv("REMEDIATION_EXECUTOR_MODE", "disabled").strip().lower()
+    try:
+        max_age = apt_max_age_seconds()
+    except RemediationJobError:
+        max_age = None
+    now = _now()
+
+    def freshness(value):
+        stamp = _parse_time(value)
+        if not stamp or max_age is None:
+            return "unknown"
+        age = (now - stamp).total_seconds()
+        return "future" if age < -60 else "stale" if age > max_age else "fresh"
+
+    keys = [item["asset_key"] for item in items]
+    conn = storage._connect()
+    try:
+        # Keep machine IDs and credentials out of the readiness response.
+        rows = conn.execute(f"""
+            SELECT e.asset_key, e.last_seen_at, r.refresh_id, r.status AS refresh_status,
+                   r.error, r.expires_at, r.updated_at,
+                   COUNT(DISTINCT a.alias_value) AS identities,
+                   MAX(a.alias_value = e.machine_id) AS matched
+            FROM executor_enrollments e
+            LEFT JOIN apt_refreshes r ON r.executor_id=e.executor_id
+            LEFT JOIN asset_aliases a ON a.asset_key=e.asset_key AND a.alias_type='machine_id'
+            WHERE e.status='active' AND e.asset_key IN ({",".join("?" for _ in keys)})
+            GROUP BY e.asset_key
+        """, keys).fetchall()
+    finally:
+        conn.close()
+    registrations = {r["asset_key"]: r for r in rows}
+    for item in items:
+        row = registrations.get(item["asset_key"])
+        policy = item["metadata"].get("apt_policy") or {}
+        if not isinstance(policy, dict):
+            policy = {}
+        registration = "not_enrolled"
+        if row:
+            registration = "enrolled" if row["identities"] == 1 and row["matched"] else "identity_mismatch"
+        refresh = None
+        if row and row["refresh_id"]:
+            state = row["refresh_status"]
+            if state in {"queued", "running"} and row["expires_at"] <= now.isoformat():
+                state = "expired"
+            refresh = {"refresh_id": row["refresh_id"], "status": state,
+                       "error": row["error"], "updated_at": row["updated_at"]}
+        item["remediation_readiness"] = {
+            "apt_refresh": refresh,
+            "executor_status": _executor_status(row["last_seen_at"], now) if row else None,
+            "executor_mode": mode if mode in {MOCK_MODE, APT_SIMULATION_MODE, "disabled"} else "invalid",
+            "registration": registration,
+            "executor_last_seen": row["last_seen_at"] if row else None,
+            "max_age_seconds": max_age,
+            "agent_freshness": freshness(item.get("last_agent_seen")),
+            "apt_freshness": freshness(policy.get("checked_at")),
+        }
+
+
 def _validate_plan_current(
     conn, plan: dict[str, Any], mode: str,
 ) -> tuple[str, dict[str, Any]]:
@@ -399,13 +598,7 @@ def _validate_plan_current(
     checked_time = _parse_time(checked_at)
     if checked_time is None:
         raise RemediationJobError(409, "APT metadata timestamp is invalid")
-    try:
-        max_age = int(os.getenv(
-            "REMEDIATION_APT_MAX_AGE_SECONDS", str(DEFAULT_APT_MAX_AGE_SECONDS)
-        ))
-    except ValueError:
-        raise RemediationJobError(503, "REMEDIATION_APT_MAX_AGE_SECONDS is invalid")
-    max_age = max(60, min(max_age, 7 * 86400))
+    max_age = apt_max_age_seconds()
     age_seconds = (_now() - checked_time).total_seconds()
     if age_seconds < -60 or age_seconds > max_age:
         raise RemediationJobError(409, "APT metadata is stale; refresh inventory and create a fresh plan")
@@ -642,7 +835,7 @@ def create_simulation(plan_id: str, idempotency_key: str) -> dict[str, Any]:
         conn.close()
 
 
-def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, Any] | None:
+def claim_simulation(enrollment: dict[str, Any], machine_id: str, *, can_refresh: bool = False) -> dict[str, Any] | None:
     active_mode = _require_executor_mode()
     if str(machine_id or "") != str(enrollment.get("machine_id") or ""):
         raise RemediationJobError(403, "Executor machine_id does not match its enrolled host identity")
@@ -652,6 +845,10 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
         _assert_enrollment_active(conn, enrollment)
         now = _now()
         now_text = now.isoformat()
+        conn.execute(
+            "UPDATE executor_enrollments SET last_seen_at=? WHERE executor_id=? AND status='active'",
+            (now_text, enrollment["executor_id"]),
+        )
         expired = conn.execute(
             "SELECT simulation_id, asset_key FROM remediation_simulations "
             "WHERE executor_id=? AND status IN ('queued', 'running') AND expires_at<=?",
@@ -685,6 +882,27 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
             conn.commit()
             return None
 
+        if active_mode == APT_SIMULATION_MODE:
+            refresh = conn.execute(
+                "SELECT * FROM apt_refreshes WHERE executor_id=? AND expires_at>? "
+                "AND status IN ('queued','running')", (enrollment["executor_id"], now_text),
+            ).fetchone()
+            if refresh and refresh["status"] == "running":
+                conn.commit()
+                return None
+            if refresh and can_refresh:
+                if _get_machine_id(conn, enrollment["asset_key"]) != machine_id:
+                    raise RemediationJobError(409, "Executor identity changed")
+                snapshot = json.loads(refresh["snapshot"])
+                conn.execute("UPDATE apt_refreshes SET status='running',updated_at=? WHERE refresh_id=?",
+                             (now_text, refresh["refresh_id"]))
+                conn.commit()
+                return {
+                    "kind": "apt_refresh", "refresh_id": refresh["refresh_id"],
+                    "machine_id": machine_id, "executor_mode": active_mode, "execution_enabled": False,
+                    "platform": snapshot["platform"], "packages": snapshot["packages"],
+                }
+
         row = conn.execute(
             """
             SELECT * FROM remediation_simulations
@@ -710,10 +928,6 @@ def claim_simulation(enrollment: dict[str, Any], machine_id: str) -> dict[str, A
         ).rowcount
         if changed != 1:
             raise RemediationJobError(409, "Simulation job was claimed concurrently")
-        conn.execute(
-            "UPDATE executor_enrollments SET last_seen_at=? WHERE executor_id=? AND status='active'",
-            (now_text, enrollment["executor_id"]),
-        )
         _audit(
             conn,
             aggregate_type="simulation",

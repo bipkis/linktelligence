@@ -5,12 +5,14 @@
 Запуск:
     python lan_collector/test_collector.py
 """
+import tempfile
+from unittest.mock import patch
 import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from linktelligence_collector import (
     classify, oui_vendor, detect_http_fingerprint, parse_lldp_from_pcap,
-    VALID_TYPES_SET,
+    VALID_TYPES_SET, local_arp, collected_edges,
 )
 
 def run_checks():
@@ -158,14 +160,48 @@ def run_checks():
     \t0x0000: 1086 ...
     16:01:24.789 aa:bb:cc:dd:ee:02 > 01:80:c2:00:00:0e, LLDP, length 48
     """
-    pcap_path = "/tmp/test_lldp.txt"
-    with open(pcap_path, "w") as f:
-        f.write(pcap_text)
-    lldp = parse_lldp_from_pcap(pcap_path)
+    with tempfile.TemporaryDirectory() as directory:
+        pcap_path = os.path.join(directory, "test_lldp.txt")
+        with open(pcap_path, "w") as f:
+            f.write(pcap_text)
+        lldp = parse_lldp_from_pcap(pcap_path)
     check("parse_lldp count", len(lldp), 2)
     check("parse_lldp first mac", lldp[0]["local_mac"] if lldp else None,
           "aa:bb:cc:dd:ee:01")
-    os.unlink(pcap_path)
+
+    # A guest NIC is not a switch. Stronger evidence can still identify one.
+    vm = "00:0C:29:11:22:33"
+    check("VMware OUI", oui_vendor(vm), "vmware")
+    check("VM guest", classify(vm, [], None, None), "host")
+    check("virtual switch with L2 evidence", classify(vm, [], None, 2), "switch")
+    check("other Huawei prefix", oui_vendor("00:e0:fc:11:22:33"), "huawei")
+
+    invalid = """192.0.2.1 dev eth0 FAILED
+192.0.2.2 dev eth0 INCOMPLETE
+192.0.2.3 dev eth0 lladdr 02:00:00:00:00:03 router FAILED
+192.0.2.4 dev eth0 lladdr 00:00:00:00:00:00 STALE
+"""
+    valid = "192.0.2.5 dev eth0 lladdr 02:00:00:00:00:05 REACHABLE"
+    with patch("linktelligence_collector.run", return_value=(0, invalid + valid, "")):
+        check("resolved neighbours only", [r["ip"] for r in local_arp()], ["192.0.2.5"])
+    with patch("linktelligence_collector.run", return_value=(0, invalid, "")) as run:
+        check("no unresolved neighbours", local_arp(), [])
+        check("no fallback after successful query", run.call_count, 1)
+
+    nodes = [{"id": i, "type": role} for i, role in enumerate(
+        ["router", "switch", "switch", "host"])]
+    def pairs(graph):
+        edges = collected_edges(graph, {}, "auto", None)
+        return {(e["source"], e["target"]) for e in edges}
+    check("ambiguous switch", pairs(nodes), {(0, 1), (0, 2)})
+    check("reordered switches", pairs(nodes[::-1]), {(0, 1), (0, 2)})
+    check("unique switch", pairs([nodes[0], nodes[1], nodes[3]]), {(0, 1), (1, 3)})
+    check("router only", pairs([nodes[0], nodes[3]]), {(0, 3)})
+    check("observed links override ambiguity", len(collected_edges(
+        [dict(n, _mac=f"02:00:00:00:00:{n['id']:02x}") for n in nodes],
+        {}, "auto", {"observed_at": "2025-01-01T00:00:00Z", "links": [{"source_mac": "02:00:00:00:00:02",
+                                "target_mac": "02:00:00:00:00:03",
+                                "link": "inventory"}]})), 1)
 
     # --- 23. Все возвращаемые типы — валидны ---
     for kwargs in [

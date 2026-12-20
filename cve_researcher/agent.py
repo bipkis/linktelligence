@@ -26,7 +26,7 @@ from urllib.parse import urlparse
 from . import __version__
 
 DEFAULT_TIMEOUT = 1800
-MAX_APT_PACKAGES = 128
+APT_POLICY_BATCH_SIZE = 128
 DEFAULT_GRYPE_EXCLUDES = (
     "./var/lib/docker",
     "./var/lib/docker/**",
@@ -203,7 +203,7 @@ def _is_deb_artifact(finding: dict[str, Any]) -> bool:
 
 def _select_apt_packages(
     findings: list[dict[str, Any]],
-    limit: int = MAX_APT_PACKAGES,
+    limit: int | None = None,
 ) -> tuple[list[str], int]:
     """Select Debian package names, prioritizing the highest-risk findings."""
     grouped: dict[str, dict[str, Any]] = {}
@@ -234,8 +234,9 @@ def _select_apt_packages(
             item[0],
         ),
     )
-    selected = [name for name, _ in ordered[:max(0, int(limit))]]
-    return selected, len(ordered)
+    if limit is not None:
+        ordered = ordered[:max(0, int(limit))]
+    return [name for name, _ in ordered], len(grouped)
 
 
 def _host_apt_options(root: Path, architecture: str) -> list[str]:
@@ -305,27 +306,30 @@ def _apt_policy_for_packages(
     command = [apt_cache]
     for option in options:
         command.extend(["-o", option])
-    command.extend(["policy", *safe_packages])
+    command.append("policy")
+    parsed = {}
+    checked_packages = []
+    failed_batches = 0
+    for start in range(0, len(safe_packages), APT_POLICY_BATCH_SIZE):
+        batch = safe_packages[start:start + APT_POLICY_BATCH_SIZE]
+        try:
+            result = subprocess.run(
+                [*command, *batch], capture_output=True, text=True,
+                timeout=30, check=False, env={**os.environ, "LC_ALL": "C"},
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            failed_batches += 1
+            continue
+        if result.returncode:
+            failed_batches += 1
+            continue
+        parsed.update(_parse_apt_policy_output(result.stdout or "", batch))
+        checked_packages.extend(batch)
 
-    try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {
-            **base,
-            "status": "error",
-            "checked_package_count": len(safe_packages),
-            "detail": str(exc)[:500],
-        }
-
-    parsed = _parse_apt_policy_output(result.stdout or "", safe_packages)
+    # A missing entry in a successful query is distinct from a failed batch.
+    # Never present failed queries as packages absent from the host.
     package_results: dict[str, dict[str, str]] = {}
-    for package in safe_packages:
+    for package in checked_packages:
         versions = parsed.get(package, {})
         installed = versions.get("installed_version", "")
         candidate = versions.get("candidate_version", "")
@@ -347,10 +351,11 @@ def _apt_policy_for_packages(
 
     return {
         **base,
-        "status": "checked" if result.returncode == 0 else "error",
+        "status": "error" if failed_batches else "checked",
         "packages": package_results,
-        "checked_package_count": len(safe_packages),
-        "detail": (result.stderr or "")[-1000:] if result.returncode else "",
+        "checked_package_count": len(checked_packages),
+        "truncated": len(checked_packages) < requested_package_count,
+        "detail": f"Failed APT policy batches: {failed_batches}" if failed_batches else "",
     }
 
 def _normalize_grype_match(match: dict[str, Any]) -> dict[str, Any] | None:

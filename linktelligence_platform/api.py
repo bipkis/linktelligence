@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Header
 from pydantic import ValidationError
 
 from cve_researcher.api import require_admin, require_collector
+from .topology_quality import assess_topology
+from .topology_history import history_router
 from .api_models import (
     ExecutorClaimRequest,
+    AptRefreshResult,
     ExecutorEnrollmentRequest,
     ExecutorExecutionClaimRequest,
     ExecutorExecutionHeartbeatRequest,
@@ -51,10 +54,13 @@ from .execution_jobs import (
 )
 from .remediation_jobs import (
     RemediationJobError,
+    annotate_remediation_status,
     approve_simulation,
     configured_admin_principal,
     reject_simulation,
     claim_simulation,
+    queue_apt_refresh,
+    finish_apt_refresh,
     create_simulation,
     enroll_executor,
     get_execution,
@@ -67,6 +73,7 @@ from .remediation_jobs import (
 )
 
 router = APIRouter(prefix="/api/v1/platform", tags=["Unified Platform"])
+router.include_router(history_router)
 
 
 @router.post("/topology", dependencies=[Depends(require_collector)])
@@ -77,10 +84,10 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
         import server
         request = server.TopologyRequest.model_validate({
             "nodes": payload.nodes,
-            "edges": payload.edges,
+            "edges": [edge.model_dump(exclude={"evidence"}) for edge in payload.edges],
         })
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
 
     bad_types = server._validate_types(request.nodes)
     if bad_types:
@@ -126,6 +133,19 @@ def ingest_topology(payload: PlatformTopologyRequest) -> dict[str, Any]:
         },
     }
 
+    # Store provenance separately from the four numeric GNN inputs per edge.
+    edges = [edge.model_dump(mode="json", exclude_none=True) for edge in payload.edges]
+    quality = assess_topology(nodes, edges)
+    diagnostics["input_quality"] = quality
+    diagnostics["model_sha256"] = server.MODEL_SHA256
+    sample = server._pick_sample()
+    diagnostics["demo"] = bool(
+        sample and nodes == sample["nodes"] and [e.model_dump() for e in request.edges] == sample["edges"]
+    )
+    if not edges:
+        summary = "Нет данных о связях. Нельзя оценить связность и перегрузку сети."
+    elif quality["load_estimate"]:
+        summary = "Предварительная оценка. Связи или метрики требуют проверки. " + summary
     topology = {"nodes": nodes, "edges": edges}
     snapshot_id = save_topology(
         topology=topology,
@@ -162,8 +182,15 @@ def topology_latest() -> dict[str, Any]:
 
 
 @router.get("/assets", dependencies=[Depends(require_admin)])
-def assets(limit: int = Query(default=200, ge=1, le=500)) -> dict[str, Any]:
+def assets(limit: int = Query(default=200, ge=1, le=500), compact: bool = False) -> dict[str, Any]:
     items = list_assets(limit=limit)
+    annotate_remediation_status(items)
+    if compact:
+        for item in items:
+            item.pop("metadata_json", None)
+            policy = item["metadata"].get("apt_policy")
+            if isinstance(policy, dict):
+                policy.pop("packages", None)
     return {
         "items": items,
         "count": len(items),
@@ -176,6 +203,7 @@ def asset_detail(asset_key: str) -> dict[str, Any]:
     item = get_asset(asset_key)
     if item is None:
         raise HTTPException(status_code=404, detail="Asset not found")
+    annotate_remediation_status([item])
     return item
 
 
@@ -452,13 +480,34 @@ executor_router = APIRouter(
 )
 
 
-@executor_router.post("/jobs/claim")
-def executor_job_claim(
-    payload: ExecutorClaimRequest,
+@router.post("/remediation/apt-refresh", status_code=202, dependencies=[Depends(require_admin)])
+def request_apt_refresh(payload: ExecutorEnrollmentRequest) -> dict[str, Any]:
+    try:
+        return queue_apt_refresh(payload.asset_key)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/apt-refresh/{refresh_id}/result")
+def apt_refresh_result(
+    refresh_id: str,
+    payload: AptRefreshResult,
     enrollment: dict[str, Any] = Depends(require_executor),
 ) -> dict[str, Any]:
     try:
-        job = claim_simulation(enrollment, payload.machine_id)
+        return finish_apt_refresh(enrollment, refresh_id, payload)
+    except RemediationJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@executor_router.post("/jobs/claim")
+def executor_job_claim(
+    payload: ExecutorClaimRequest,
+    refresh_version: str = Header(default="", alias="X-APT-Refresh"),
+    enrollment: dict[str, Any] = Depends(require_executor),
+) -> dict[str, Any]:
+    try:
+        job = claim_simulation(enrollment, payload.machine_id, can_refresh=refresh_version == "1")
         return {"job": job, "execution_enabled": False}
     except RemediationJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

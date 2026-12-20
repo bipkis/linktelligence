@@ -158,7 +158,7 @@ def test_v5_migration_creates_execution_tables_without_changing_legacy_schema(tm
             row["version"]
             for row in conn.execute("SELECT version FROM schema_migrations ORDER BY version")
         ]
-        assert versions == [1, 2, 3, 4, 5, 6, 7]
+        assert versions == [1, 2, 3, 4, 5, 6, 7, 8, 9]
 
         tables = {
             row["name"]
@@ -170,6 +170,7 @@ def test_v5_migration_creates_execution_tables_without_changing_legacy_schema(tm
         assert "remediation_execution_jobs" in tables
         assert "remediation_executions" in tables
         assert "remediation_native_approvals" in tables
+        assert "apt_refreshes" in tables
 
         legacy_columns = {
             row["name"]

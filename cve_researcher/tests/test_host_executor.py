@@ -19,6 +19,7 @@ from cve_researcher.host_executor import (
     HostExecutor,
     _acquire_package_manager_read_locks,
     _check_apt_lists_fresh,
+    _check_supported_host,
     _release_package_manager_read_locks,
     load_config,
     parse_apt_simulation,
@@ -754,3 +755,71 @@ def test_legacy_unbound_simulation_is_blocked(tmp_path):
     result = simulator.simulate(request, MACHINE_ID)
     assert result.result_status == "blocked"
     assert not capture.exists()
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64", "", "amd64\narm64", "armhf"])
+def test_dpkg_architecture_uses_only_stdout_under_protect_home(tmp_path, arch):
+    simulator, _, machine_id = _fake_host(tmp_path)
+    _executable(Path(simulator.paths.dpkg), f"""
+import os, sys
+assert os.environ["HOME"] == "/"
+assert sys.argv[1:] == ["--print-architecture"]
+print("dpkg: warning: configuration file inaccessible", file=sys.stderr)
+print({arch!r})
+""")
+    args = (simulator.paths, machine_id, simulator.os_release_path, 10)
+    if arch in {"amd64", "arm64"}:
+        assert _check_supported_host(*args) == (MACHINE_ID, arch)
+    else:
+        with pytest.raises(ExecutorBlocked):
+            _check_supported_host(*args)
+
+
+@pytest.mark.parametrize("names", [["openssl"], ["-bad"], ["openssl", "openssl"]])
+def test_refresh_is_read_only_and_validates_requested_names(tmp_path, names):
+    simulator, capture, mid = _fake_host(tmp_path)
+
+    class API:
+        def claim(self, machine_id):
+            return {"kind": "apt_refresh", "refresh_id": "11111111-1111-4111-8111-111111111111",
+                    "platform": _request()["platform"], "machine_id": machine_id,
+                    "executor_mode": "apt_simulation", "execution_enabled": False, "packages": names}
+
+        def submit_refresh(self, rid, payload):
+            self.payload = payload
+
+    api = API()
+    worker = HostExecutor(ExecutorConfig("http://127.0.0.1:8000", "x" * 43),
+                          simulator=simulator, api=api, machine_id_path=mid)
+    assert worker.run_once()
+    assert not capture.exists()
+    if names == ["openssl"]:
+        assert api.payload["packages"]["openssl"] == {"installed_version": "1.0-1", "candidate_version": "2.0-1"}
+    else:
+        assert api.payload["error"] == "policy_query"
+
+
+def test_refresh_policy_reads_540_packages_and_stops_on_failed_batch(monkeypatch):
+    from cve_researcher import host_executor as worker
+    names = [f"pkg{i:03}" for i in range(540)]
+    batches = []
+
+    def read(executable, args, **kwargs):
+        assert executable == CommandPaths().apt_cache
+        assert kwargs["stdout_only"]
+        batch = args[args.index("policy") + 1:]
+        batches.append(len(batch))
+        if fail and len(batches) == 2:
+            raise worker.ExecutorCommandError("failed")
+        text = "".join(f"{n}:\n  Installed: 1\n  Candidate: 2\n" for n in batch)
+        return worker.CommandResult(0, text)
+
+    monkeypatch.setattr(worker, "_run_command", read)
+    fail = False
+    result = worker._read_known_packages(CommandPaths(), names, 300)
+    assert batches == [128, 128, 128, 128, 28]
+    assert len(result) == 540 and result["pkg539"]["candidate_version"] == "2"
+    fail = True
+    batches.clear()
+    with pytest.raises(worker.ExecutorCommandError):
+        worker._read_known_packages(CommandPaths(), names, 300)
+    assert batches == [128, 128]

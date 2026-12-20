@@ -13,6 +13,7 @@ so what the model sees at serve time is exactly what it was trained on.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -60,6 +61,8 @@ if not os.path.exists(MODEL_PATH):
     raise FileNotFoundError(
         f"best_model.pt not found at {MODEL_PATH}. Run `python train.py` first."
     )
+with open(MODEL_PATH, "rb") as weights:
+    MODEL_SHA256 = hashlib.sha256(weights.read()).hexdigest()
 MODEL = NetworkGNN.from_pretrained(MODEL_PATH)
 print(f"[server] loaded model from {MODEL_PATH}")
 
