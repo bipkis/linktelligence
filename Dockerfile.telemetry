@@ -3,7 +3,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
-COPY cve_researcher/telemetry.py cve_researcher/interface_traffic.py cve_researcher/network_identity.py /app/cve_researcher/
-COPY lan_collector/interface_capacity.py /app/lan_collector/
+COPY --chmod=0644 cve_researcher/telemetry.py cve_researcher/interface_traffic.py cve_researcher/network_identity.py /app/cve_researcher/
+COPY --chmod=0644 lan_collector/interface_capacity.py /app/lan_collector/
+RUN chmod 0755 /app /app/cve_researcher /app/lan_collector
 USER 65534:65534
+# Fail the build if the runtime user cannot import any of the four modules.
+RUN python -c "from cve_researcher.telemetry import main"
 CMD ["python", "-m", "cve_researcher.telemetry"]
