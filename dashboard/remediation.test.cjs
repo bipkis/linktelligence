@@ -77,6 +77,22 @@ test("only queued jobs offer cancellation and result text is escaped", async () 
   assert.equal(posts[0].path, "/api/v1/platform/remediation/execution-jobs/1/cancel");
 });
 
+test("interface capacity separates negotiated speed, supported maximum and virtual links", () => {
+  const {context,elements} = dashboard(false);
+  context.renderInterfaces({topology:{collector_interfaces:[
+    {name:"<nic>",state:"up",speed_mbps:100,max_supported_mbps:2500,speed_source:"sysfs"},
+    {name:"bridge",kind:"virtual",state:"down"}
+  ]}}, "collectorInterfaces");
+  const html = elements.collectorInterfaces.innerHTML;
+  assert.match(html,/100 Мбит\/с/);
+  assert.match(html,/2,5 Гбит\/с/);
+  assert.match(html,/Ниже максимума/);
+  assert.match(html,/Виртуальные интерфейсы/);
+  assert.match(html,/&lt;nic&gt;/);
+  context.renderInterfaces({topology:{}}, "collectorInterfaces");
+  assert.doesNotMatch(elements.collectorInterfaces.innerHTML,/Гбит/);
+});
+
 test("graph distinguishes reported LLDP from inferred links and flags conflicting conclusions", () => {
   const {context, elements} = dashboard(false);
   const snapshot = {

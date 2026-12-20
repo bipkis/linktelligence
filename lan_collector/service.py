@@ -12,6 +12,8 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
+from lan_collector.interface_capacity import collect_interfaces
+
 
 def upload(payload: dict) -> dict:
     base = os.getenv("PLATFORM_API_URL", "http://127.0.0.1:8000").rstrip("/")
@@ -72,7 +74,11 @@ def collect_once() -> dict:
                 f"Collector failed ({completed.returncode}): "
                 f"{(completed.stderr or completed.stdout)[-2000:]}"
             )
-        return json.loads(output.read_text(encoding="utf-8"))
+        payload = json.loads(output.read_text(encoding="utf-8"))
+        interfaces = collect_interfaces()
+        if interfaces:
+            payload["collector_interfaces"] = interfaces
+        return payload
 
 
 def main() -> int:

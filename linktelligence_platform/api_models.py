@@ -49,11 +49,30 @@ class PlatformEdge(BaseModel):
     evidence: EdgeEvidence | None = None
 
 
+class CollectorInterface(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(pattern=r"^[a-zA-Z0-9_.][a-zA-Z0-9_.:-]{0,14}$")
+    kind: Literal["adapter", "virtual", "wifi"]
+    state: Literal["up", "down", "unknown"]
+    speed_mbps: int | None = Field(default=None, strict=True, gt=0, le=10_000_000)
+    max_supported_mbps: int | None = Field(default=None, strict=True, gt=0, le=10_000_000)
+    speed_source: Literal["ethtool", "sysfs", "unknown"]
+
+    @model_validator(mode="after")
+    def check_speed(self):
+        if (self.speed_mbps is None) != (self.speed_source == "unknown"):
+            raise ValueError("Link speed and source must be supplied together")
+        if self.speed_mbps is not None and self.state != "up":
+            raise ValueError("Live speed requires an active link")
+        return self
+
+
 class PlatformTopologyRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     nodes: list[dict] = Field(min_length=1, max_length=100)
     edges: list[PlatformEdge] = Field(default_factory=list, max_length=500)
     assets: list[TopologyAssetMetadata] = Field(default_factory=list, max_length=100)
+    collector_interfaces: list[CollectorInterface] = Field(default_factory=list, max_length=128)
     collector_id: str = Field(default="", max_length=255)
     site: str = Field(default="", max_length=255)
     source: str = Field(default="collector", max_length=64)

@@ -185,6 +185,7 @@ details[open]>summary{margin-bottom:8px}
  <h2>Граф инфраструктуры</h2>
  <div class="muted" id="graphMeta">Топология появится после отправки снимка коллектором.</div>
  <svg id="topologyGraph" viewBox="0 0 960 420" role="img" aria-label="Граф топологии" style="width:100%;height:auto;min-height:180px;background:#0d1829;border:1px solid var(--border);border-radius:8px;margin-top:10px"></svg>
+ <div id="collectorInterfaces"></div>
  <p id="graphEvidence"></p>
  <div class="muted">Сплошные линии — LLDP или инвентаризация. Пунктир — косвенные, расчётные или неизвестные связи. Узел без линий может означать, что точка подключения неизвестна. Наведи курсор на узел, чтобы увидеть данные устройства.</div>
  <details id="linkDetails" hidden>
@@ -225,6 +226,7 @@ details[open]>summary{margin-bottom:8px}
   <p id="archiveSummary" class="muted"></p>
   <div class="two">
    <div><svg id="archiveGraph" viewBox="0 0 960 420" style="width:100%" role="img" aria-label="Архивная схема"></svg>
+    <div id="archiveInterfaces"></div>
     <div id="archiveIssues"></div></div>
    <div>
     <h3>Оценка GNN по экспертной проверке</h3>
@@ -425,6 +427,7 @@ function renderOverview(d){
  $("agentsTotal").textContent=d.agents_reporting??0;
  const t=d.latest_topology;
  renderEvidence(t);
+ renderInterfaces(t,"collectorInterfaces");
  if(t){
   const score=t.model?.score;
   $("gnnScore").textContent=typeof score==="number"&&t.edges_count?score.toFixed(2)+" / 1":"—";
@@ -508,6 +511,34 @@ function renderEvidence(snapshot){
   const e=edgeInfo(edge);
   return "<tr>"+[edge.source+" ↔ "+edge.target,e.label,e.speed,e.load,e.time].map(x=>"<td>"+esc(x)+"</td>").join("")+"</tr>";
  }).join("");
+}
+function interfaceSpeed(value){
+ if(!Number.isInteger(value)||value<=0)return "—";
+ return value>=1000?(value/1000).toLocaleString("ru-RU")+" Гбит/с":value+" Мбит/с";
+}
+function renderInterfaces(snapshot,id){
+ const root=$(id),rows=snapshot?.topology?.collector_interfaces||[];
+ const expanded=root.querySelector?.("details")?.open;
+ if(!rows.length){
+  root.innerHTML='<p class="muted">В снимке нет данных об интерфейсах коллектора.</p>';
+  return;
+ }
+ const table=items=>'<div class="tablewrap"><table style="min-width:470px"><thead><tr>'+
+  '<th>Интерфейс</th><th>Состояние</th><th>Скорость соединения</th><th>Максимум адаптера</th></tr></thead><tbody>'+
+  items.map(row=>{
+   const state=row.state==="up"?"Подключён":row.state==="down"?"Нет связи":"Нет данных";
+   const below=row.speed_mbps>0&&row.speed_mbps<row.max_supported_mbps;
+   const kind=row.kind==="virtual"?" · виртуальный":row.kind==="wifi"?" · Wi-Fi":"";
+   return '<tr><td><strong>'+esc(row.name)+'</strong>'+kind+'</td><td>'+state+'</td><td>'+
+    interfaceSpeed(row.speed_mbps)+(row.speed_mbps?' <small>'+esc(row.speed_source)+'</small>':"")+
+    (below?'<div class="warn">Ниже максимума адаптера</div>':"")+'</td><td>'+
+    interfaceSpeed(row.max_supported_mbps)+'</td></tr>';
+  }).join("")+'</tbody></table></div>';
+ const adapters=rows.filter(r=>r.kind!=="virtual"),virtual=rows.filter(r=>r.kind==="virtual");
+ root.innerHTML='<h3>Интерфейсы коллектора</h3><div class="muted">'+esc(snapshot.collector_id||"Локальный узел")+
+  ' · '+fmtDate(snapshot.created_at)+'</div>'+(adapters.length?table(adapters):"")+
+  (virtual.length?'<details '+(expanded?"open":"")+'><summary style="cursor:pointer;margin:10px 0">Виртуальные интерфейсы ('+virtual.length+')</summary>'+table(virtual)+'</details>':"")+
+  '<p class="muted">Максимум определён по режимам, которые драйвер сообщает через ethtool. Скорость соединения зависит от обоих концов линии. Прочерк означает, что данных нет. В виртуальной машине видны параметры гостевого адаптера.</p>';
 }
 function renderTopologyGraph(topology,assetLinks=[],svg=$("topologyGraph")){
  const nodes=topology.nodes||[],edges=topology.edges||[];
@@ -634,6 +665,7 @@ async function openArchive(id, saved=false){
     "Балл "+model.score,"Перегрузка "+(model.bottleneck.predicted?"предсказана":"не предсказана"),
     "Категорий риска по модели — "+model.security.predicted_class+" из 2"
    ].join(" · "):s.summary;
+  renderInterfaces(s,"archiveInterfaces");
   renderTopologyGraph(s.topology,s.asset_links,$("archiveGraph"));
   const issues=(s.diagnostics.issues||[]).map(i=>i.title);
   $("archiveIssues").textContent=issues.length?"По правилам — "+issues.join(" · "):"";
