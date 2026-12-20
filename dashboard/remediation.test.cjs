@@ -165,7 +165,7 @@ test("network observations do not mask stale reports or partial APT coverage", (
   const warning=elements.selectionReadiness.innerHTML;
   assert.match(warning,/Данные APT устарели/);
   assert.match(warning,/Симуляция отключена/);
-  assert.match(warning,/Нет регистрации/);
+  assert.match(warning,/Исполнитель не зарегистрирован/);
   assert.match(warning,/&lt;test&gt;/);
   assert.doesNotMatch(warning,/поставщик/);
   assert.equal(elements.createRemediationPlanBtn.disabled,false);
@@ -242,7 +242,7 @@ test("every navigation link selects exactly one page, unknown routes open overvi
   const links = Array.from(html.match(/<nav[^>]*>([\s\S]*?)<\/nav>/)[1].matchAll(/href="(#[^"]+)"/g), m => ({
     hash:m[1], setAttribute(){this.current=true;}, removeAttribute(){this.current=false;}
   }));
-  assert.equal(pages.length, 8);
+  assert.equal(pages.length, 9);
   assert.deepEqual(links.map(a => a.hash).sort(), pages.map(p => "#" + p.dataset.page).sort());
   context.document.querySelectorAll = selector => selector === "[data-page]" ? pages : links;
   context.window.scrollTo = () => {};
@@ -290,4 +290,29 @@ test("simulation shows dependencies before approval and hides approval after exp
     assert.match(markup, /<details class="technical">/);
     assert.equal(markup.includes("Согласовать симуляцию"), year === 2099);
   }
+});
+
+test("Russian labels preserve API types and archive links", () => {
+  const {context,elements}=dashboard(false);
+  assert.match(html,/href="#history">Архив топологий/);
+  assert.match(html,/href="#findings">Уязвимости/);
+  assert.match(html,/Оценка топологии нейросетью/);
+  const nodes=[{id:1,type:"firewall"},{id:2,type:"host"}];
+  context.renderTopologyGraph({nodes,edges:[]});
+  assert.match(elements.topologyGraph.innerHTML,/Межсетевой экран/);
+  assert.match(elements.topologyGraph.innerHTML,/Устройство/);
+  assert.equal(nodes[0].type,"firewall");
+  assert.equal(context.changeValue("Host"),"Устройство");
+  assert.equal(context.deviceType("custom"),"custom");
+  assert.equal(context.diagnosticText("Хосты без Firewall и IDS/IPS"),"В топологии отсутствуют межсетевой экран и IDS/IPS");
+});
+
+test("overview counts only vulnerabilities in mixed results", () => {
+  const {context,elements}=dashboard(false);
+  context.document.getElementById("severityBar").style={};
+  context.renderOverview({open_findings:10,findings_by_type:{vulnerability:3,service_detection:7}});
+  assert.equal(elements.findingsTotal.textContent,3);
+  assert.match(elements.sources.textContent,/Службы: 7/);
+  context.renderOverview({open_findings:7,findings_by_type:{service_detection:7}});
+  assert.equal(elements.findingsTotal.textContent,0);
 });

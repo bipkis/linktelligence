@@ -26,3 +26,29 @@ test("unknown speed, no traffic and missing data remain distinct",()=>{
  assert.equal(ctx.trafficPanel({}),"");
  assert.doesNotMatch(ctx.agentDetails({}),/Интерфейсы и трафик/);
 });
+
+test("monitor evaluates thresholds independently and distinguishes unavailable counters",()=>{
+ assert.match(ctx.netCard("RX",80,100,"green"),/Высокая/);
+ assert.match(ctx.netCard("TX",95,100,"blue"),/Критическая/);
+ assert.match(ctx.netCard("TX",null,100,"blue"),/неизвестна/);
+ assert.match(ctx.netCard("TX",0,100,"blue"),/0%/);
+ assert.match(ctx.netCard("TX",10,null,"blue"),/неизвестна/);
+});
+
+test("snapshot shows telemetry scope, escapes names and clears old readings",()=>{
+ const panel={};
+ ctx.document.getElementById=()=>panel;
+ const r={node_id:2,hostname:"<host>",interface:"ens33",rx_mbps:0,tx_mbps:1,reason:"unconfirmed"};
+ const metrics={nodes:[r],applied_edges:0};
+ const snapshot={diagnostics:{interface_metrics:metrics}};
+ ctx.nodeMetrics(snapshot,"test");
+ assert.match(panel.innerHTML,/Связь не подтверждена/);
+ assert.doesNotMatch(panel.innerHTML,/<host>/);
+ Object.assign(r,{applied:true,source:1,target:2});
+ metrics.applied_edges=1;
+ ctx.nodeMetrics(snapshot,"test");
+ assert.match(panel.innerHTML,/В модели · 1 ↔ 2/);
+ ctx.nodeMetrics({},"test");
+ assert.equal(panel.hidden,true);
+ assert.equal(panel.innerHTML,"");
+});

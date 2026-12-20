@@ -1,0 +1,21 @@
+[Unit]
+Description=Linktelligence network telemetry
+After=network-online.target linktelligence-tunnel.service
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/linktelligence-telemetry
+EnvironmentFile=/etc/linktelligence-telemetry.env
+ExecStart=/usr/bin/python3 -B -m cve_researcher.telemetry
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
